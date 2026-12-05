@@ -17,9 +17,9 @@ Project page: https://steezyscout.github.io/Shrek-Smash-n-crash-Recomp/
 
 - The full game running natively on Windows, from your own disc
 - High refresh rates (the game logic stays at 60 ticks a second; drawing follows your monitor), resolution
-  scaling, widescreen, anisotropic texture filtering, borderless fullscreen (Alt+Enter)
-- Keyboard and gamepad, with a remap page in the game's own Options menu (also in the pause menu)
-- Fast forward (hold Tab) and savestates (F5)
+  scaling, widescreen, anisotropic texture filtering
+- Keyboard and gamepad, with a remap page in the game's own Options menu
+- Fast forward (hold Tab)
 - **Online play** (separate download): host or join games over your network or the internet, up to 4 players
 - A `mods` folder for drop-in add-ons (tracks and characters made with the upcoming track editor)
 
@@ -52,18 +52,6 @@ Get them from the [latest release](https://github.com/steezyscout/Shrek-Smash-n-
 
 Your save game is `memcard_a.raw` in the game folder. Video and control settings are in the game's Options menu
 and are saved to `settings.txt`.
-
-### Default keys
-
-| Key | Action | Key | Action |
-|---|---|---|---|
-| W | Gas | N | Attack |
-| S | Brake / reverse | M | Use item |
-| A / D | Steer | Space | Jump |
-| Left Shift | Look back | Esc | Pause |
-| Tab (hold) | Fast forward | F5 | Savestate |
-
-A connected gamepad works too. Options > Controls > Remap Controls changes any of them.
 
 ## Online play
 
