@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shrek Smash n' Crash Racing – PC Recomp (unofficial)</title>
+<meta name="description" content="An unofficial fan-made Windows PC port of the GameCube game Shrek Smash n' Crash Racing, built from your own PAL disc.">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="hero">
+  <div class="wrap">
+    <p class="tag">Unofficial fan project</p>
+    <h1>Shrek Smash n' Crash Racing<span>PC Recomp</span></h1>
+    <p class="lead">The GameCube kart racer, running natively on Windows. High refresh rates, widescreen, remappable
+      controls and online play. Built on your PC from <strong>your own</strong> PAL disc.</p>
+    <div class="buttons">
+      <a class="btn primary" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Patcher.zip">Download patcher</a>
+      <a class="btn" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Online_Patcher.zip">Download online patcher</a>
+    </div>
+    <p class="small">Windows 10/11 64-bit · needs the PAL GameCube disc (G4IP52) ·
+      <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest">release notes</a> ·
+      <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp">source code</a></p>
+  </div>
+</header>
+
+<nav class="toc">
+  <div class="wrap">
+    <a href="#features">Features</a><a href="#pictures">Pictures</a><a href="#install">Install</a>
+    <a href="#online">Online</a><a href="#editor">Track editor</a><a href="#faq">FAQ</a>
+  </div>
+</nav>
+
+<main class="wrap">
+
+<section id="features">
+  <h2>What you get</h2>
+  <ul class="grid">
+    <li><b>Native PC game</b>The game's code is recompiled to run directly on your processor – no emulator window.</li>
+    <li><b>High refresh rates</b>Drawing follows your monitor (144 Hz, 240 Hz …) while the race logic keeps the game's
+      own timing.</li>
+    <li><b>Sharper picture</b>Resolution scaling, widescreen, anisotropic filtering, borderless fullscreen.</li>
+    <li><b>Your controls</b>Keyboard or gamepad, remapped from the game's own Options menu, even mid-race.</li>
+    <li><b>Online play</b>Race friends over your network or the internet, up to 4 players.</li>
+    <li><b>Handy extras</b>Fast forward (hold Tab), savestates (F5), faster loading.</li>
+  </ul>
+</section>
+
+<section id="pictures">
+  <h2>Pictures</h2>
+  <div class="gallery">
+    <img src="images/shot-1.jpg" alt="Shrek riding his swamp beast through a forest track" loading="lazy">
+    <img src="images/shot-2.jpg" alt="The Video Options page: 240 Hz refresh rate, 16:9, 4x resolution, filtering, VSync, fast loading" loading="lazy">
+    <img src="images/shot-3.jpg" alt="The Remap Controls page with a controller's buttons" loading="lazy">
+  </div>
+</section>
+
+<section id="install">
+  <h2>Install</h2>
+  <div class="note">You need a 1:1 disc image (<code>.iso</code>) of <b>your own</b> PAL GameCube disc, game id
+    <b>G4IP52</b>, unmodified. No game files come with the download, and other versions are refused.</div>
+  <ol class="steps">
+    <li><b>Download</b> a patcher and unpack the zip into its own folder (a short path such as
+      <code>C:\Games\SnC</code> works best).</li>
+    <li><b>Drag your .iso onto <code>Patch.cmd</code></b>. It checks the disc, copies the game files out of it and builds
+      the PC version with the compiler that comes in the zip. This takes a few minutes and uses all your processor
+      cores.</li>
+    <li><b>Play</b>: open the new <code>Shrek SnC PC</code> folder and start <code>Play.cmd</code>. The disc image is
+      no longer needed, and the folder can be moved anywhere.</li>
+  </ol>
+  <h3>You need</h3>
+  <ul>
+    <li>Windows 10 or 11, 64-bit</li>
+    <li>A processor with AVX2 (Intel from 2013, AMD from 2015)</li>
+    <li>Graphics with OpenGL 3.3</li>
+    <li>About 2 GB free while patching, about 0.9 GB afterwards</li>
+  </ul>
+  <h3>Default keys</h3>
+  <table class="keys">
+    <tr><td>W</td><td>Gas</td><td>N</td><td>Attack</td></tr>
+    <tr><td>S</td><td>Brake / reverse</td><td>M</td><td>Use item</td></tr>
+    <tr><td>A / D</td><td>Steer</td><td>Space</td><td>Jump</td></tr>
+    <tr><td>Left Shift</td><td>Look back</td><td>Esc</td><td>Pause</td></tr>
+    <tr><td>Tab (hold)</td><td>Fast forward</td><td>F5</td><td>Savestate</td></tr>
+  </table>
+  <p>A gamepad works too. Options › Controls › Remap Controls changes any of them; Options › Video has the refresh
+    rate, widescreen, resolution and filtering.</p>
+</section>
+
+<section id="online">
+  <h2>Online play</h2>
+  <p>Use the <b>online patcher</b>. Everyone must make their game with the <b>same online patcher release</b> from the
+    same PAL disc – the lobby checks this.</p>
+  <ul>
+    <li><b>Same network:</b> one player hosts (Multiplayer › Host), the others pick the game from the LAN list.</li>
+    <li><b>Over the internet:</b> the host forwards <b>UDP port 7100</b> on their router to their PC and shares their
+      public address; the others choose Join and type or paste (Ctrl+V) it.</li>
+    <li><b>Firewall:</b> the host's Windows Firewall must allow <code>ShrekSnC.exe</code>. Windows asks the first time
+      you host, but the question can hide behind the game window. If nobody can join: Windows Security › Firewall &amp;
+      network protection › Allow an app through firewall › Allow another app › <code>ShrekSnC.exe</code>.</li>
+    <li><b>Mobile internet, hotspots, some fibre providers:</b> if your router's internet address differs from the one
+      a "what is my IP" page shows (CGNAT), port forwarding can't work on your side – let another player host.</li>
+    <li><b>Still stuck?</b> <code>online_log.txt</code> in the game folder shows what each PC sent and received.</li>
+  </ul>
+</section>
+
+<section id="editor">
+  <h2>Track editor <span class="soon">coming later</span></h2>
+  <p>A track editor is in the works: lay out roads, ramps, loops and hazards, paint the ground, place scenery from the
+    game, set the AI's racing line, and test-drive with one click. Tracks are shared as folders that you drop into the
+    game's <code>mods</code> folder. It needs no game files of its own – it reads them from your patched game.</p>
+</section>
+
+<section id="faq">
+  <h2>FAQ</h2>
+  <details><summary>Is the game included?</summary>
+    <p>No. Nothing of the game is in the downloads or the source code. The patcher reads your own disc image and builds
+      the port on your PC.</p></details>
+  <details><summary>Does it work with the US version or other discs?</summary>
+    <p>Not yet. Only the unmodified PAL release (G4IP52) is supported; the patcher checks the game code and refuses
+      anything else.</p></details>
+  <details><summary>Where is my save?</summary>
+    <p><code>memcard_a.raw</code> in the game folder. Settings are in <code>settings.txt</code>.</p></details>
+  <details><summary>Windows warns before running Patch.cmd</summary>
+    <p>The patcher is a new download Windows doesn't know yet, so SmartScreen may ask once. Choose "More info" ›
+      "Run anyway" if you got it from this project's GitHub releases. The full source code is on GitHub.</p></details>
+  <details><summary>Is this an emulator?</summary>
+    <p>No. The game's PowerPC code is translated into C with <a href="https://github.com/ExpansionPak/DolRecomp">DolRecomp</a>
+      and compiled for your PC; the console's hardware (graphics, sound, disc, controllers) is rewritten for Windows.
+      Dolphin's documentation of the hardware was the reference.</p></details>
+  <details><summary>Can I use mods?</summary>
+    <p>Yes: the game folder has a <code>mods</code> folder for drop-in tracks and characters. The game builds what it
+      needs from your own game files when it starts.</p></details>
+  <details><summary>Who made this?</summary>
+    <p>A fan, working together with Claude (Anthropic's AI model): most of the code and documentation was written by
+      Claude under the author's direction and tested in the game. No AI-generated art or sound is used.</p></details>
+  <details><summary>I found a bug</summary>
+    <p>Please open an <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/issues">issue</a> and include
+      <code>port_log.txt</code> / <code>online_log.txt</code> from the game folder if they exist.</p></details>
+</section>
+
+</main>
+
+<footer>
+  <div class="wrap">
+    <p><b>Unofficial fan project.</b> Not affiliated with, endorsed or sponsored by DreamWorks Animation, Activision,
+      Nintendo or Torus Games. <i>Shrek</i> and all related names are trademarks of their respective owners. This
+      project contains none of their code or assets; you need your own copy of the game.</p>
+    <p>Source code under the <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/blob/main/LICENSE">GPL-3.0</a> ·
+      <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/blob/main/THIRD_PARTY_NOTICES.md">third-party notices</a></p>
+  </div>
+</footer>
+
+</body>
+</html>

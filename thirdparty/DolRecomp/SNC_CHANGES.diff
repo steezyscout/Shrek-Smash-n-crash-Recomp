@@ -1,0 +1,1327 @@
+# Changes made for the Shrek SnC PC port to DolRecomp (GPL-3), against upstream commit 02e27aca1c408cfcb2a4079a3a5b5ab3ae39d340
+# (https://github.com/ExpansionPak/DolRecomp). The files in this folder already include them.
+diff --git a/src/app/pipeline.c b/src/app/pipeline.c
+index d5cb313..e7f223f 100644
+--- a/src/app/pipeline.c
++++ b/src/app/pipeline.c
+@@ -38,6 +38,11 @@
+ 
+ #define DOLC_DEFAULT_CHUNK_INSTRUCTIONS 4096u
+ 
++/* SnC port: chunk entry addresses in ascending order (sections are written in address order), handed to the
++   emitter so cross-chunk calls go direct instead of through the dispatcher */
++static u32 g_snc_chunk_starts[65536];
++static u32 g_snc_chunk_count;
++
+ static u32 c_chunk_instructions(void) {
+     const char* configured = getenv("DOLRECOMP_C_CHUNK_INSTRUCTIONS");
+     if (!configured || !configured[0])
+@@ -2743,9 +2748,51 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+                 return 0;
+             }
+ 
+-            emit_chunk_prototype(header, func_addr);
+-            if (!function_list_add(&funcs, func_addr,
+-                                   func_addr + chunk_count * 4u)) {
++            /* SnC port: DOLRECOMP_FUNCTIONS=<file of hex addresses> splits each file's range into one C function
++               per guest function (a direct call to a function start then enters it without the entry table, and
++               small functions get small frames); without it, one C function per file */
++            static u32* fn_starts;
++            static u32 n_fn_starts;
++            static int fn_loaded;
++            if (!fn_loaded) {
++                fn_loaded = 1;
++                const char* fpath = getenv("DOLRECOMP_FUNCTIONS");
++                FILE* ff = fpath ? fopen(fpath, "r") : NULL;
++                if (ff) {
++                    u32 cap = 1u << 17;
++                    fn_starts = (u32*)malloc(cap * sizeof(u32));
++                    unsigned v;
++                    while (fn_starts && n_fn_starts < cap && fscanf(ff, "%x", &v) == 1) fn_starts[n_fn_starts++] = v;
++                    fclose(ff);
++                    printf("  %u function starts from %s\n", n_fn_starts, fpath);
++                }
++            }
++            u32 job_end = func_addr + chunk_count * 4u;
++            u32* pieces = NULL;
++            u32 npieces = 0;
++            if (n_fn_starts) {
++                pieces = (u32*)malloc((chunk_count + 1u) * sizeof(u32));
++                if (pieces) {
++                    pieces[npieces++] = func_addr;
++                    for (u32 k = 0; k < n_fn_starts; k++)
++                        if (fn_starts[k] > func_addr && fn_starts[k] < job_end && !(fn_starts[k] & 3u) &&
++                            fn_starts[k] > pieces[npieces - 1u])
++                            pieces[npieces++] = fn_starts[k];
++                }
++            }
++            job->pieces = pieces;
++            job->npieces = npieces;
++            int add_ok = 1;
++            for (u32 k = 0; k < (npieces ? npieces : 1u); k++) {
++                u32 ps = npieces ? pieces[k] : func_addr;
++                u32 pe = npieces && k + 1u < npieces ? pieces[k + 1u] : job_end;
++                emit_chunk_prototype(header, ps);
++                /* SnC port: remember every chunk start so cross-chunk `bl`s become direct calls */
++                if (g_snc_chunk_count < sizeof(g_snc_chunk_starts) / sizeof(g_snc_chunk_starts[0]))
++                    g_snc_chunk_starts[g_snc_chunk_count++] = ps;
++                if (!function_list_add(&funcs, ps, pe)) add_ok = 0;
++            }
++            if (!add_ok) {
+                 smc_analysis_free(&smc);
+                 function_list_free(&funcs);
+                 free(chunk_jobs);
+@@ -2761,6 +2808,75 @@ int emit_code_sections_split(const LoadedCodeSection* sections,
+         u32 active_jobs = effective_chunk_jobs(section_job_count, jobs);
+         printf("  writing %u chunks with %u job%s\n", section_job_count,
+                active_jobs, active_jobs == 1 ? "" : "s");
++        emit_set_chunk_table(g_snc_chunk_starts, g_snc_chunk_count);
++        {   /* SnC port: DOLRECOMP_ENTRIES=<file of hex addresses, sorted> -> switch cases only at entries */
++            static u32* entries;
++            static u32 n_entries;
++            const char* path = getenv("DOLRECOMP_ENTRIES");
++            if (path && !entries) {
++                FILE* ef = fopen(path, "r");
++                if (ef) {
++                    u32 cap = 1u << 20;
++                    entries = (u32*)malloc(cap * sizeof(u32));
++                    unsigned v;
++                    while (entries && n_entries < cap && fscanf(ef, "%x", &v) == 1) entries[n_entries++] = v;
++                    fclose(ef);
++                    printf("  %u entry points from %s\n", n_entries, path);
++                } else {
++                    fprintf(stderr, "error: cannot open DOLRECOMP_ENTRIES %s\n", path);
++                }
++            }
++            emit_set_entry_table(entries, n_entries);
++        }
++        {   /* SnC port: DOLRECOMP_HOOKS=<file of hex addresses, sorted> -> snc_hook(ctx, address) calls */
++            static u32* hooks;
++            static u32 n_hooks;
++            const char* path = getenv("DOLRECOMP_HOOKS");
++            if (path && !hooks) {
++                FILE* hf = fopen(path, "r");
++                hooks = (u32*)malloc(4096 * sizeof(u32));
++                unsigned v;
++                while (hf && hooks && n_hooks < 4096 && fscanf(hf, "%x", &v) == 1) hooks[n_hooks++] = v;
++                if (hf) fclose(hf);
++                for (u32 i = 1; i < n_hooks; i++)              /* the emitter binary-searches: keep it sorted */
++                    for (u32 j = i; j > 0 && hooks[j - 1] > hooks[j]; j--) {
++                        u32 t = hooks[j]; hooks[j] = hooks[j - 1]; hooks[j - 1] = t;
++                    }
++                printf("  %u hooks from %s\n", n_hooks, path);
++            }
++            emit_set_hook_table(hooks, n_hooks);
++        }
++        {   /* SnC port: DOLRECOMP_PATCHES=<file>: lines 'ADDR imm|pre|post WORD text' ('#' starts a comment line);
++               WORD = the original instruction, checked by the emitter */
++            static EmitPatch* patches;
++            static u32 n_patches;
++            const char* path = getenv("DOLRECOMP_PATCHES");
++            if (path && !patches) {
++                FILE* pf = fopen(path, "r");
++                if (!pf) { fprintf(stderr, "error: cannot open DOLRECOMP_PATCHES %s\n", path); exit(1); }
++                patches = (EmitPatch*)calloc(4096, sizeof(EmitPatch));
++                char line[1024];
++                while (patches && n_patches < 4096 && fgets(line, sizeof line, pf)) {
++                    unsigned a, w;
++                    char kind[8];
++                    int off = 0;
++                    if (line[0] == '#' || sscanf(line, "%x %7s %x %n", &a, kind, &w, &off) != 3 || !off) continue;
++                    char* text = line + off;
++                    size_t n = strlen(text);
++                    while (n && (text[n - 1] == '\n' || text[n - 1] == '\r' || text[n - 1] == ' ')) text[--n] = 0;
++                    char k = !strcmp(kind, "imm") ? 'i' : !strcmp(kind, "pre") ? 'p' : !strcmp(kind, "post") ? 'a' : 0;
++                    if (!k || !n) { fprintf(stderr, "error: DOLRECOMP_PATCHES: bad line: %s", line); exit(1); }
++                    patches[n_patches++] = (EmitPatch){a, w, k, strdup(text)};
++                }
++                fclose(pf);
++                for (u32 i = 1; i < n_patches; i++)            /* sorted by address (stable: file order kept) */
++                    for (u32 j = i; j > 0 && patches[j - 1].addr > patches[j].addr; j--) {
++                        EmitPatch t = patches[j]; patches[j] = patches[j - 1]; patches[j - 1] = t;
++                    }
++                printf("  %u patches from %s\n", n_patches, path);
++            }
++            emit_set_patch_table(patches, n_patches);
++        }
+         if (!run_chunk_jobs(chunk_jobs, section_job_count, jobs)) {
+             smc_analysis_free(&smc);
+             function_list_free(&funcs);
+diff --git a/src/backend/c_cfg.c b/src/backend/c_cfg.c
+index 3bd8850..dd18561 100644
+--- a/src/backend/c_cfg.c
++++ b/src/backend/c_cfg.c
+@@ -7,10 +7,11 @@
+ 
+ static bool instruction_uses_fallback(const PPCInst* inst) {
+     switch (inst->op) {
+-    case PPC_OP_DCBST:
++    case PPC_OP_DCBST:      /* SnC port: cache maintenance is emitted inline as a no-op */
+     case PPC_OP_DCBF:
+     case PPC_OP_DCBI:
+     case PPC_OP_ICBI:
++        return false;
+     case PPC_OP_UNKNOWN:
+         return true;
+     case PPC_OP_MFSPR:
+@@ -251,6 +252,8 @@ bool c_function_cfg_contains(const CFunctionCFG* cfg, u32 function_address,
+            ((address - function_address) & 3u) == 0;
+ }
+ 
++bool (*g_c_cfg_extra_leader)(u32 address);
++
+ bool c_function_cfg_build(CFunctionCFG* cfg, const PPCInst* insts, u32 count,
+                           u32 function_address) {
+     memset(cfg, 0, sizeof(*cfg));
+@@ -278,6 +281,10 @@ bool c_function_cfg_build(CFunctionCFG* cfg, const PPCInst* insts, u32 count,
+ 
+     for (u32 i = 0; i < count; ++i) {
+         const PPCInst* inst = &insts[i];
++        /* SnC port: every dispatcher entry (function starts, branch targets, return points ...) starts a block,
++           so blocks -- where cycles are charged -- do not depend on how the code is split into chunks */
++        if (g_c_cfg_extra_leader && g_c_cfg_extra_leader(inst->address))
++            cfg->leaders[i] = 1;
+         if (inst->embedded_data)
+             continue;
+         if (instruction_ends_block(inst) && i + 1u < count)
+diff --git a/src/backend/c_cfg.h b/src/backend/c_cfg.h
+index 4f732f2..f95ca9b 100644
+--- a/src/backend/c_cfg.h
++++ b/src/backend/c_cfg.h
+@@ -17,6 +17,8 @@ typedef struct {
+ 
+ bool c_function_cfg_build(CFunctionCFG* cfg, const PPCInst* insts, u32 count,
+                           u32 function_address);
++/* SnC port: addresses that always start a block (the emitter's entry list) */
++extern bool (*g_c_cfg_extra_leader)(u32 address);
+ void c_function_cfg_destroy(CFunctionCFG* cfg);
+ 
+ bool c_function_cfg_contains(const CFunctionCFG* cfg, u32 function_address,
+diff --git a/src/backend/codegen.c b/src/backend/codegen.c
+index 39ed6a2..b31d8db 100644
+--- a/src/backend/codegen.c
++++ b/src/backend/codegen.c
+@@ -34,10 +34,22 @@ int emit_chunk_file(const ChunkJob* job) {
+ 
+     fprintf(chunk, "// DolRecomp output\n");
+     fprintf(chunk, "#include \"../%s\"\n\n", job->include_name);
+-    if (!emit_function(chunk, job->insts, job->count, job->func_addr)) {
+-        fclose(chunk);
+-        remove(job->path);
+-        return 0;
++    if (!job->npieces) {
++        if (!emit_function(chunk, job->insts, job->count, job->func_addr)) {
++            fclose(chunk);
++            remove(job->path);
++            return 0;
++        }
++    }
++    /* SnC port: one C function per guest function in this file's range */
++    for (u32 k = 0; k < job->npieces; k++) {
++        u32 start = job->pieces[k];
++        u32 end = k + 1u < job->npieces ? job->pieces[k + 1u] : job->func_addr + job->count * 4u;
++        if (!emit_function(chunk, job->insts + (start - job->func_addr) / 4u, (end - start) / 4u, start)) {
++            fclose(chunk);
++            remove(job->path);
++            return 0;
++        }
+     }
+ 
+     if (fclose(chunk) != 0) {
+diff --git a/src/backend/codegen.h b/src/backend/codegen.h
+index 8cacd0a..ce67e9a 100644
+--- a/src/backend/codegen.h
++++ b/src/backend/codegen.h
+@@ -13,6 +13,9 @@ typedef struct {
+     const PPCInst* insts;
+     u32 count;
+     u32 func_addr;
++    /* SnC port: start addresses of the C functions in this file (guest function starts; npieces 0: one) */
++    const u32* pieces;
++    u32 npieces;
+     char path[1200];
+     char include_name[512];
+ } ChunkJob;
+diff --git a/src/backend/dispatch.c b/src/backend/dispatch.c
+index ebe61b4..788a0f8 100644
+--- a/src/backend/dispatch.c
++++ b/src/backend/dispatch.c
+@@ -23,7 +23,7 @@ static DispatchLookupMode dispatch_lookup_mode(void) {
+ }
+ 
+ void emit_chunk_prototype(FILE* out, u32 func_addr) {
+-    fprintf(out, "void func_%08X(CPUState* ctx);\n", func_addr);
++    fprintf(out, "DOLRECOMP_CHUNK_CC void func_%08X(CPUState* ctx);\n", func_addr);
+ }
+ 
+ void function_list_free(FunctionList* list) {
+@@ -323,7 +323,7 @@ void emit_function_lookup(FILE* out, const FunctionList* funcs,
+ 
+ void emit_dispatch_helpers(FILE* out, const FunctionList* funcs, u32 entry_point) {
+     fprintf(out, "\n#define DOLRECOMP_ENTRY_POINT 0x%08Xu\n", entry_point);
+-    fprintf(out, "\ntypedef void (*DolRecompFunction)(CPUState* ctx);\n");
++    fprintf(out, "\ntypedef void (DOLRECOMP_CHUNK_CC *DolRecompFunction)(CPUState* ctx);\n");
+     fprintf(out, "\n#if defined(__GNUC__) || defined(__clang__)\n");
+     fprintf(out, "#define DOLRECOMP_UNUSED __attribute__((unused))\n");
+     fprintf(out, "#else\n");
+diff --git a/src/backend/emitter.c b/src/backend/emitter.c
+index 45c3286..9d6bc19 100644
+--- a/src/backend/emitter.c
++++ b/src/backend/emitter.c
+@@ -4,6 +4,16 @@
+ #include "emitter.h"
+ #include "backend/c_cfg.h"
+ 
++#include <stdlib.h>
++#include <string.h>
++
++/* SnC port: per-function analysis results (F1 float typing, lfd_pair), set by emit_function */
++static _Thread_local const PPCInst* g_ft_base;
++static _Thread_local u32 g_ft_count;
++static _Thread_local const u32* g_ft_s0;       /* bit r: ps0 of FPR r is a single, before the instruction */
++static _Thread_local const u32* g_ft_s1;       /* the same for ps1 */
++static _Thread_local const u8* g_ft_blk;       /* 1: a block starts here (label, hook, patch) */
++
+ static u32 cr_field_shift(u8 crf) {
+     return 4u * (7u - (u32)crf);
+ }
+@@ -28,7 +38,7 @@ static void emit_set_cr0_from_gpr(FILE* out, u8 reg) {
+     fprintf(out, "        if (cr_value < 0)  cr_bits |= 0x8u;\n");
+     fprintf(out, "        if (cr_value > 0)  cr_bits |= 0x4u;\n");
+     fprintf(out, "        if (cr_value == 0) cr_bits |= 0x2u;\n");
+-    fprintf(out, "        cr_bits |= (ctx->xer >> 31) & 1u;\n");
++    fprintf(out, "        cr_bits |= SNC_XER_SO(ctx);\n");   /* SnC port: XER[SO], see snc_cpu.h */
+     fprintf(out, "        ctx->cr = (ctx->cr & 0x0FFFFFFFu) | (cr_bits << 28);\n");
+ }
+ 
+@@ -46,7 +56,7 @@ static void emit_compare_s32(FILE* out, u8 crf, const char* lhs, const char* rhs
+     fprintf(out, "        if (val_a < val_b)  cr_bits |= 0x8u;\n");
+     fprintf(out, "        if (val_a > val_b)  cr_bits |= 0x4u;\n");
+     fprintf(out, "        if (val_a == val_b) cr_bits |= 0x2u;\n");
+-    fprintf(out, "        cr_bits |= (ctx->xer >> 31) & 1u;\n");
++    fprintf(out, "        cr_bits |= SNC_XER_SO(ctx);\n");   /* SnC port: XER[SO], see snc_cpu.h */
+     fprintf(out, "        ctx->cr = (ctx->cr & ~(0xFu << %u)) | (cr_bits << %u);\n",
+             shift, shift);
+     fprintf(out, "    }\n");
+@@ -62,7 +72,7 @@ static void emit_compare_u32(FILE* out, u8 crf, const char* lhs, const char* rhs
+     fprintf(out, "        if (val_a < val_b)  cr_bits |= 0x8u;\n");
+     fprintf(out, "        if (val_a > val_b)  cr_bits |= 0x4u;\n");
+     fprintf(out, "        if (val_a == val_b) cr_bits |= 0x2u;\n");
+-    fprintf(out, "        cr_bits |= (ctx->xer >> 31) & 1u;\n");
++    fprintf(out, "        cr_bits |= SNC_XER_SO(ctx);\n");   /* SnC port: XER[SO], see snc_cpu.h */
+     fprintf(out, "        ctx->cr = (ctx->cr & ~(0xFu << %u)) | (cr_bits << %u);\n",
+             shift, shift);
+     fprintf(out, "    }\n");
+@@ -89,7 +99,15 @@ static void emit_fcompare(FILE* out, const PPCInst* inst) {
+             inst->op == PPC_OP_FCMPO ? "true" : "false");
+ }
+ 
++static _Thread_local const char* g_imm_expr;
++static _Thread_local bool g_imm_used;
+ static void emit_dform_ea(FILE* out, u8 ra, s16 simm, bool update) {
++    if (g_imm_expr) {                                        /* SnC port: displacement from DOLRECOMP_PATCHES */
++        g_imm_used = true;
++        if (ra == 0 && !update) fprintf(out, "(u32)(s32)(%s)", g_imm_expr);
++        else fprintf(out, "ctx->gpr[%u] + (u32)(s32)(%s)", ra, g_imm_expr);
++        return;
++    }
+     if (ra == 0 && !update) {
+         fprintf(out, "(u32)(s32)(%d)", (int)simm);
+     } else {
+@@ -159,8 +177,136 @@ static void emit_storex(FILE* out, const PPCInst* inst, const char* write_func,
+     fprintf(out, "    }\n");
+ }
+ 
++/* SnC port: the int -> float idiom. `stw rH, d(r1); stw rL, d+4(r1); lfd f, d(r1)` (with a few instructions
++   between) builds a double from two words on the stack; on x86 the 8-byte load of two in-flight 4-byte stores
++   cannot be forwarded and stalls. When the two stores are in the same block, nothing between them and the load
++   writes r1, rH or rL or stores anything else, the load's value is (rH << 32) | rL: the emitter takes it from the
++   registers (the stores still happen, RAM is the same). The stack is RAM, so the load had no other effect. Only
++   these instructions may come between (their written GPR is checked): stw / stb / sth with base r1 to other
++   bytes, li / lis / addi / addis, ori / oris / xori / xoris / andi. / andis., rlwinm, extsh / extsb,
++   lwz / lhz / lha / lbz (no update), float arithmetic and float loads without update. */
++static int gpr_written(const PPCInst* in) {   /* -1: none, -2: not allowed between, else the GPR written */
++    switch (in->op) {
++    case PPC_OP_ADDI: case PPC_OP_ADDIS: case PPC_OP_LWZ: case PPC_OP_LHZ: case PPC_OP_LHA: case PPC_OP_LBZ:
++        return in->rD;
++    case PPC_OP_ORI: case PPC_OP_ORIS: case PPC_OP_XORI: case PPC_OP_XORIS: case PPC_OP_ANDI: case PPC_OP_ANDIS:
++    case PPC_OP_RLWINM: case PPC_OP_EXTSH: case PPC_OP_EXTSB:
++        return in->rA;
++    case PPC_OP_LFS: case PPC_OP_LFD: case PPC_OP_LFSX: case PPC_OP_LFDX:
++    case PPC_OP_FADDS: case PPC_OP_FSUBS: case PPC_OP_FMULS: case PPC_OP_FDIVS: case PPC_OP_FADD: case PPC_OP_FSUB:
++    case PPC_OP_FMUL: case PPC_OP_FDIV: case PPC_OP_FMR: case PPC_OP_FNEG: case PPC_OP_FABS: case PPC_OP_FRSP:
++    case PPC_OP_FMADDS: case PPC_OP_FMSUBS: case PPC_OP_FMADD: case PPC_OP_FMSUB:
++        return -1;
++    default:
++        return -2;
++    }
++}
++static bool lfd_pair(const PPCInst* inst, u8* hreg, u8* lreg) {
++    if (!g_ft_base || inst < g_ft_base || inst >= g_ft_base + g_ft_count || !g_ft_blk || inst->rA != 1)
++        return false;
++    {   static int on = -1;
++        if (on < 0) { const char* e = getenv("DOLRECOMP_LFDPAIR"); on = !(e && e[0] == '0'); }
++        if (!on) return false; }
++    const u32 idx = (u32)(inst - g_ft_base);
++    const s32 d = inst->simm;
++    int hi = -1, lo = -1;                      /* registers stored at d and d + 4, once found */
++    u32 written = 0;                           /* GPRs written between that store and the load */
++    for (u32 k = 1; k <= 8 && k <= idx; k++) {
++        const PPCInst* p = inst - k;
++        if (g_ft_blk[idx - k + 1]) break;      /* a block starts between p and the load */
++        bool st = p->op == PPC_OP_STW || p->op == PPC_OP_STB || p->op == PPC_OP_STH;
++        if (st) {
++            if (p->rA != 1) return false;
++            s32 o = p->simm, n = p->op == PPC_OP_STW ? 4 : p->op == PPC_OP_STH ? 2 : 1;
++            bool overlaps = o < d + 8 && o + n > d;
++            if (overlaps) {
++                if (p->op != PPC_OP_STW || (o != d && o != d + 4)) return false;
++                int* slot = o == d ? &hi : &lo;
++                if (*slot >= 0) continue;          /* an older store to the same word: overwritten later */
++                if (written & (1u << p->rS)) return false;
++                *slot = p->rS;
++                if (hi >= 0 && lo >= 0) { *hreg = (u8)hi; *lreg = (u8)lo; return true; }
++            }
++            continue;
++        }
++        int w = gpr_written(p);
++        if (w == -2) return false;
++        if (w >= 0) {
++            if (w == 1) return false;
++            written |= 1u << w;
++        }
++    }
++    return false;
++}
++
++/* The float -> int idiom: `fctiwz f, ...; stfd f, d(r1); lwz r, d+4(r1)` (or d: the high word). The 4-byte load
++   right after the 8-byte store takes the word from the FPR's bits (the store still happens). Same conditions as
++   lfd_pair: same block, nothing between writes r1 or that FPR or stores over the word. */
++static int fpr_written(const PPCInst* in) {   /* -1: none, -2: not allowed between, else the FPR written */
++    switch (in->op) {
++    case PPC_OP_ADDI: case PPC_OP_ADDIS: case PPC_OP_LWZ: case PPC_OP_LHZ: case PPC_OP_LHA: case PPC_OP_LBZ:
++    case PPC_OP_ORI: case PPC_OP_ORIS: case PPC_OP_XORI: case PPC_OP_XORIS: case PPC_OP_ANDI: case PPC_OP_ANDIS:
++    case PPC_OP_RLWINM: case PPC_OP_EXTSH: case PPC_OP_EXTSB:
++        return -1;
++    case PPC_OP_LFS: case PPC_OP_LFD: case PPC_OP_LFSX: case PPC_OP_LFDX:
++    case PPC_OP_FADDS: case PPC_OP_FSUBS: case PPC_OP_FMULS: case PPC_OP_FDIVS: case PPC_OP_FADD: case PPC_OP_FSUB:
++    case PPC_OP_FMUL: case PPC_OP_FDIV: case PPC_OP_FMR: case PPC_OP_FNEG: case PPC_OP_FABS: case PPC_OP_FRSP:
++    case PPC_OP_FMADDS: case PPC_OP_FMSUBS: case PPC_OP_FMADD: case PPC_OP_FMSUB: case PPC_OP_FCTIWZ:
++    case PPC_OP_FCTIW:
++        return in->rD;
++    default:
++        return -2;
++    }
++}
++static bool lwz_from_stfd(const PPCInst* inst, u8* freg, bool* high) {
++    if (!g_ft_base || inst < g_ft_base || inst >= g_ft_base + g_ft_count || !g_ft_blk || inst->rA != 1 ||
++        inst->rD == 1)
++        return false;
++    {   static int on = -1;
++        if (on < 0) { const char* e = getenv("DOLRECOMP_LFDPAIR"); on = !(e && e[0] == '0'); }
++        if (!on) return false; }
++    const u32 idx = (u32)(inst - g_ft_base);
++    const s32 d = inst->simm;
++    u32 fwritten = 0;
++    for (u32 k = 1; k <= 8 && k <= idx; k++) {
++        const PPCInst* p = inst - k;
++        if (g_ft_blk[idx - k + 1]) break;
++        if (p->op == PPC_OP_STFD) {
++            if (p->rA != 1) return false;
++            s32 o = p->simm;
++            if (o < d + 4 && o + 8 > d) {                 /* covers the word? */
++                if (o != d && o != d - 4) return false;
++                if (fwritten & (1u << p->rS)) return false;
++                *freg = p->rS; *high = o == d;
++                return true;
++            }
++            continue;
++        }
++        if (p->op == PPC_OP_STW || p->op == PPC_OP_STB || p->op == PPC_OP_STH || p->op == PPC_OP_STFS) {
++            if (p->rA != 1) return false;
++            s32 o = p->simm, n = p->op == PPC_OP_STB ? 1 : p->op == PPC_OP_STH ? 2 : 4;
++            if (o < d + 4 && o + n > d) return false;     /* a later store over the word */
++            continue;
++        }
++        int g = gpr_written(p);
++        if (g == -2) return false;
++        if (g == 1) return false;
++        int f = fpr_written(p);
++        if (f == -2) return false;
++        if (f >= 0) fwritten |= 1u << f;
++    }
++    return false;
++}
++
+ static void emit_fload(FILE* out, const PPCInst* inst, bool single,
+                        bool update) {
++    u8 hreg, lreg;
++    if (!single && !update && lfd_pair(inst, &hreg, &lreg)) {
++        fprintf(out, "    /* int -> float idiom: the two words just stored (SnC port, lfd_pair) */\n");
++        fprintf(out, "    ctx->fpr[%u] = dolrecomp_f64_from_bits(((u64)ctx->gpr[%u] << 32) | ctx->gpr[%u]);\n",
++                inst->rD, hreg, lreg);
++        return;
++    }
+     fprintf(out, "    {\n");
+     fprintf(out, "        u32 ea = ");
+     emit_dform_ea(out, inst->rA, inst->simm, update);
+@@ -318,6 +464,173 @@ static bool branch_target_is_local(u32 func_start, u32 func_end, u32 target) {
+ static const u32* g_chunk_starts = NULL;
+ static u32 g_chunk_count = 0;
+ 
++/* SnC port: addresses where the dispatcher may enter recompiled code (sorted). When set, a chunk's switch only
++   gets cases for these, its first instruction and its return targets instead of every instruction: fewer
++   control-flow merges, so the C compiler can keep guest state in host registers across instructions. */
++static const u32* g_entries = NULL;
++static u32 g_entry_count = 0;
++static _Thread_local u32 g_cur_func_end;      /* end of the chunk being emitted (chunks are emitted in parallel) */
++static _Thread_local bool g_fp_checked;       /* MSR[FP] already checked in the current straight-line block */
++
++/* SnC port, F1 float typing: which FPR halves hold a value that is exactly a single (an f32 widened to f64), per
++   instruction, known at recompile time. Block-local: every label (block start, return point, entry), hook and
++   patched instruction forgets everything; calls end blocks. Producers: single loads (lfs, psq_l), single-precision
++   arithmetic (results are rounded to single, both halves), paired-single arithmetic; moves / merges / sign ops
++   carry the fact over. Uses (DOLRECOMP_FTYPE=0 turns them off): a multiplier known single needs no force-25-bit
++   rounding (a single has its low 29 mantissa bits clear, so the rounding is the identity for every value,
++   infinities and NaNs included) -> the *_t helper variants (CPU header; they default to the plain ones). */
++static int g_ft_on = -1;
++static bool ft_enabled(void) {
++    if (g_ft_on < 0) { const char* e = getenv("DOLRECOMP_FTYPE"); g_ft_on = !(e && e[0] == '0'); }
++    return g_ft_on != 0;
++}
++static bool ft_single0(const PPCInst* inst, u8 r) {
++    if (!g_ft_base || inst < g_ft_base || inst >= g_ft_base + g_ft_count || !ft_enabled()) return false;
++    return (g_ft_s0[inst - g_ft_base] >> r) & 1u;
++}
++static bool ft_single1(const PPCInst* inst, u8 r) {
++    if (!g_ft_base || inst < g_ft_base || inst >= g_ft_base + g_ft_count || !ft_enabled()) return false;
++    return (g_ft_s1[inst - g_ft_base] >> r) & 1u;
++}
++/* the facts after one instruction */
++static void ft_transfer(const PPCInst* in, u32* s0, u32* s1) {
++    const u32 d = 1u << (in->rD & 31u);
++    const u32 a0 = (*s0 >> in->rA) & 1u, a1 = (*s1 >> in->rA) & 1u;
++    const u32 b0 = (*s0 >> in->rB) & 1u, b1 = (*s1 >> in->rB) & 1u;
++    const u32 c0 = (*s0 >> in->rC) & 1u, c1 = (*s1 >> in->rC) & 1u;
++#define FT_SET(v0, v1) do { *s0 = (*s0 & ~d) | ((v0) ? d : 0u); *s1 = (*s1 & ~d) | ((v1) ? d : 0u); } while (0)
++    switch (in->op) {
++    /* single results in both halves */
++    case PPC_OP_LFS: case PPC_OP_LFSU: case PPC_OP_LFSX: case PPC_OP_LFSUX:
++    case PPC_OP_PSQ_L: case PPC_OP_PSQ_LU: case PPC_OP_PSQ_LX: case PPC_OP_PSQ_LUX:
++    case PPC_OP_FADDS: case PPC_OP_FSUBS: case PPC_OP_FMULS: case PPC_OP_FDIVS:
++    case PPC_OP_FMADDS: case PPC_OP_FMSUBS: case PPC_OP_FNMADDS: case PPC_OP_FNMSUBS: case PPC_OP_FRSP:
++    case PPC_OP_PS_ADD: case PPC_OP_PS_SUB: case PPC_OP_PS_MUL: case PPC_OP_PS_DIV:
++    case PPC_OP_PS_MADD: case PPC_OP_PS_MSUB: case PPC_OP_PS_NMADD: case PPC_OP_PS_NMSUB:
++    case PPC_OP_PS_MULS0: case PPC_OP_PS_MULS1: case PPC_OP_PS_MADDS0: case PPC_OP_PS_MADDS1:
++    case PPC_OP_PS_SUM0: case PPC_OP_PS_SUM1: case PPC_OP_PS_NEG: case PPC_OP_PS_ABS: case PPC_OP_PS_NABS:
++        FT_SET(1, 1); break;
++    /* copies */
++    case PPC_OP_PS_MR: FT_SET(b0, b1); break;
++    case PPC_OP_PS_MERGE00: FT_SET(a0, b0); break;
++    case PPC_OP_PS_MERGE01: FT_SET(a0, b1); break;
++    case PPC_OP_PS_MERGE10: FT_SET(a1, b0); break;
++    case PPC_OP_PS_MERGE11: FT_SET(a1, b1); break;
++    case PPC_OP_PS_SEL: FT_SET(c0 & b0, c1 & b1); break;
++    /* ps0 only; ps1 kept */
++    case PPC_OP_FMR: case PPC_OP_FNEG: case PPC_OP_FABS: case PPC_OP_FNABS:
++        *s0 = (*s0 & ~d) | (b0 ? d : 0u); break;
++    case PPC_OP_FSEL: *s0 = (*s0 & ~d) | ((c0 & b0) ? d : 0u); break;
++    case PPC_OP_LFD: case PPC_OP_LFDU: case PPC_OP_LFDX: case PPC_OP_LFDUX:
++    case PPC_OP_FADD: case PPC_OP_FSUB: case PPC_OP_FMUL: case PPC_OP_FDIV:
++    case PPC_OP_FMADD: case PPC_OP_FMSUB: case PPC_OP_FNMADD: case PPC_OP_FNMSUB:
++    case PPC_OP_FCTIW: case PPC_OP_FCTIWZ: case PPC_OP_FRSQRTE: case PPC_OP_MFFS:
++        *s0 &= ~d; break;
++    /* not known: both halves */
++    case PPC_OP_FRES: case PPC_OP_PS_RES: case PPC_OP_PS_RSQRTE:
++        FT_SET(0, 0); break;
++    /* stores, compares, FPSCR moves: no FPR changes */
++    case PPC_OP_STFS: case PPC_OP_STFSU: case PPC_OP_STFSX: case PPC_OP_STFSUX: case PPC_OP_STFD:
++    case PPC_OP_STFDU: case PPC_OP_STFDX: case PPC_OP_STFDUX: case PPC_OP_STFIWX:
++    case PPC_OP_PSQ_ST: case PPC_OP_PSQ_STU: case PPC_OP_PSQ_STX: case PPC_OP_PSQ_STUX:
++    case PPC_OP_FCMPU: case PPC_OP_FCMPO: case PPC_OP_PS_CMPU0: case PPC_OP_PS_CMPO0: case PPC_OP_PS_CMPU1:
++    case PPC_OP_PS_CMPO1: case PPC_OP_MTFSB0: case PPC_OP_MTFSB1: case PPC_OP_MCRFS: case PPC_OP_MTFSF:
++    case PPC_OP_MTFSFI:
++        break;
++    /* anything that can run other code or an unknown instruction: forget everything */
++    case PPC_OP_UNKNOWN: case PPC_OP_SC: case PPC_OP_RFI: case PPC_OP_TW: case PPC_OP_TWI: case PPC_OP_MTMSR:
++    case PPC_OP_B: case PPC_OP_BC: case PPC_OP_BCLR: case PPC_OP_BCCTR: case PPC_OP_COUNT:
++        *s0 = *s1 = 0; break;
++    default:                                   /* integer, branch-free system and cache instructions */
++        break;
++    }
++#undef FT_SET
++}
++/* SnC port: DOLRECOMP_HOOKS -- before the instruction at each of these addresses the generated code calls
++   snc_hook(ctx, address) in the runtime (idle-loop skipping and similar). Sorted. */
++static const u32* g_hooks = NULL;
++static u32 g_hook_count = 0;
++void emit_set_hook_table(const u32* hooks, u32 count) { g_hooks = count ? hooks : NULL; g_hook_count = count; }
++static bool is_hook(u32 addr) {
++    for (u32 lo = 0, hi = g_hook_count; lo < hi;) {
++        u32 mid = lo + (hi - lo) / 2u;
++        if (g_hooks[mid] == addr) return true;
++        if (g_hooks[mid] < addr) lo = mid + 1u; else hi = mid;
++    }
++    return false;
++}
++/* SnC port: DOLRECOMP_PATCHES -- per instruction, checked against the original word: 'imm' makes the instruction's
++   immediate / displacement a C expression evaluated at run time (runtime registries: counts and table addresses),
++   'pre' / 'post' emit a C statement before / after it. Blocks and cycle charges stay exactly as they were, so with
++   the stock registry values the generated code computes the same results. Sorted by address. */
++static const EmitPatch* g_patches = NULL;
++static u32 g_patch_count = 0;
++void emit_set_patch_table(const EmitPatch* patches, u32 count) { g_patches = count ? patches : NULL; g_patch_count = count; }
++static bool has_patch(u32 addr) {
++    u32 lo = 0, hi = g_patch_count;
++    while (lo < hi) { u32 mid = lo + (hi - lo) / 2u; if (g_patches[mid].addr < addr) lo = mid + 1u; else hi = mid; }
++    return lo < g_patch_count && g_patches[lo].addr == addr;
++}
++/* g_imm_expr / g_imm_used (above emit_dform_ea): the immediate replacement for the instruction being emitted */
++static const char* simm_text(const PPCInst* inst, char* buf, size_t n) {
++    if (g_imm_expr) { g_imm_used = true; snprintf(buf, n, "(s32)(%s)", g_imm_expr); }
++    else snprintf(buf, n, "%d", (int)inst->simm);
++    return buf;
++}
++static const char* uimm_text(const PPCInst* inst, char* buf, size_t n) {
++    if (g_imm_expr) { g_imm_used = true; snprintf(buf, n, "(u32)(%s)", g_imm_expr); }
++    else snprintf(buf, n, "0x%04Xu", inst->uimm);
++    return buf;
++}
++
++static void emit_hook(FILE* out, u32 addr) {
++    if (g_hooks && is_hook(addr))
++        fprintf(out, "    if (SNC_CALL_HOOK(0x%08Xu)) return;   /* hook handled it: pc set by the runtime */\n", addr);
++}
++
++/* SnC port, in a chunk function: a hook that ran a piece of guest code natively and wants execution to go on at
++   pc right away (as the guest code would have, without a dispatcher round trip) sets g_snc_hook_goto; when pc is
++   an entry of this chunk the code jumps there. Otherwise (pc elsewhere, or the native code stopped where the
++   generated code would have returned, e.g. its cycle budget ran out) it returns as before. */
++static void emit_hook_in_chunk(FILE* out, u32 addr, u32 func_addr, u32 count) {
++    if (!(g_hooks && is_hook(addr)))
++        return;
++    if (!g_entries) {
++        emit_hook(out, addr);
++        return;
++    }
++    fprintf(out, "    if (SNC_CALL_HOOK(0x%08Xu)) {   /* hook handled it: pc set by the runtime */\n", addr);
++    fprintf(out, "        if (g_snc_hook_goto) {\n");
++    fprintf(out, "            u32 o_ = ctx->pc - 0x%08Xu;\n", func_addr);
++    fprintf(out, "            g_snc_hook_goto = 0;\n");
++    fprintf(out, "            if (o_ < %uu && !(o_ & 3u) && snc_entry_idx[o_ >> 2])\n", count * 4u);
++    fprintf(out, "                goto *snc_entry_lbl[snc_entry_idx[o_ >> 2]];\n");
++    fprintf(out, "        }\n");
++    fprintf(out, "        return;\n    }\n");
++}
++
++static bool entry_leader(u32 addr);
++void emit_set_entry_table(const u32* entries, u32 count) {
++    g_entries = count ? entries : NULL;
++    g_entry_count = count;
++    /* SnC port: with one C function per guest function (DOLRECOMP_FUNCTIONS), every entry starts a block, so the
++       blocks -- where cycles are charged -- are the same as with 16 KB chunks (exact comparisons between the two) */
++    g_c_cfg_extra_leader = count && getenv("DOLRECOMP_FUNCTIONS") ? entry_leader : NULL;
++}
++
++static bool is_entry(u32 addr) {
++    u32 lo = 0, hi = g_entry_count;
++    while (lo < hi) {
++        u32 mid = lo + (hi - lo) / 2u;
++        if (g_entries[mid] < addr) lo = mid + 1u;
++        else hi = mid;
++    }
++    return lo < g_entry_count && g_entries[lo] == addr;
++}
++
++void emit_set_entry_table(const u32* entries, u32 count);
++static bool entry_leader(u32 addr) { return g_entries && is_entry(addr); }
++
+ void emit_set_chunk_table(const u32* starts, u32 count) {
+     g_chunk_starts = count ? starts : NULL;
+     g_chunk_count = count ? count : 0;
+@@ -365,16 +678,41 @@ static bool emit_cross_chunk_call(FILE* out, const PPCInst* inst,
+ 
+     fprintf(out, "            ctx->pc = 0x%08Xu;\n", inst->branch_target);
+     fprintf(out, "            if (dolrecomp_call_enter()) {\n");
+-    fprintf(out, "                void func_%08X(CPUState* ctx);\n", target_chunk);
+-    fprintf(out, "                func_%08X(ctx);\n", target_chunk);
++    fprintf(out, "                DOLRECOMP_CHUNK_CC void func_%08X(CPUState* ctx);\n", target_chunk);
++    fprintf(out, "                SNC_CALL_CHUNK(func_%08X);\n", target_chunk);
+     fprintf(out, "                dolrecomp_call_leave();\n");
+-    fprintf(out, "                if (ctx->pc == 0x%08Xu) goto label_%08X;\n",
++    /* SnC port: the budget is checked where a return lands, as the return dispatch does for returns inside
++       the chunk, so where events are taken does not depend on chunk boundaries */
++    fprintf(out, "                if (ctx->pc == 0x%08Xu) { if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) return; goto label_%08X; }\n",
+             continuation, continuation);
+     fprintf(out, "            }\n");
+     fprintf(out, "            return;\n");
+     return true;
+ }
+ 
++/* SnC port: a transfer that leaves this chunk without returning (a tail branch, falling through into the next
++   chunk) runs the target chunk directly, in tail position, while the cycle budget lasts. The host chain of direct
++   calls is kept: when the target returns (blr), pc is the continuation our caller checks for. Without this, every
++   such transfer unwound all pending callers through the dispatcher, one dispatch per return. */
++static void emit_tail_transfer(FILE* out, u32 target, const char* indent, u32 from) {
++    u32 chunk = g_entries ? chunk_start_for(target) : 0;
++    fprintf(out, "%sctx->pc = 0x%08Xu;\n", indent, target);
++    if (chunk) {
++        /* SnC port: only backward transfers (loops) check the budget, forward ones never do, whatever the
++           chunk boundaries */
++        if (target <= from)
++            fprintf(out, "%sif (ctx->downcount > -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET && dolrecomp_call_enter()) {\n",
++                    indent);
++        else
++            fprintf(out, "%sif (dolrecomp_call_enter()) {\n", indent);
++        fprintf(out, "%s    DOLRECOMP_CHUNK_CC void func_%08X(CPUState* ctx);\n", indent, chunk);
++        fprintf(out, "%s    SNC_CALL_CHUNK(func_%08X);\n", indent, chunk);
++        fprintf(out, "%s    dolrecomp_call_leave();\n", indent);
++        fprintf(out, "%s}\n", indent);
++    }
++    fprintf(out, "%sreturn;\n", indent);
++}
++
+ static void emit_direct_branch(FILE* out, const PPCInst* inst,
+                                bool local_target, bool direct_backedge,
+                                u32 func_start, u32 func_end) {
+@@ -383,12 +721,7 @@ static void emit_direct_branch(FILE* out, const PPCInst* inst,
+     if (inst->lk) {
+         fprintf(out, "            ctx->lr = 0x%08Xu;\n", inst->address + 4);
+         if (local_target) {
+-            if (local_backward) {
+-                fprintf(out, "            if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) {\n");
+-                fprintf(out, "                ctx->pc = 0x%08Xu;\n", inst->branch_target);
+-                fprintf(out, "                return;\n");
+-                fprintf(out, "            }\n");
+-            }
++            /* SnC port: calls never check the budget (a cross-chunk call does not either) */
+             fprintf(out, "            goto label_%08X;\n", inst->branch_target);
+         } else if (!emit_cross_chunk_call(out, inst, func_start, func_end)) {
+             fprintf(out, "            ctx->pc = 0x%08Xu;\n", inst->branch_target);
+@@ -410,8 +743,7 @@ static void emit_direct_branch(FILE* out, const PPCInst* inst,
+     } else if (local_target) {
+         fprintf(out, "            goto label_%08X;\n", inst->branch_target);
+     } else {
+-        fprintf(out, "            ctx->pc = 0x%08Xu;\n", inst->branch_target);
+-        fprintf(out, "            return;\n");
++        emit_tail_transfer(out, inst->branch_target, "            ", inst->address);
+     }
+ }
+ 
+@@ -427,6 +759,41 @@ static void emit_dynamic_branch(FILE* out, const PPCInst* inst,
+         fprintf(out, "            ctx->lr = 0x%08Xu;\n", inst->address + 4);
+     }
+     fprintf(out, "            ctx->pc = target;\n");
++    /* SnC port (with an entry table): an indirect call (blrl / bctrl) whose return point is in this chunk calls
++       the target's chunk directly through the runtime (snc_dyncall) and resumes in place when the callee returns
++       to it, instead of a dispatcher round trip for the call and another for the return. */
++    if (inst->lk && g_entries && inst->address + 4u >= function_address &&
++        inst->address + 4u < g_cur_func_end) {
++        u32 cont = inst->address + 4u;
++        fprintf(out, "            if (dolrecomp_call_enter()) {\n");
++        fprintf(out, "                void snc_dyncall(CPUState* ctx);\n");
++        fprintf(out, "                SNC_CALL_CHUNK(snc_dyncall);\n");
++        fprintf(out, "                dolrecomp_call_leave();\n");
++        fprintf(out, "                if (ctx->pc == 0x%08Xu) { if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) return; goto label_%08X; }\n", cont, cont);
++        fprintf(out, "            }\n");
++    }
++    /* SnC port: an indirect jump (bctr: jump tables, tail calls through pointers) runs its target in tail
++       position like emit_tail_transfer; returns (blr) still go back to the caller. */
++    if (!inst->lk && g_entries && strstr(target_expr, "ctr")) {
++        /* the budget check first (an indirect jump always checks), then a target inside this C function (jump
++           tables, loops through one) is reached through the entry table in place, not with a nested call that
++           would grow the host stack every time round such a loop */
++        fprintf(out, "            if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) return;\n");
++        fprintf(out, "            {\n");
++        fprintf(out, "                u32 o_ = target - 0x%08Xu;\n", function_address);
++        fprintf(out, "                if (o_ < %uu && !(o_ & 3u) && snc_entry_idx[o_ >> 2]) goto *snc_entry_lbl[snc_entry_idx[o_ >> 2]];\n",
++                g_cur_func_end - function_address);
++        fprintf(out, "            }\n");
++        fprintf(out, "            if (dolrecomp_call_enter()) {\n");
++        fprintf(out, "                void snc_dyncall(CPUState* ctx);\n");
++        fprintf(out, "                SNC_CALL_CHUNK(snc_dyncall);\n");
++        fprintf(out, "                dolrecomp_call_leave();\n");
++        fprintf(out, "            }\n");
++        fprintf(out, "            return;\n");
++        fprintf(out, "        }\n");
++        fprintf(out, "    }\n");
++        return;
++    }
+     if (route_local_returns)
+         fprintf(out, "            goto return_dispatch_%08X;\n", function_address);
+     else
+@@ -496,6 +863,15 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "#ifndef DOLRECOMP_C_LOOP_CYCLE_BUDGET\n"
+         "#define DOLRECOMP_C_LOOP_CYCLE_BUDGET 256\n"
+         "#endif\n"
++        "/* SnC port: calling convention of the chunk functions (the build passes preserve_none: a chunk call\n"
++        "   saves no host registers; every guest register lives in ctx anyway) */\n"
++        "#ifndef DOLRECOMP_CHUNK_CC\n"
++        "#define DOLRECOMP_CHUNK_CC\n"
++        "#endif\n"
++        "/* SnC port: after mtmsr (the CPU header can end the block when interrupts become enabled) */\n"
++        "#ifndef SNC_MTMSR_HOOK\n"
++        "#define SNC_MTMSR_HOOK(c) ((void)0)\n"
++        "#endif\n"
+         "\n"
+         "/* Cross-chunk calls turn guest recursion into host recursion, and a\n"
+         "   chunk frame is not small. Without a ceiling a deep guest call chain\n"
+@@ -509,9 +885,28 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "#define DOLRECOMP_C_MAX_CALL_DEPTH 24\n"
+         "#endif\n"
+         "extern unsigned dolrecomp_call_depth;\n"
++        "extern unsigned dolrecomp_call_fallbacks;   /* SnC port: how often the limit was hit */\n"
++        "#ifdef DOLRECOMP_C_STACK_FLOOR\n"
++        "/* SnC port: the limit is the host stack itself - a call falls back when the stack pointer is below\n"
++        "   dolrecomp_stack_floor (set by the runtime from the thread's stack limits; 0 = no limit). One compare\n"
++        "   instead of a global counter incremented and decremented around every chunk call. */\n"
++        "extern char* dolrecomp_stack_floor;\n"
++        "static inline int dolrecomp_call_enter(void) {\n"
++        "    char* sp_;\n"
++        "    __asm__(\"movq %%%%rsp, %%0\" : \"=r\"(sp_));\n"   /* the text goes through printf */
++        "    if (__builtin_expect(sp_ < dolrecomp_stack_floor, 0)) {\n"
++        "        dolrecomp_call_fallbacks++;\n"
++        "        return 0;\n"
++        "    }\n"
++        "    return 1;\n"
++        "}\n"
++        "static inline void dolrecomp_call_leave(void) {}\n"
++        "#else\n"
+         "static inline int dolrecomp_call_enter(void) {\n"
+-        "    if (dolrecomp_call_depth >= (unsigned)DOLRECOMP_C_MAX_CALL_DEPTH)\n"
++        "    if (dolrecomp_call_depth >= (unsigned)DOLRECOMP_C_MAX_CALL_DEPTH) {\n"
++        "        dolrecomp_call_fallbacks++;\n"
+         "        return 0;\n"
++        "    }\n"
+         "    dolrecomp_call_depth++;\n"
+         "    return 1;\n"
+         "}\n"
+@@ -519,6 +914,7 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "    if (dolrecomp_call_depth)\n"
+         "        dolrecomp_call_depth--;\n"
+         "}\n"
++        "#endif\n"
+         "\n"
+         "static inline u32 dolrecomp_rotl32(u32 value, u32 sh) {\n"
+         "    sh &= 31u;\n"
+@@ -526,7 +922,9 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "}\n"
+         "\n"
+         // Preserve the PPC bit-level single conversion, including denormals.
+-        "static inline f64 dolrecomp_f32_from_bits(u32 bits) {\n"
++        // SnC port: the full conversions are out of line; small always-inline wrappers below take the common
++        // cases (normal numbers / zero), bit-identical to the full code there.
++        "static __attribute__((noinline, unused)) f64 dolrecomp_f32_from_bits_full(u32 bits) {\n"
+         "    u64 x = bits;\n"
+         "    u64 exp = (x >> 23) & 0xFFu;\n"
+         "    u64 frac = x & 0x007FFFFFu;\n"
+@@ -555,7 +953,7 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "    return value;\n"
+         "}\n"
+         "\n"
+-        "static inline u32 dolrecomp_f32_to_bits(f64 value) {\n"
++        "static __attribute__((noinline, unused)) u32 dolrecomp_f32_to_bits_full(f64 value) {\n"
+         "    u64 bits;\n"
+         "    memcpy(&bits, &value, sizeof(bits));\n"
+         "    u32 exp = (u32)((bits >> 52) & 0x7FFu);\n"
+@@ -574,6 +972,38 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu) {
+         "                 ((bits >> 29) & 0x3FFFFFFFu));\n"
+         "}\n"
+         "\n"
++        "/* SnC port: the CPU header may bring its own single load / store conversions (fast float mode) */\n"
++        "#ifndef SNC_F32_CONV\n"
++        "static inline __attribute__((always_inline, unused)) f64 dolrecomp_f32_from_bits(u32 bits) {\n"
++        "    u32 m = bits & 0x7FFFFFFFu;   /* SnC port: normal (one unsigned compare) or zero: widening */\n"
++        "    if (m - 0x00800000u < 0x7F000000u || m == 0u) {\n"
++        "        f32 f;\n"
++        "        memcpy(&f, &bits, sizeof(f));\n"
++        "        return (f64)f;\n"
++        "    }\n"
++        "    return dolrecomp_f32_from_bits_full(bits);\n"
++        "}\n"
++        "\n"
++        "static inline __attribute__((always_inline, unused)) u32 dolrecomp_f32_to_bits(f64 value) {\n"
++        "    u64 bits;\n"
++        "    memcpy(&bits, &value, sizeof(bits));\n"
++        "    /* SnC port: exponent > 896 or zero as one unsigned compare ((bits << 1) - 1 wraps for zero) */\n"
++        "    if ((bits << 1) - 1u >= (897ull << 53) - 1u)\n"
++        "        return (u32)(((bits >> 32) & 0xC0000000u) | ((bits >> 29) & 0x3FFFFFFFu));\n"
++        "    return dolrecomp_f32_to_bits_full(value);\n"
++        "}\n"
++        "#endif\n"
++        "\n"
++        "/* F1 float typing: helper variants for a multiplier known to be a single (CPU header may define them) */\n"
++        "#ifndef ppc_fmuls_t\n#define ppc_fmuls_t ppc_fmuls\n#endif\n"
++        "#ifndef ppc_fma_t\n#define ppc_fma_t ppc_fma\n#endif\n"
++        "#ifndef ppc_ps_mul_op_t\n#define ppc_ps_mul_op_t ppc_ps_mul_op\n#endif\n"
++        "#ifndef ppc_ps_madd_op_t\n#define ppc_ps_madd_op_t ppc_ps_madd_op\n#endif\n"
++        "#ifndef ppc_ps_muls0_t\n#define ppc_ps_muls0_t ppc_ps_muls0\n#endif\n"
++        "#ifndef ppc_ps_muls1_t\n#define ppc_ps_muls1_t ppc_ps_muls1\n#endif\n"
++        "#ifndef ppc_ps_madds0_t\n#define ppc_ps_madds0_t ppc_ps_madds0\n#endif\n"
++        "#ifndef ppc_ps_madds1_t\n#define ppc_ps_madds1_t ppc_ps_madds1\n#endif\n"
++        "\n"
+         "static inline f64 dolrecomp_f64_from_bits(u64 bits) {\n"
+         "    f64 value;\n"
+         "    memcpy(&value, &bits, sizeof(value));\n"
+@@ -608,10 +1038,44 @@ void emit_footer(FILE* out) {
+     fprintf(out, "\n#endif /* RECOMP_GENERATED_H */\n\n// end\n");
+ }
+ 
++static void emit_instruction_body(FILE* out, const PPCInst* inst, u32 func_start, u32 func_end,
++                                  bool direct_backedge, bool route_local_returns);
++
+ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+                                         u32 func_start, u32 func_end,
+                                         bool direct_backedge,
+                                         bool route_local_returns) {
++    u32 lo = 0, hi = g_patch_count;
++    while (lo < hi) {                                        /* first patch at this address */
++        u32 mid = lo + (hi - lo) / 2u;
++        if (g_patches[mid].addr < inst->address) lo = mid + 1u; else hi = mid;
++    }
++    u32 first = lo, end = lo;
++    while (end < g_patch_count && g_patches[end].addr == inst->address) end++;
++    for (u32 k = first; k < end; k++) {
++        const EmitPatch* p = &g_patches[k];
++        if (p->word != inst->raw) {
++            fprintf(stderr, "error: DOLRECOMP_PATCHES %08X: expected %08X, found %08X\n", p->addr, p->word, inst->raw);
++            exit(1);
++        }
++        if (p->kind == 'p') fprintf(out, "    %s   /* patch (pre) */\n", p->text);
++        if (p->kind == 'i') { g_imm_expr = p->text; g_imm_used = false; }
++    }
++    emit_instruction_body(out, inst, func_start, func_end, direct_backedge, route_local_returns);
++    for (u32 k = first; k < end; k++) {
++        const EmitPatch* p = &g_patches[k];
++        if (p->kind == 'a') fprintf(out, "    %s   /* patch (post) */\n", p->text);
++        if (p->kind == 'i' && !g_imm_used) {
++            fprintf(stderr, "error: DOLRECOMP_PATCHES %08X: the instruction has no immediate this patch can replace\n",
++                    p->addr);
++            exit(1);
++        }
++    }
++    g_imm_expr = NULL;
++}
++
++static void emit_instruction_body(FILE* out, const PPCInst* inst, u32 func_start, u32 func_end,
++                                  bool direct_backedge, bool route_local_returns) {
+     char disasm[64];
+     ppc_disasm(disasm, sizeof(disasm), inst);
+     fprintf(out, "    // %08X: %s\n", inst->address, disasm);
+@@ -621,8 +1085,13 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         return;
+     }
+ 
+-    if (ppc_op_uses_fpu(inst->op))
++    /* SnC port: MSR[FP] is checked once per straight-line block (g_fp_checked, reset by the callers at every label
++       that can be reached from elsewhere). Inside a block nothing clears it: mtmsr / rfi / sc end the block,
++       interrupts are only taken by the dispatcher, and an exception makes the code return at once. */
++    if (ppc_op_uses_fpu(inst->op) && !g_fp_checked) {
+         fprintf(out, "    if (!ppc_fp_available_inline(ctx, 0x%08Xu)) return;\n", inst->address);
++        g_fp_checked = true;
++    }
+ 
+     switch (inst->op) {
+     case PPC_OP_MULLI:
+@@ -639,21 +1108,26 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         fprintf(out, "    }\n");
+         break;
+ 
+-    case PPC_OP_ADDI:
++    case PPC_OP_ADDI: {
++        char im[160];
++        simm_text(inst, im, sizeof im);
+         if (inst->rA == 0) {
+-            fprintf(out, "    ctx->gpr[%u] = (u32)(s32)(%d);\n",
+-                    inst->rD, (int)inst->simm);
++            fprintf(out, "    ctx->gpr[%u] = (u32)(s32)(%s);\n",
++                    inst->rD, im);
+         } else {
+-            fprintf(out, "    ctx->gpr[%u] = ctx->gpr[%u] + (u32)(s32)(%d);\n",
+-                    inst->rD, inst->rA, (int)inst->simm);
++            fprintf(out, "    ctx->gpr[%u] = ctx->gpr[%u] + (u32)(s32)(%s);\n",
++                    inst->rD, inst->rA, im);
+         }
+         break;
++    }
+ 
+     case PPC_OP_ADDIC:
+-    case PPC_OP_ADDIC_DOT:
++    case PPC_OP_ADDIC_DOT: {
++        char im[160];
++        simm_text(inst, im, sizeof im);
+         fprintf(out, "    {\n");
+         fprintf(out, "        u64 a = ctx->gpr[%u];\n", inst->rA);
+-        fprintf(out, "        u64 b = (u32)(s32)(%d);\n", (int)inst->simm);
++        fprintf(out, "        u64 b = (u32)(s32)(%s);\n", im);
+         fprintf(out, "        u64 res = a + b;\n");
+         fprintf(out, "        ctx->gpr[%u] = (u32)res;\n", inst->rD);
+         fprintf(out, "        ctx->xer = (ctx->xer & ~0x20000000u) | (((u32)(res >> 32) & 1u) << 29);\n");
+@@ -662,21 +1136,25 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         }
+         fprintf(out, "    }\n");
+         break;
++    }
+ 
+-    case PPC_OP_ADDIS:
++    case PPC_OP_ADDIS: {
++        char im[160];
++        simm_text(inst, im, sizeof im);
+         if (inst->rA == 0) {
+-            fprintf(out, "    ctx->gpr[%u] = ((u32)(s32)(%d) << 16);\n",
+-                    inst->rD, (int)inst->simm);
++            fprintf(out, "    ctx->gpr[%u] = ((u32)(s32)(%s) << 16);\n",
++                    inst->rD, im);
+         } else {
+-            fprintf(out, "    ctx->gpr[%u] = ctx->gpr[%u] + ((u32)(s32)(%d) << 16);\n",
+-                    inst->rD, inst->rA, (int)inst->simm);
++            fprintf(out, "    ctx->gpr[%u] = ctx->gpr[%u] + ((u32)(s32)(%s) << 16);\n",
++                    inst->rD, inst->rA, im);
+         }
+         break;
++    }
+ 
+     case PPC_OP_CMPI:
+         {
+-            char rhs[32];
+-            snprintf(rhs, sizeof(rhs), "%d", (int)inst->simm);
++            char rhs[160];
++            simm_text(inst, rhs, sizeof rhs);
+             char lhs[32];
+             snprintf(lhs, sizeof(lhs), "ctx->gpr[%u]", inst->rA);
+             emit_compare_s32(out, inst->crfD, lhs, rhs);
+@@ -685,8 +1163,8 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+ 
+     case PPC_OP_CMPLI:
+         {
+-            char rhs[32];
+-            snprintf(rhs, sizeof(rhs), "0x%04Xu", inst->uimm);
++            char rhs[160];
++            uimm_text(inst, rhs, sizeof rhs);
+             char lhs[32];
+             snprintf(lhs, sizeof(lhs), "ctx->gpr[%u]", inst->rA);
+             emit_compare_u32(out, inst->crfD, lhs, rhs);
+@@ -1104,7 +1582,7 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_FMULS:
+-        fprintf(out, "    ppc_fmuls(ctx, %u, %u, %u);\n", inst->rD, inst->rA, inst->rC);
++        fprintf(out, "    ppc_fmuls%s(ctx, %u, %u, %u);\n", ft_single0(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1127,8 +1605,9 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         const bool neg = inst->op == PPC_OP_FNMADDS || inst->op == PPC_OP_FNMSUBS;
+         fprintf(out, "    {\n");
+         fprintf(out, "        f64 result;\n");
+-        fprintf(out, "        if (ppc_fma(ctx, ctx->fpr[%u], ctx->fpr[%u], ctx->fpr[%u], true, %s, %s, &result))\n",
+-                inst->rA, inst->rC, inst->rB, sub ? "true" : "false", neg ? "true" : "false");
++        fprintf(out, "        if (ppc_fma%s(ctx, ctx->fpr[%u], ctx->fpr[%u], ctx->fpr[%u], true, %s, %s, &result))\n",
++                ft_single0(inst, inst->rC) ? "_t" : "", inst->rA, inst->rC, inst->rB, sub ? "true" : "false",
++                neg ? "true" : "false");
+         fprintf(out, "            ctx->fpr[%u] = ctx->ps1[%u] = result;\n", inst->rD, inst->rD);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         fprintf(out, "    }\n");
+@@ -1289,8 +1768,8 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_PS_MUL:
+-        fprintf(out, "    ppc_ps_mul_op(ctx, %u, %u, %u);\n",
+-                inst->rD, inst->rA, inst->rC);
++        fprintf(out, "    ppc_ps_mul_op%s(ctx, %u, %u, %u);\n",
++                ft_single0(inst, inst->rC) && ft_single1(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1314,7 +1793,8 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_PS_MSUB:
+     case PPC_OP_PS_NMADD:
+     case PPC_OP_PS_NMSUB:
+-        fprintf(out, "    ppc_ps_madd_op(ctx, %u, %u, %u, %u, %s, %s);\n",
++        fprintf(out, "    ppc_ps_madd_op%s(ctx, %u, %u, %u, %u, %s, %s);\n",
++                ft_single0(inst, inst->rC) && ft_single1(inst, inst->rC) ? "_t" : "",
+                 inst->rD, inst->rA, inst->rC, inst->rB,
+                 (inst->op == PPC_OP_PS_MSUB || inst->op == PPC_OP_PS_NMSUB) ?
+                     "true" : "false",
+@@ -1366,26 +1846,26 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         break;
+ 
+     case PPC_OP_PS_MULS0:
+-        fprintf(out, "    ppc_ps_muls0(ctx, %u, %u, %u);\n",
+-                inst->rD, inst->rA, inst->rC);
++        fprintf(out, "    ppc_ps_muls0%s(ctx, %u, %u, %u);\n",
++                ft_single0(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MULS1:
+-        fprintf(out, "    ppc_ps_muls1(ctx, %u, %u, %u);\n",
+-                inst->rD, inst->rA, inst->rC);
++        fprintf(out, "    ppc_ps_muls1%s(ctx, %u, %u, %u);\n",
++                ft_single1(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MADDS0:
+-        fprintf(out, "    ppc_ps_madds0(ctx, %u, %u, %u, %u);\n",
+-                inst->rD, inst->rA, inst->rC, inst->rB);
++        fprintf(out, "    ppc_ps_madds0%s(ctx, %u, %u, %u, %u);\n",
++                ft_single0(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+     case PPC_OP_PS_MADDS1:
+-        fprintf(out, "    ppc_ps_madds1(ctx, %u, %u, %u, %u);\n",
+-                inst->rD, inst->rA, inst->rC, inst->rB);
++        fprintf(out, "    ppc_ps_madds1%s(ctx, %u, %u, %u, %u);\n",
++                ft_single1(inst, inst->rC) ? "_t" : "", inst->rD, inst->rA, inst->rC, inst->rB);
+         if (inst->rc) emit_set_cr1_from_fpscr(out);
+         break;
+ 
+@@ -1435,7 +1915,16 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+         emit_fcompare(out, inst);
+         break;
+ 
+-    case PPC_OP_LWZ:  emit_load(out, inst, "mem_read32(ctx, ea)", false); break;
++    case PPC_OP_LWZ: {
++        u8 fr;
++        bool hi;
++        if (lwz_from_stfd(inst, &fr, &hi)) {        /* SnC port: float -> int idiom (lwz_from_stfd) */
++            fprintf(out, "    /* float -> int idiom: the word of the double just stored (SnC port) */\n");
++            fprintf(out, "    ctx->gpr[%u] = (u32)(dolrecomp_f64_to_bits(ctx->fpr[%u]) >> %u);\n", inst->rD, fr,
++                    hi ? 32u : 0u);
++        } else emit_load(out, inst, "mem_read32(ctx, ea)", false);
++        break;
++    }
+     case PPC_OP_LWZU: emit_load(out, inst, "mem_read32(ctx, ea)", true); break;
+     case PPC_OP_LBZ:  emit_load(out, inst, "mem_read8(ctx, ea)", false); break;
+     case PPC_OP_LBZU: emit_load(out, inst, "mem_read8(ctx, ea)", true); break;
+@@ -1611,9 +2100,10 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+     case PPC_OP_DCBF:
+     case PPC_OP_DCBI:
+     case PPC_OP_ICBI:
+-        fprintf(out, "    ppc_fallback_instruction(ctx, 0x%08Xu, 0x%08Xu);\n",
+-                inst->raw, inst->address);
+-        fprintf(out, "    return;\n");
++        /* SnC port: guest memory is always coherent and the code is fixed, so cache maintenance does nothing.
++           Inline (was: instruction fallback + return to the dispatcher on every instruction, which made every
++           DCFlushRange loop iteration a dispatch). */
++        fprintf(out, "    /* cache maintenance: no-op */\n");
+         break;
+ 
+     case PPC_OP_DCBTST:
+@@ -1751,6 +2241,9 @@ static void emit_instruction_with_range(FILE* out, const PPCInst* inst,
+ 
+     case PPC_OP_MTMSR:
+         fprintf(out, "    ctx->msr = ctx->gpr[%u];\n", inst->rS);
++        /* SnC port: enabling interrupts with one pending ends the block at its next check point (as raising an
++           interrupt does), wherever the dispatcher returns happen to be */
++        fprintf(out, "    SNC_MTMSR_HOOK(ctx);\n");
+         break;
+ 
+     case PPC_OP_MFSR:
+@@ -1887,12 +2380,22 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+     u32 loop_address = insts[first].address;
+     u32 continuation = insts[last].address + 4u;
+ 
+-    fprintf(out, "static void loop_%08X(CPUState* ctx) {\n", loop_address);
++    /* SnC port: __restrict -- guest RAM never aliases the CPU state, and every call that may change the state
++       receives ctx, so the compiler may keep guest registers in host registers between such calls */
++    fprintf(out, "static void loop_%08X(CPUState* __restrict ctx) {\n", loop_address);
++    /* SnC port: the current instruction's address lives in a local (snc_cia), not in ctx->pc: the CPU header's
++       out-of-line paths store it to ctx->pc themselves, so the hot path does no store per instruction */
++    fprintf(out, "    u32 snc_cia = 0x%08Xu; (void)snc_cia;\n", loop_address);
+     fprintf(out, "label_%08X:\n", loop_address);
+     fprintf(out, "    ctx->downcount -= %u;\n", cfg->block_cycles[first]);
++    g_fp_checked = false;                     /* the body is straight-line: one check per iteration */
+     for (u32 i = first; i <= last; ++i) {
+         if (cfg->materialize_pc[i])
+-            fprintf(out, "    ctx->pc = 0x%08Xu;\n", insts[i].address);
++            fprintf(out, "    snc_cia = 0x%08Xu;\n", insts[i].address);
++        /* SnC port: an entry inside the body starts its own block (charged here, as the chunk function would) */
++        if (i != first && cfg->leaders[i] && cfg->block_cycles[i] != 0)
++            fprintf(out, "    ctx->downcount -= %u;\n", cfg->block_cycles[i]);
++        emit_hook(out, insts[i].address);
+         emit_instruction_with_range(out, &insts[i], function_address,
+                                     function_end, i == last, false);
+     }
+@@ -1900,14 +2403,38 @@ static void emit_counted_loop(FILE* out, const PPCInst* insts,
+     fprintf(out, "}\n\n");
+ }
+ 
++static bool has_patch(u32 addr);
+ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+     u32 func_end = func_addr + count * 4u;
++    g_cur_func_end = func_end;
+     CFunctionCFG cfg;
+     if (!c_function_cfg_build(&cfg, insts, count, func_addr)) {
+         fprintf(stderr, "error: out of memory while analyzing function %08X\n",
+                 func_addr);
+         return false;
+     }
++    /* SnC port, F1: single-value facts (see ft_transfer) */
++    u32* ft_s0 = calloc(count ? count : 1u, sizeof(u32));
++    u32* ft_s1 = calloc(count ? count : 1u, sizeof(u32));
++    u8* ft_blk = calloc(count ? count : 1u, 1);
++    if (!ft_s0 || !ft_s1 || !ft_blk) { fprintf(stderr, "error: out of memory\n"); return false; }
++    {
++        u32 f0 = 0, f1 = 0;
++        for (u32 i = 0; i < count; i++) {
++            u32 a = insts[i].address;
++            bool patched = has_patch(a);
++            if (i == 0 || cfg.leaders[i] || cfg.return_targets[i] || cfg.loop_ends[i] != UINT32_MAX ||
++                (g_entries && is_entry(a)) || is_hook(a) || patched) {
++                f0 = f1 = 0;
++                ft_blk[i] = 1;
++            }
++            if (i > 0 && has_patch(insts[i - 1].address)) ft_blk[i] = 1;
++            ft_s0[i] = f0; ft_s1[i] = f1;
++            ft_transfer(&insts[i], &f0, &f1);
++            if (patched) f0 = f1 = 0;
++        }
++    }
++    g_ft_base = insts; g_ft_count = count; g_ft_s0 = ft_s0; g_ft_s1 = ft_s1; g_ft_blk = ft_blk;
+     // DOLRECOMP_C_LOCAL_RETURNS=0 sends every blr back through the dispatcher
+     // instead of routing it inside the function.
+     bool has_local_returns = false;
+@@ -1920,7 +2447,36 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+                               cfg.loop_ends[i]);
+     }
+ 
+-    fprintf(out, "void func_%08X(CPUState* ctx) {\n", func_addr);
++    fprintf(out, "DOLRECOMP_CHUNK_CC void func_%08X(CPUState* __restrict ctx) {\n", func_addr);
++    fprintf(out, "    u32 snc_cia = ctx->pc; (void)snc_cia;   /* current instruction (see loop_*) */\n");
++    if (g_entries) {
++        /* SnC port: entry by table (labels as values): one load + one indirect jump instead of a binary search
++           over the sparse entry cases. Index 0 = no entry here. */
++        u32 k = 0;
++        fprintf(out, "    static const void* const snc_entry_lbl[] = {&&snc_no_entry");
++        for (u32 i = 0; i < count; i++) {
++            if (i != 0 && !cfg.return_targets[i] && !is_entry(insts[i].address))
++                continue;
++            fprintf(out, ",\n        &&label_%08X", insts[i].address);
++            k++;
++        }
++        fprintf(out, "};\n");
++        fprintf(out, "    static const unsigned short snc_entry_idx[%u] = {", count);
++        k = 0;
++        for (u32 i = 0; i < count; i++) {
++            bool e = i == 0 || cfg.return_targets[i] || is_entry(insts[i].address);
++            fprintf(out, "%s%u", i == 0 ? "\n        " : (i % 32) ? "," : ",\n        ", e ? ++k : 0u);
++        }
++        fprintf(out, "};\n");
++        /* a call to the function's own start (the usual case with one C function per guest function): a compare
++           the branch predictor learns, instead of the table's indirect jump */
++        fprintf(out, "    if (ctx->pc == 0x%08Xu) goto label_%08X;\n", func_addr, func_addr);
++        fprintf(out, "    {\n        u32 o_ = ctx->pc - 0x%08Xu;\n", func_addr);
++        fprintf(out, "        if (o_ < %uu && !(o_ & 3u)) goto *snc_entry_lbl[snc_entry_idx[o_ >> 2]];\n",
++                count * 4u);
++        fprintf(out, "    }\n");
++        fprintf(out, "snc_no_entry:\n    return;\n");
++    } else {
+     fprintf(out, "    switch (ctx->pc) {\n");
+     for (u32 i = 0; i < count; i++) {
+         fprintf(out, "    case 0x%08Xu: goto label_%08X;\n",
+@@ -1928,9 +2484,14 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+     }
+     fprintf(out, "    default: return;\n");
+     fprintf(out, "    }\n");
++    }
+ 
+     for (u32 i = 0; i < count; i++) {
+         fprintf(out, "label_%08X:\n", insts[i].address);
++        /* a label reachable from elsewhere (branch target / block start, return point, dispatcher entry) starts
++           a new block for the MSR[FP] check */
++        if (i == 0 || cfg.leaders[i] || cfg.return_targets[i] || (g_entries && is_entry(insts[i].address)))
++            g_fp_checked = false;
+         if (cfg.loop_ends[i] != UINT32_MAX) {
+             u32 continuation = insts[cfg.loop_ends[i]].address + 4u;
+             fprintf(out, "    loop_%08X(ctx);\n", insts[i].address);
+@@ -1942,20 +2503,41 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+             continue;
+         }
+         if (cfg.materialize_pc[i])
+-            fprintf(out, "    ctx->pc = 0x%08Xu;\n", insts[i].address);
++            fprintf(out, "    snc_cia = 0x%08Xu;\n", insts[i].address);
+         if (cfg.leaders[i] && cfg.block_cycles[i] != 0)
+             fprintf(out, "    ctx->downcount -= %u;\n", cfg.block_cycles[i]);
++        emit_hook_in_chunk(out, insts[i].address, func_addr, count);
+         emit_instruction_with_range(
+             out, &insts[i], func_addr, func_end,
+             c_function_cfg_can_loop_directly(&cfg, insts, func_addr, i),
+             has_local_returns);
+     }
+ 
+-    fprintf(out, "    ctx->pc = 0x%08Xu;\n", func_end);
++    emit_tail_transfer(out, func_end, "    ", func_end - 4u);   /* falls through into the next chunk */
+     if (has_local_returns) {
+         fprintf(out, "    return;\n");
+         fprintf(out, "return_dispatch_%08X:\n", func_addr);
+         fprintf(out, "    if (ctx->downcount <= -(s64)DOLRECOMP_C_LOOP_CYCLE_BUDGET) return;\n");
++        if (g_entries) {
++            /* SnC port: returns inside the chunk go through the entry table too (every return point is an
++               entry), instead of a binary search over the return-point cases. A bitmask keeps exactly the old
++               set of targets (the local return points): a blr anywhere else still unwinds to the callers /
++               dispatcher as before, so where pending interrupts are taken does not change. */
++            u32 words = (count + 31u) / 32u;
++            fprintf(out, "    {\n        static const u32 snc_ret_bits[%u] = {", words);
++            for (u32 w = 0; w < words; w++) {
++                u32 bits = 0;
++                for (u32 b = 0; b < 32u && w * 32u + b < count; b++)
++                    if (cfg.return_targets[w * 32u + b]) bits |= 1u << b;
++                fprintf(out, "%s0x%08Xu", w == 0 ? "" : (w % 8) ? "," : ",\n            ", bits);
++            }
++            fprintf(out, "};\n");
++            fprintf(out, "        u32 o_ = ctx->pc - 0x%08Xu;\n", func_addr);
++            fprintf(out, "        if (o_ < %uu && !(o_ & 3u) && ((snc_ret_bits[o_ >> 7] >> ((o_ >> 2) & 31u)) & 1u))\n",
++                    count * 4u);
++            fprintf(out, "            goto *snc_entry_lbl[snc_entry_idx[o_ >> 2]];\n");
++            fprintf(out, "    }\n    return;\n");
++        } else {
+         fprintf(out, "    switch (ctx->pc) {\n");
+         for (u32 i = 0; i < count; ++i) {
+             if (cfg.return_targets[i]) {
+@@ -1965,9 +2547,12 @@ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr) {
+         }
+         fprintf(out, "    default: return;\n");
+         fprintf(out, "    }\n");
++        }
+     }
+     fprintf(out, "}\n\n");
+     c_function_cfg_destroy(&cfg);
++    g_ft_base = NULL; g_ft_count = 0; g_ft_s0 = g_ft_s1 = NULL; g_ft_blk = NULL;
++    free(ft_s0); free(ft_s1); free(ft_blk);
+     return true;
+ }
+ // dear lord this thing is huge
+\ No newline at end of file
+diff --git a/src/backend/emitter.h b/src/backend/emitter.h
+index 39d8f3c..6434b80 100644
+--- a/src/backend/emitter.h
++++ b/src/backend/emitter.h
+@@ -22,6 +22,12 @@ void emit_header_for_cpu(FILE* out, DolRecompCPU cpu);
+ // runtime that validates mutable guest code there. Call before worker emission;
+ // passing count == 0 restores the safe return-to-chassis form.
+ void emit_set_chunk_table(const u32* starts, u32 count);
++void emit_set_entry_table(const u32* entries, u32 count);
++void emit_set_hook_table(const u32* hooks, u32 count);
++// SnC port: per-instruction patches (DOLRECOMP_PATCHES), sorted by address. kind 'i' = the immediate becomes the C
++// expression text, 'p' / 'a' = C statement before / after; word = the original instruction (checked).
++typedef struct { u32 addr; u32 word; char kind; const char* text; } EmitPatch;
++void emit_set_patch_table(const EmitPatch* patches, u32 count);
+ 
+ // emit a single recompiled function as C code
+ bool emit_function(FILE* out, const PPCInst* insts, u32 count, u32 func_addr);
+diff --git a/src/cpu/cpu.c b/src/cpu/cpu.c
+index 27297aa..bfd8403 100644
+--- a/src/cpu/cpu.c
++++ b/src/cpu/cpu.c
+@@ -335,6 +335,8 @@ void ppc_program_exception(CPUState* cpu, u32 cause, u32 cia) {
+    It lives here because the C backend compiles only chunk source files, so generated.c
+    is not linked and cannot hold the definition. */
+ unsigned dolrecomp_call_depth = 0;
++char* dolrecomp_stack_floor = 0;    /* SnC port (DOLRECOMP_C_STACK_FLOOR): lowest stack address for a chunk call */
++unsigned dolrecomp_call_fallbacks = 0;
+ 
+ bool ppc_fp_available(CPUState* cpu, u32 cia) {
+     if (cpu->msr & PPC_MSR_FP)

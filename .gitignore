@@ -1,0 +1,40 @@
+# Never commit game data or anything made from it
+*.iso
+*.gcm
+*.rvz
+*.wbfs
+*.dol
+*.thp
+*.snm
+*.trm
+*.raw
+*.snap
+Packfile*
+/orig/
+/game/
+/menus/
+/mods/
+/states/
+trial/dolrecomp*/
+trial/*_stage/
+
+# Builds, toolchain and downloads (see BUILDING.md)
+build*/
+/toolchain/*
+!/toolchain/env.sh
+/thirdparty/python_embed_dl/
+/thirdparty/DolRecomp/build/
+*.profraw
+*.profdata
+*.obj
+*.exe
+*.dll
+
+# Logs and settings written by the game
+*.log
+port_log.txt
+online_log.txt
+online_last.txt
+settings*.txt
+snc_tool.txt
+__pycache__/
