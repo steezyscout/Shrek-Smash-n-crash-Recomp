@@ -7,8 +7,6 @@ image**, then compiled together with this project's runtime (graphics, sound, in
 **No game code, graphics, sound or other game data is in this repository or in the downloads.** You need your own
 copy of the PAL GameCube game.
 
-Project page: https://steezyscout.github.io/Shrek-Smash-n-crash-Recomp/
-
 > Unofficial fan project. Not affiliated with, endorsed or sponsored by DreamWorks Animation, Activision, Nintendo
 > or Torus Games. *Shrek* and all related names are trademarks of their owners. This project contains none of their
 > code or assets.
@@ -16,9 +14,9 @@ Project page: https://steezyscout.github.io/Shrek-Smash-n-crash-Recomp/
 ## What you get
 
 - The full game running natively on Windows, from your own disc
-- High refresh rates (the game logic stays at 60 ticks a second; drawing follows your monitor), resolution
-  scaling, widescreen, anisotropic texture filtering
-- Keyboard and gamepad, with a remap page in the game's own Options menu
+- High refresh rates, Resolution scaling, widescreen, anisotropic texture filtering
+- Faster load times (enabled in video settings)
+- Remap page in the game's own Options menu
 - Fast forward (hold Tab)
 - **Online play** (separate download): host or join games over your network or the internet, up to 4 players
 - A `mods` folder for drop-in add-ons (tracks and characters made with the upcoming track editor)
