@@ -68,6 +68,25 @@ PAL disc: the lobby checks this.
   same as the one a "what is my IP" page shows, port forwarding cannot work on your side. Let another player host.
 - Cannot connect? `online_log.txt` in the game folder lists what was sent and received, on both PCs.
 
+## Known issues / Notes
+Offline:
+- Shrek Doesn't alternate between 2 voice lines when going fast
+- Fast Loading option isn't taking advantage of Uncapped Framerate
+- Vsync options are worded poorly
+- Forgot to test local split-screen so it might have problems between 2 input devices
+- Party hat is selected on character select
+
+Online:
+- Flickering Boot on Swamp
+- Small jittering during race countdown on clients
+- There was an old bug on high ping where throwable items would duplicate. Needs more testing
+
+Track Editor:
+- Odd word choices or excessive information on some editor settings
+- Entities when scaled up (Trolls etc) don't have all the parts scaled up so their weapons and eyeballs are misplaced
+- Stitching tool is unreliable when used on a road piece from backside
+- Editor lighting does not fully represent the look of during race
+
 ## Troubleshooting
 
 - *"This is not the PAL disc ..."* or *"The game code on this disc image is not the one the port was made for"*:
