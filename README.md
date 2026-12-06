@@ -73,6 +73,7 @@ Offline:
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
 - Party hat is selected on character select
+- Sometimes voice line audio gets queued and plays late or not at all
 
 Online:
 - Flickering Boot on Swamp
