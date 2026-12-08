@@ -2,7 +2,7 @@
 
   python tools/make_release_zips.py [out dir]        (default E:/snc_release/downloads)
 
-Makes <out>/ShrekSnC_Patcher.zip and ShrekSnC_Online_Patcher.zip from EU ISO/snc_patcher (the names stay the same
+Makes <out>/ShrekSnC_Patcher.zip from EU ISO/snc_patcher (the names stay the same
 in every release, so the project page's ".../releases/latest/download/<name>.zip" links keep working), then unpacks
 each into <out>/_check/<name> and runs the source tree's checks on it (make_release_src.check: no private content, no game
 files byte for byte, no personal paths or decompiler names in text) plus a byte search of EVERY file, binaries
@@ -21,7 +21,7 @@ sys.path.insert(0, HERE)
 import make_release_src as R   # noqa: E402
 
 PATCHERS = os.path.join(R.ROOT, 'snc_patcher')
-NAMES = ('ShrekSnC_Patcher', 'ShrekSnC_Online_Patcher')
+NAMES = ('ShrekSnC_Patcher',)   # (1.1.0: one game build, online included; the old Online zip is gone)
 
 
 def zip_dir(src, dst):
@@ -57,9 +57,26 @@ def main(argv):
     bad = 0
     lines = []
     for n in NAMES:
-        src = os.path.join(PATCHERS, n)
+        stage = os.path.join(out, '_stage', n)              # a copy: the comment rewording of the public source
+        shutil.rmtree(stage, ignore_errors=True)            # (private_rules REWORD) on our own scripts and headers
+        shutil.copytree(os.path.join(PATCHERS, n), stage)
+        k = 0
+        for root, _, fs in os.walk(os.path.join(stage, 'patcher')):
+            rel = os.path.relpath(root, stage).replace(os.sep, '/')
+            if rel.startswith(('patcher/python', 'patcher/toolchain')):
+                continue
+            for f in fs:
+                if f.endswith(('.py', '.h', '.txt')) and R.REWORD:
+                    p = os.path.join(root, f)
+                    s = open(p, encoding='utf-8', newline='').read()
+                    s2 = s
+                    for a, b in R.REWORD:
+                        s2 = s2.replace(a, b)
+                    if s2 != s:
+                        open(p, 'w', encoding='utf-8', newline='').write(s2)
+                        k += 1
         z = os.path.join(out, n + '.zip')
-        zip_dir(src, z)
+        zip_dir(stage, z)
         chk = os.path.join(out, '_check', n)
         shutil.rmtree(chk, ignore_errors=True)
         zipfile.ZipFile(z).extractall(os.path.dirname(chk))
@@ -71,6 +88,7 @@ def main(argv):
         lines += ['  ' + h for h in hits]
         bad += len(hits)
     shutil.rmtree(os.path.join(out, '_check'), ignore_errors=True)
+    shutil.rmtree(os.path.join(out, '_stage'), ignore_errors=True)
     rep = os.path.join(out, 'release_zips_check.txt')
     open(rep, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     print('\n'.join(lines))

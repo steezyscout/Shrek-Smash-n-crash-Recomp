@@ -27,6 +27,12 @@ SNC = os.path.abspath(os.path.join(HERE, '..'))
 ROOT = os.path.abspath(os.path.join(SNC, '..'))                       # the project folder (EU ISO)
 DEV = os.path.join(ROOT, 'shrek_collision_tools', 'devtools')
 
+# the scripts the track editor runs (tools/make_editor_zip.py ships the same ones)
+EDITOR_TOOLS = ('modelimport', 'trackbuild', 'trackpopulate', 'colfile', 'piecekit', 'piecesets', 'scenegroups',
+                'trackroads', 'trackshape', 'tracksign')
+EDITOR_DEVTOOLS = ('armaim', 'entfile', 'mongomesh', 'pathfile', 'testtrack', 'trackbake', 'trackdeco', 'trackworld',
+                   'wcol')
+
 # (source, destination in the repository); a folder is copied whole (minus EXCLUDE)
 FILES = [
     ('snc_pc/port/CMakeLists.txt', 'port/CMakeLists.txt'),
@@ -45,6 +51,7 @@ FILES = [
     ('snc_pc/tools/make_patcher.py', 'tools/make_patcher.py'),
     ('snc_pc/tools/make_release_src.py', 'tools/make_release_src.py'),
     ('snc_pc/tools/make_release_zips.py', 'tools/make_release_zips.py'),
+    ('snc_pc/tools/make_editor_zip.py', 'tools/make_editor_zip.py'),
     ('snc_pc/tools/patcher', 'tools/patcher'),
     ('snc_pc/tools/import_game.py', 'tools/import_game.py'),
     ('snc_pc/tools/packbuild.py', 'tools/packbuild.py'),
@@ -52,13 +59,21 @@ FILES = [
     ('snc_pc/tools/class_fields.py', 'tools/class_fields.py'),
     ('snc_pc/tools/uiart.py', 'tools/uiart.py'),
     ('snc_pc/tools/hudicons.py', 'tools/hudicons.py'),
+    # the track editor (work in progress, 2026-12-06): the program and the scripts it runs
+    ('snc_pc/editor/CMakeLists.txt', 'editor/CMakeLists.txt'),
+    ('snc_pc/editor/README.md', 'editor/README.md'),
+    ('snc_pc/editor/src', 'editor/src'),
+    ('snc_pc/editor/download', 'editor/download'),
+    ('snc_pc/editor/tools/assetcache.py', 'editor/tools/assetcache.py'),
+    ('snc_pc/tools/themes.json', 'tools/themes.json'),
+] + [('snc_pc/tools/%s.py' % m, 'tools/%s.py' % m) for m in EDITOR_TOOLS] + [
     ('snc_pc/toolchain/env.sh', 'toolchain/env.sh'),
     ('snc_pc/sys/dsp_coef.bin', 'sys/dsp_coef.bin'),                     # Dolphin's free replacement (GPL-2+)
     # third-party sources (licences inside)
     ('snc_pc/thirdparty/imgui', 'thirdparty/imgui'),
 ] + [('shrek_collision_tools/devtools/%s.py' % m, 'devtools/%s.py' % m) for m in (
     'gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex', 'giantgingy_assets', 'trackmenu', 'mongoicon',
-    'mongoskin', 'trm2gltf', 'trmclips', 'rwgeom')]                     # the pack builder (the patcher ships them)
+    'mongoskin', 'trm2gltf', 'trmclips', 'rwgeom') + EDITOR_DEVTOOLS]                     # the pack builder (the patcher ships them)
 
 DOLRECOMP = 'snc_pc/thirdparty/DolRecomp'                               # git checkout: tracked files + our changes
 REPO_FILES = 'snc_pc/release/repo'                                      # hand-written repository files
@@ -82,7 +97,8 @@ PERSONAL = [re.compile(p, re.I) for p in (
 DECOMP = re.compile(r'\b(' + '|'.join(x + '_8[0-9a-fA-F]{7}' for x in ('FUN', 'DAT', 'LAB', 'PTR')) + '|' +
                     'undefined' + r'[1248]\b|[iupb]' + r'Var\d+\b|in_r' + r'\d+\b|' + 'extra' + 'out_|unaff' +
                     r'_r\d+|__this' + 'call|sub' + r'_8[0-9A-F]{7}\b|M2C' + '_(ERROR|FIELD)|saved' + r'_reg_r\d+)')
-THIRD_PARTY = ('patcher/python/', 'patcher/toolchain/', 'thirdparty/')   # not our text: names / paths only
+THIRD_PARTY = ('patcher/python/', 'patcher/toolchain/', 'thirdparty/',     # not our text: names / paths only
+               'python/')                                               # (the editor download's Python)
 TEXT_EXT = ('.c', '.h', '.cpp', '.hpp', '.py', '.sh', '.txt', '.md', '.cmd', '.bat', '.json', '.cmake', '.toml',
             '.yml', '.yaml', '.html', '.css', '.js', '.ini', '.cfg', '.diff', '.patch', '')
 
@@ -154,7 +170,7 @@ def apply_cuts(out, log):
             log.append('cut: %s %s %r' % (rel, c[0], c[1]))
         open(p, 'w', encoding='utf-8', newline='').write(t)
     n = 0
-    for top in ('port', 'tools', 'devtools'):                 # comment rewording (our own files only)
+    for top in ('port', 'tools', 'devtools', 'editor'):                 # comment rewording (our own files only)
         for root, _, fs in os.walk(os.path.join(out, top)):
             for f in fs:
                 if not f.endswith(('.c', '.h', '.cpp', '.py', '.txt', '.sh')):
@@ -286,7 +302,7 @@ def check(out):
                 for m in (() if third else DECOMP.finditer(t)):
                     line = t.count('\n', 0, m.start()) + 1
                     hits.append('DECOMP   %s:%d %r' % (rel, line, m.group(0)))
-                k = len(PRIVATE.findall(t)) if PRIVATE else 0
+                k = len(PRIVATE.findall(t)) if PRIVATE and not third else 0   # (third-party: chance hits in base64 data)
                 if k:
                     private_text.append('%s (%d)' % (rel, k))
     return n, hits, private_text

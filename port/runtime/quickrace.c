@@ -154,6 +154,13 @@ static u32 player_racer(u32 lv) {
     }
     return 0;
 }
+/* a race level loading (gfx_gl.c's Fast Loading pacing, user 2026-12-08: "Fast loading doesn't take advantage of
+   unlocked framerate"): the level entity is there but the player's racer is not in it yet (the quick race measured
+   that stretch at ~19 s of the game's time, field 182 -> ~1340) */
+int quickrace_loading(void) {
+    const u32 lv = first_of_class(LEVEL_CLASS);
+    return lv && !player_racer(lv);
+}
 static u32 kart_of(u32 racer) {
     const u32 car = racer ? rd32(racer + 0xABC) : 0;
     const u32 k = okp(car + 0x118) ? rd32(car + 0x114) : 0;

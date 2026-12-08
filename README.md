@@ -18,8 +18,9 @@ copy of the PAL GameCube game.
 - Faster load times (enabled in video settings)
 - Remap page in the game's own Options menu
 - Fast forward (hold Tab)
-- **Online play** (separate download): host or join games over your network or the internet, up to 4 players
-- A `mods` folder for drop-in add-ons (tracks and characters made with the upcoming track editor)
+- Split screen, and **online play**: host or join games over your network or the internet, up to 4 players
+- A `mods` folder for drop-in add-ons (tracks and characters)
+- **Track editor** (separate download, work in progress): build your own tracks and test-drive them in the game
 
 ## Downloads
 
@@ -27,8 +28,8 @@ Get them from the [latest release](https://github.com/steezyscout/Shrek-Smash-n-
 
 | Download | What it is |
 |---|---|
-| `ShrekSnC_Patcher.zip` | Makes the PC port from your disc image (offline play, split screen) |
-| `ShrekSnC_Online_Patcher.zip` | The same, with online play (every player needs this same patcher) |
+| `ShrekSnC_Patcher.zip` | Makes the PC port from your disc image: single player, split screen and online play |
+| `ShrekSnC_Track_Editor.zip` | The track editor (work in progress): needs a game made with the patcher |
 
 ## Requirements
 
@@ -41,11 +42,11 @@ Get them from the [latest release](https://github.com/steezyscout/Shrek-Smash-n-
 
 ## Install
 
-1. Download a patcher zip and unpack it into its own folder (a short path such as `C:\Games\SnC` is best).
+1. Download `ShrekSnC_Patcher.zip` and unpack it into its own folder (a short path such as `C:\Games\SnC` is best).
 2. Drag your `.iso` onto **Patch.cmd** (or start Patch.cmd, drag the `.iso` into its window and press Enter).
 3. Wait a few minutes. The patcher checks the disc image, copies the game files out of it, recompiles the game code
    and compiles it with the compiler that comes with the patcher. It uses all your processor cores.
-4. Your game is now in the folder **Shrek SnC PC** (or **Shrek SnC PC Online**) next to Patch.cmd. Start it with
+4. Your game is now in the folder **Shrek SnC PC** next to Patch.cmd. Start it with
    **Play.cmd** in that folder. The disc image is no longer needed, and you can move the folder anywhere.
 
 Your save game is `memcard_a.raw` in the game folder. Video and control settings are in the game's Options menu
@@ -53,8 +54,9 @@ and are saved to `settings.txt`.
 
 ## Online play
 
-Use the online patcher. **Every player must make their game with the same online patcher release** from the same
-PAL disc: the lobby checks this.
+Main menu > **Multiplayer**: **Local** is split screen on one PC, **Host** and **Join** play online. **Every player
+must make their game with the same patcher release** from the same PAL disc, and have the same custom tracks in
+their `mods` folder: the lobby checks this.
 
 - **LAN**: one player hosts (main menu > Multiplayer > Host), the others pick the game from the LAN list.
 - **Over the internet**: the host forwards **UDP port 7100** on their router to their PC and tells the others their
@@ -85,6 +87,22 @@ Track Editor:
 - Entities when scaled up (Trolls etc) don't have all the parts scaled up so their weapons and eyeballs are misplaced
 - Stitching tool is unreliable when used on a road piece from backside
 - Editor lighting does not fully represent the look of during race
+
+## Track editor (work in progress)
+
+The track editor is an early beta: things may change or break, and tracks saved now may need fixing in a later
+version. It contains no game files – it reads them from the game folder the patcher made.
+
+1. Unpack `ShrekSnC_Track_Editor.zip` into its own folder (not inside the game folder) and start `snc_editor.exe`.
+2. Press **Get game assets...** and pick your patched game folder (the one with `ShrekSnC.exe`). The first time
+   takes a minute or two; your game folder is only read, never changed.
+3. Draw a road (click the ground to place points in driving order, then click the first point to close the loop),
+   add scenery, ramps, hazards and more, and press **Test (F5)**: the game starts straight into a race on your track.
+4. **File > Export track...** puts the finished track into the game's `mods` folder, so it shows up in the game.
+
+Importing `.fbx`, `.dae` and other model formats uses your own [Blender](https://www.blender.org/) if it is
+installed (`.obj`, `.gltf` and `.glb` work without it). Please attach `export_log.txt` and `test_game_log.txt`
+(next to `snc_editor.exe`) to bug reports.
 
 ## Troubleshooting
 

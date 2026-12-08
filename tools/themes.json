@@ -1,0 +1,1337 @@
+{
+ "_doc": "Auto Populate themes (tools/trackpopulate.py, the editor's Auto Populate). Plants: [atomic, radius, height, kind, draw distance] of the theme level's own scenery atomics (meshes in their own frame space, read by the asset cache; picked by hand 2026-11-30), placed as render instances: Suburbs' are kept by the level, the others copied from the player's game (trm_add / tex_add recipes). Layers as trackworld.scatter: trees (spacing 30), shrubs (26), small (16); extras are mixed into the shrubs. roadside: stock breakables of the theme's track (the first at the road's edge, the others a little farther). houses: the Suburbs-style houses (trackdeco). look: the roads (road, verge, wall textures \"<level>:<name>\", from that level's dictionary through a tex_add recipe; tt_* = the generated circuit textures), the ground beyond (trackworld GRASS), ground_mat: the open ground's material where racers drive off the road (default the verge's; the ground texture's own: SNOW on Mountain Pass, STONE on the Dragon tracks, as their stock collision), the collision materials [road, verge, wall] (common/globals/matattr.txt: 13 STONE, 8 GRASS (slower: the off-road slowdown; the verge's where its texture is grass, else the texture's own: SNOW on Mountain Pass, STONE on the Dragon tracks; a road's \"verge_surface\" overrides it), 12 BRICK, 7 WOOD, 17 DIRT, 23 SNOW) and the uv scales per surface (default road [1.5, 2.25], verge [0.75, 0.75], wall [2, 1]: about 16 units a repeat). liquids (the Zones tool, LEVEL_EDITOR_PLAN.md 16 slice 3): \"water\" / \"lava\": [texture \"<level>:<name>\", vertex colour RGBA] of that track (the colours as its own water / lava: alpha = see-through); themes without one use Suburbs' water / Dragon's Lair's lava. The bed and the sides of a pool: r02_forest:for_riverbed. Scrolling: the line for that texture in its level's .uvanim.",
+ "suburbs": {
+  "name": "Suburbs",
+  "level": "r04_suburbs",
+  "houses": true,
+  "trees": [
+   [
+    0,
+    22,
+    82,
+    "pine",
+    600
+   ],
+   [
+    3,
+    16,
+    38,
+    "oak",
+    550
+   ],
+   [
+    4,
+    27,
+    79,
+    "oak",
+    600
+   ],
+   [
+    2,
+    9,
+    33,
+    "palm",
+    550
+   ],
+   [
+    5,
+    9,
+    48,
+    "palm",
+    550
+   ]
+  ],
+  "shrubs": [
+   [
+    1,
+    4,
+    29,
+    "shrub",
+    400
+   ],
+   [
+    16,
+    4,
+    7,
+    "shrub",
+    350
+   ],
+   [
+    20,
+    4,
+    7,
+    "shrub",
+    350
+   ],
+   [
+    7,
+    4,
+    11,
+    "hedge",
+    350
+   ],
+   [
+    11,
+    3,
+    8,
+    "hedge",
+    350
+   ]
+  ],
+  "small": [
+   [
+    12,
+    11,
+    4,
+    "grass",
+    200
+   ],
+   [
+    13,
+    6,
+    3,
+    "grass",
+    200
+   ],
+   [
+    18,
+    4,
+    1,
+    "flower",
+    180
+   ]
+  ],
+  "extras": [],
+  "roadside": [
+   "DestStreetLight",
+   "DestPlanter1",
+   "DestPostBox"
+  ],
+  "look": {
+   "road": "tt_road",
+   "verge": "tt_grass",
+   "wall": "tt_wall",
+   "ground": "r04_suburbs:sub_grass1",
+   "mat": [
+    13,
+    8,
+    12
+   ],
+   "uv": {
+    "road": [
+     1,
+     1
+    ],
+    "verge": [
+     1,
+     1
+    ],
+    "wall": [
+     1,
+     1
+    ]
+   }
+  },
+  "liquids": {
+   "water": [
+    "r04_suburbs:sub_water",
+    [
+     120,
+     140,
+     236,
+     120
+    ]
+   ]
+  }
+ },
+ "swamp": {
+  "name": "Swamp",
+  "level": "r01_swamp",
+  "houses": false,
+  "trees": [
+   [
+    11,
+    30,
+    80,
+    "swamp tree",
+    600
+   ],
+   [
+    12,
+    31,
+    80,
+    "swamp tree",
+    600
+   ],
+   [
+    16,
+    33,
+    86,
+    "swamp tree",
+    600
+   ]
+  ],
+  "shrubs": [
+   [
+    28,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    29,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    30,
+    4,
+    4,
+    "bush",
+    300
+   ],
+   [
+    32,
+    14,
+    10,
+    "plants",
+    350
+   ]
+  ],
+  "small": [
+   [
+    18,
+    3,
+    5,
+    "plants",
+    200
+   ],
+   [
+    19,
+    5,
+    4,
+    "plants",
+    200
+   ],
+   [
+    22,
+    5,
+    2,
+    "flower",
+    180
+   ],
+   [
+    26,
+    10,
+    5,
+    "grass",
+    200
+   ],
+   [
+    34,
+    3,
+    3,
+    "mushroom",
+    200
+   ],
+   [
+    31,
+    10,
+    5,
+    "plants",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    25,
+    2,
+    1,
+    "stone",
+    250
+   ],
+   [
+    35,
+    3,
+    4,
+    "stone",
+    250
+   ],
+   [
+    47,
+    11,
+    4,
+    "log",
+    300
+   ],
+   [
+    41,
+    2,
+    4,
+    "glowing mushroom",
+    250
+   ]
+  ],
+  "roadside": [
+   "DestMushroomSmall",
+   "DestTreeStump",
+   "DestOuthouse"
+  ],
+  "look": {
+   "road": "r01_swamp:swa_gengrnd",
+   "verge": "r01_swamp:swa_gengrass",
+   "wall": "r01_swamp:swa_fence1",
+   "ground": "r01_swamp:swa_gengrass",
+   "rock": "r01_swamp:swa_stone",
+   "mat": [
+    17,
+    8,
+    7
+   ]
+  },
+  "liquids": {
+   "water": [
+    "r01_swamp:swa_water",
+    [
+     71,
+     102,
+     71,
+     127
+    ]
+   ]
+  }
+ },
+ "forest": {
+  "name": "Green Forest",
+  "level": "r02_forest",
+  "houses": false,
+  "trees": [
+   [
+    5,
+    18,
+    82,
+    "pine",
+    600
+   ],
+   [
+    6,
+    18,
+    82,
+    "pine",
+    600
+   ],
+   [
+    7,
+    18,
+    83,
+    "pine",
+    600
+   ],
+   [
+    8,
+    33,
+    76,
+    "oak",
+    600
+   ],
+   [
+    9,
+    18,
+    40,
+    "tree",
+    550
+   ],
+   [
+    3,
+    18,
+    30,
+    "tree",
+    550
+   ]
+  ],
+  "shrubs": [],
+  "small": [],
+  "extras": [
+   [
+    137,
+    8,
+    5,
+    "stone",
+    300
+   ],
+   [
+    437,
+    2,
+    1,
+    "stone",
+    250
+   ],
+   [
+    432,
+    2,
+    2,
+    "log",
+    250
+   ]
+  ],
+  "roadside": [
+   "DestMushroomSmall",
+   "DestCandyCane",
+   "DestLollypop",
+   "DestTreeStump"
+  ],
+  "look": {
+   "road": "r02_forest:for_genmud",
+   "verge": "r02_forest:for_mossgrnd",
+   "wall": "r02_forest:for_fence",
+   "ground": "r02_forest:for_grass1",
+   "rock": "r02_forest:for_stone",
+   "mat": [
+    17,
+    8,
+    7
+   ]
+  },
+  "liquids": {
+   "water": [
+    "r02_forest:for_water",
+    [
+     201,
+     255,
+     255,
+     165
+    ]
+   ]
+  }
+ },
+ "haunted": {
+  "name": "Haunted Woods",
+  "level": "r03_hauntedwoods",
+  "houses": false,
+  "trees": [
+   [
+    0,
+    31,
+    80,
+    "red tree",
+    600
+   ],
+   [
+    1,
+    33,
+    86,
+    "red tree",
+    600
+   ],
+   [
+    2,
+    31,
+    80,
+    "red tree",
+    600
+   ],
+   [
+    3,
+    23,
+    73,
+    "dead tree",
+    600
+   ],
+   [
+    4,
+    28,
+    74,
+    "dead tree",
+    600
+   ],
+   [
+    5,
+    26,
+    75,
+    "dead tree",
+    600
+   ]
+  ],
+  "shrubs": [
+   [
+    8,
+    18,
+    27,
+    "small tree",
+    450
+   ],
+   [
+    13,
+    17,
+    25,
+    "small tree",
+    450
+   ],
+   [
+    6,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    14,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    9,
+    5,
+    7,
+    "bush",
+    300
+   ],
+   [
+    11,
+    5,
+    7,
+    "bush",
+    300
+   ]
+  ],
+  "small": [
+   [
+    20,
+    5,
+    4,
+    "grass",
+    200
+   ],
+   [
+    27,
+    3,
+    1,
+    "grass",
+    180
+   ],
+   [
+    10,
+    6,
+    7,
+    "fern",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    17,
+    1,
+    3,
+    "gravestone",
+    250
+   ],
+   [
+    18,
+    1,
+    3,
+    "gravestone",
+    250
+   ],
+   [
+    19,
+    1,
+    2,
+    "gravestone",
+    250
+   ],
+   [
+    7,
+    4,
+    4,
+    "tomb",
+    300
+   ],
+   [
+    15,
+    4,
+    2,
+    "tomb",
+    300
+   ],
+   [
+    25,
+    2,
+    4,
+    "tomb",
+    300
+   ],
+   [
+    21,
+    2,
+    3,
+    "gargoyle",
+    250
+   ],
+   [
+    26,
+    2,
+    1,
+    "cauldron",
+    250
+   ]
+  ],
+  "roadside": [
+   "DestGrave2",
+   "DestPlanks",
+   "DestHntGate"
+  ],
+  "look": {
+   "road": "r03_hauntedwoods:hwd_mud",
+   "verge": "r03_hauntedwoods:hwd_grass",
+   "wall": "r03_hauntedwoods:swa_fence",
+   "ground": "r03_hauntedwoods:hwd_grass",
+   "rock": "r02_forest:for_stone",
+   "mat": [
+    17,
+    8,
+    7
+   ]
+  },
+  "liquids": {
+   "water": [
+    "r03_hauntedwoods:swa_water1",
+    [
+     95,
+     94,
+     118,
+     127
+    ]
+   ]
+  }
+ },
+ "downtown": {
+  "name": "Far Far Away",
+  "level": "r05_downtown",
+  "houses": true,
+  "trees": [
+   [
+    0,
+    9,
+    50,
+    "palm",
+    550
+   ],
+   [
+    1,
+    31,
+    80,
+    "oak",
+    600
+   ],
+   [
+    3,
+    31,
+    80,
+    "oak",
+    600
+   ],
+   [
+    4,
+    16,
+    39,
+    "oak",
+    550
+   ]
+  ],
+  "shrubs": [
+   [
+    11,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    12,
+    12,
+    8,
+    "bush",
+    350
+   ],
+   [
+    14,
+    5,
+    7,
+    "shrub",
+    350
+   ],
+   [
+    15,
+    4,
+    4,
+    "bush",
+    300
+   ],
+   [
+    20,
+    4,
+    4,
+    "bush",
+    300
+   ]
+  ],
+  "small": [],
+  "extras": [
+   [
+    7,
+    2,
+    11,
+    "sign",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestShrubStick",
+   "DestWaterMelon",
+   "DestFGMSign"
+  ],
+  "look": {
+   "road": "r05_downtown:dnt_paving1",
+   "verge": "r05_downtown:dnt_grass1",
+   "wall": "r04_suburbs:sub_stonefenc1",
+   "ground": "r05_downtown:dnt_grass1",
+   "mat": [
+    13,
+    8,
+    12
+   ],
+   "uv": {
+    "wall": [
+     1,
+     1
+    ]
+   }
+  }
+ },
+ "castle": {
+  "name": "Fiona's Castle",
+  "level": "r06_fionascastle",
+  "houses": false,
+  "trees": [
+   [
+    2,
+    31,
+    80,
+    "oak",
+    600
+   ]
+  ],
+  "shrubs": [
+   [
+    1,
+    4,
+    29,
+    "cypress",
+    400
+   ],
+   [
+    0,
+    2,
+    14,
+    "topiary",
+    350
+   ],
+   [
+    17,
+    5,
+    7,
+    "shrub",
+    350
+   ],
+   [
+    28,
+    5,
+    7,
+    "shrub",
+    350
+   ],
+   [
+    11,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    26,
+    12,
+    8,
+    "hedge",
+    350
+   ]
+  ],
+  "small": [
+   [
+    19,
+    5,
+    3,
+    "grass",
+    200
+   ],
+   [
+    23,
+    11,
+    4,
+    "grass",
+    200
+   ],
+   [
+    12,
+    4,
+    4,
+    "bush",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    8,
+    2,
+    1,
+    "stone",
+    250
+   ],
+   [
+    9,
+    3,
+    1,
+    "stone",
+    250
+   ],
+   [
+    21,
+    2,
+    2,
+    "stone",
+    250
+   ],
+   [
+    25,
+    3,
+    4,
+    "stone",
+    250
+   ],
+   [
+    5,
+    7,
+    11,
+    "tent",
+    350
+   ],
+   [
+    6,
+    3,
+    12,
+    "tent",
+    350
+   ],
+   [
+    7,
+    4,
+    7,
+    "cart",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestLight2"
+  ],
+  "look": {
+   "road": "r06_fionascastle:fcs_paving1",
+   "verge": "r06_fionascastle:fcs_grass1",
+   "wall": "r02_forest:for_castlewall",
+   "ground": "r06_fionascastle:fcs_grass1",
+   "mat": [
+    13,
+    8,
+    13
+   ]
+  },
+  "liquids": {
+   "water": [
+    "r06_fionascastle:fcs_water",
+    [
+     197,
+     191,
+     236,
+     127
+    ]
+   ]
+  }
+ },
+ "mountain": {
+  "name": "Mountain Pass",
+  "level": "r07_mountainpass",
+  "houses": false,
+  "trees": [
+   [
+    8,
+    25,
+    81,
+    "snowy pine",
+    600
+   ]
+  ],
+  "shrubs": [
+   [
+    11,
+    5,
+    7,
+    "small tree",
+    350
+   ],
+   [
+    23,
+    5,
+    7,
+    "small tree",
+    350
+   ],
+   [
+    12,
+    16,
+    11,
+    "bush",
+    350
+   ]
+  ],
+  "small": [
+   [
+    21,
+    6,
+    3,
+    "grass",
+    200
+   ],
+   [
+    22,
+    5,
+    4,
+    "grass",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    7,
+    1,
+    4,
+    "snowman",
+    300
+   ],
+   [
+    10,
+    5,
+    7,
+    "logs",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestIceCrystalSmall",
+   "DestIceCrystal"
+  ],
+  "look": {
+   "road": "r07_mountainpass:mps_road",
+   "verge": "r07_mountainpass:mps_snow",
+   "wall": "r07_mountainpass:mps_wall",
+   "ground": "r07_mountainpass:mps_snow",
+   "rock": "r07_mountainpass:mps_wall",
+   "mat": [
+    23,
+    23,
+    13
+   ],
+   "ground_mat": 23
+  }
+ },
+ "dragonscastle": {
+  "name": "Dragon's Castle",
+  "level": "r08_dragonscastle",
+  "houses": false,
+  "trees": [],
+  "shrubs": [],
+  "small": [
+   [
+    4,
+    4,
+    4,
+    "grass",
+    200
+   ],
+   [
+    7,
+    6,
+    3,
+    "grass",
+    200
+   ],
+   [
+    8,
+    3,
+    3,
+    "grass",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    9,
+    2,
+    2,
+    "rock",
+    250
+   ],
+   [
+    49,
+    5,
+    1,
+    "rocks",
+    250
+   ],
+   [
+    50,
+    7,
+    3,
+    "rocks",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestColumn01"
+  ],
+  "look": {
+   "road": "r08_dragonscastle:dca_pav",
+   "verge": "r08_dragonscastle:dca_roadrocky",
+   "wall": "r08_dragonscastle:dca_castlewall",
+   "ground": "r08_dragonscastle:dca_roadrocky",
+   "rock": "r08_dragonscastle:dca_rockwall",
+   "mat": [
+    13,
+    13,
+    13
+   ],
+   "ground_mat": 13
+  },
+  "liquids": {
+   "lava": [
+    "r08_dragonscastle:dca_lava",
+    [
+     255,
+     232,
+     130,
+     255
+    ]
+   ]
+  }
+ },
+ "dragonslair": {
+  "name": "Dragon's Lair",
+  "level": "r09_dragonslair",
+  "houses": false,
+  "trees": [],
+  "shrubs": [],
+  "small": [
+   [
+    41,
+    3,
+    3,
+    "grass",
+    200
+   ],
+   [
+    68,
+    6,
+    3,
+    "grass",
+    200
+   ]
+  ],
+  "extras": [
+   [
+    54,
+    3,
+    3,
+    "rock",
+    250
+   ],
+   [
+    43,
+    4,
+    4,
+    "cauldron",
+    300
+   ],
+   [
+    36,
+    1,
+    3,
+    "treasure",
+    250
+   ],
+   [
+    57,
+    4,
+    3,
+    "pot burner",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestDLBarrel",
+   "DestDLBarrel2"
+  ],
+  "look": {
+   "road": "r09_dragonslair:dl_pav",
+   "verge": "r09_dragonslair:dl_roadrocky",
+   "wall": "r09_dragonslair:dl_castlewall",
+   "ground": "r09_dragonslair:dl_rockwall",
+   "rock": "r09_dragonslair:dl_rockwall",
+   "mat": [
+    13,
+    13,
+    13
+   ],
+   "ground_mat": 13
+  },
+  "liquids": {
+   "lava": [
+    "r09_dragonslair:dl_lava",
+    [
+     255,
+     232,
+     130,
+     255
+    ]
+   ]
+  }
+ },
+ "farmland": {
+  "name": "Farmland",
+  "level": "r10_farmland",
+  "houses": false,
+  "trees": [
+   [
+    20,
+    33,
+    76,
+    "oak",
+    600
+   ],
+   [
+    32,
+    33,
+    76,
+    "oak",
+    600
+   ],
+   [
+    24,
+    33,
+    86,
+    "oak",
+    600
+   ],
+   [
+    25,
+    18,
+    36,
+    "tree",
+    550
+   ]
+  ],
+  "shrubs": [
+   [
+    26,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    36,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    31,
+    4,
+    29,
+    "shrub",
+    400
+   ]
+  ],
+  "small": [
+   [
+    12,
+    3,
+    3,
+    "grass",
+    200
+   ],
+   [
+    27,
+    10,
+    4,
+    "grass",
+    200
+   ],
+   [
+    28,
+    6,
+    3,
+    "grass",
+    200
+   ],
+   [
+    17,
+    5,
+    1,
+    "flower",
+    180
+   ]
+  ],
+  "extras": [
+   [
+    30,
+    1,
+    3,
+    "hay",
+    250
+   ],
+   [
+    8,
+    7,
+    6,
+    "log",
+    300
+   ]
+  ],
+  "roadside": [
+   "DestSunFlower",
+   "DestHayCone",
+   "DestWoodFence",
+   "DestScareCrow"
+  ],
+  "look": {
+   "road": "r10_farmland:fam_gengrnd",
+   "verge": "r10_farmland:fam_grass1",
+   "wall": "r10_farmland:fam_fence",
+   "ground": "r10_farmland:fam_grass1",
+   "mat": [
+    17,
+    8,
+    7
+   ]
+  }
+ },
+ "factory": {
+  "name": "Factory",
+  "level": "r11_fgmsfactoryexterior",
+  "houses": false,
+  "trees": [
+   [
+    0,
+    33,
+    76,
+    "oak",
+    600
+   ],
+   [
+    1,
+    18,
+    40,
+    "tree",
+    550
+   ]
+  ],
+  "shrubs": [
+   [
+    8,
+    4,
+    4,
+    "bush",
+    300
+   ],
+   [
+    12,
+    16,
+    11,
+    "bush",
+    350
+   ],
+   [
+    16,
+    12,
+    8,
+    "bush",
+    350
+   ],
+   [
+    9,
+    14,
+    10,
+    "plants",
+    350
+   ],
+   [
+    13,
+    14,
+    10,
+    "plants",
+    350
+   ]
+  ],
+  "small": [
+   [
+    10,
+    3,
+    3,
+    "mushroom",
+    200
+   ],
+   [
+    26,
+    10,
+    7,
+    "grass",
+    200
+   ],
+   [
+    20,
+    6,
+    7,
+    "plant",
+    200
+   ]
+  ],
+  "extras": [],
+  "roadside": [
+   "DestFGMEHorizBarrel"
+  ],
+  "look": {
+   "road": "r11_fgmsfactoryexterior:swa_gengrnd",
+   "verge": "r11_fgmsfactoryexterior:for_mossgrnd",
+   "wall": "r11_fgmsfactoryexterior:fge_wall01",
+   "ground": "r11_fgmsfactoryexterior:for_grass",
+   "mat": [
+    17,
+    8,
+    13
+   ]
+  }
+ }
+}

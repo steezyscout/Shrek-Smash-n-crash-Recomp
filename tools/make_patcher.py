@@ -1,14 +1,17 @@
-"""Make the ISO patcher (the player build: no online lobby, no SnC tool built in) - a folder players run on their own
-disc image; it recompiles and compiles the game code on their PC, so NOTHING of the game is in it.
-The offline patcher also makes the SnC tool as a drop-in mod (2026-11-23): <out>/../SnC_Tool/snc_tool/ (snc_tool.dll
-from build_player, README, licence), which players put into the game folder's mods/ (toolapi.h).
+"""Make the ISO patcher - a folder players run on their own disc image; it recompiles and compiles the game code on
+their PC, so NOTHING of the game is in it.
 
   python tools/make_patcher.py [out dir]      (default: D:/.../EU ISO/snc_patcher/ShrekSnC_Patcher)
-  python tools/make_patcher.py --online [out dir]   the ONLINE patcher (default .../ShrekSnC_Online_Patcher): the
-                      player build with the online lobby (build_online: -DSNC_PLAYER=ON -DSNC_ONLINE=ON, the same
-                      generated code and profile as build_player; bash trial/build_online.sh). Every PC compiles its
-                      own program, so the lobby compares port_id.txt (written here: the id of this patcher's build)
-                      instead of the .exe.
+                      THE game build (1.1.0, user 2026-12-08: "I think we should combine the online and offline
+                      build"): the player build with the online lobby (build_online: -DSNC_PLAYER=ON -DSNC_ONLINE=ON,
+                      the same generated code and profile as build_player; bash trial/build_online.sh). Main menu >
+                      Multiplayer > Local is the game's own split screen, Host / Join play online. Every PC compiles
+                      its own program, so the lobby compares port_id.txt (written here: the id of this patcher's
+                      build) instead of the .exe. The game folder gets mods/ for tracks and characters.
+  python tools/make_patcher.py --offline [out dir]   (development only, not released) the old offline player build
+                      (build_player, default .../ShrekSnC_Offline_Patcher) and the SnC tool as a drop-in mod:
+                      <out>/../SnC_Tool/snc_tool/ (snc_tool.dll, README, licence) for the game folder's mods/.
+  (--online is still accepted: it is the default now.)
 
 Needs, from snc_pc:
   build_player        the player build (cmake -DSNC_PLAYER=ON, PGO 'use' with trial/snc_player.profdata:
@@ -33,15 +36,15 @@ DEV = os.path.abspath(os.path.join(SNC, 'devtools'))     # (the public source tr
 if not os.path.isdir(DEV):
     DEV = os.path.abspath(os.path.join(SNC, '..', 'shrek_collision_tools', 'devtools'))
 TC = os.path.join(SNC, 'toolchain', 'llvm-mingw')
-ONLINE = '--online' in sys.argv[1:]
-ARGS = [a for a in sys.argv[1:] if a != '--online']
+ONLINE = '--offline' not in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if a not in ('--online', '--offline')]
 BUILD = os.path.join(SNC, 'build_online' if ONLINE else 'build_player')
 GEN = os.path.join(SNC, 'trial', 'dolrecomp_player', 'generated')
 PROFILE = os.path.join(SNC, 'trial', 'snc_player.profdata')
 PY_ZIP = os.path.join(SNC, 'thirdparty', 'python_embed_dl', 'python-3.10.11-embed-amd64.zip')
 PY_MD5 = 'f1c0538b060e03cbb697ab3581cb73bc'
 OUT = os.path.abspath(ARGS[0] if ARGS else os.path.join(SNC, '..', 'snc_patcher',
-                                                         'ShrekSnC_Online_Patcher' if ONLINE else 'ShrekSnC_Patcher'))
+                                                         'ShrekSnC_Patcher' if ONLINE else 'ShrekSnC_Offline_Patcher'))
 EXE = 'ShrekSnC.exe'
 
 NOJOIN = ['chunk_0007_text1_8001B4C0', 'chunk_0013_text1_800334C0', 'chunk_0014_text1_800374C0', 'chunk_0086_text1_801574C0',
@@ -183,10 +186,9 @@ def main():
     cp(os.path.join(sdl, 'bin', 'SDL3.dll'), os.path.join(fl, 'SDL3.dll'))
     cp(os.path.join(SNC, 'sys', 'dsp_coef.bin'), os.path.join(fl, 'sys', 'dsp_coef.bin'))
     cp(os.path.join(HERE, 'patcher', 'Play.cmd'), os.path.join(fl, 'Play.cmd'), crlf=True)
-    readme = os.path.join(HERE, 'patcher', 'README_online.txt' if ONLINE else 'README.txt')
+    readme = os.path.join(HERE, 'patcher', 'README.txt')
     cp(readme, os.path.join(fl, 'README.txt'), crlf=True)
-    if not ONLINE:                                    # an empty mods folder for the drop-in SnC tool
-        cp(os.path.join(HERE, 'patcher', 'mods_README.txt'), os.path.join(fl, 'mods', 'README.txt'), crlf=True)
+    cp(os.path.join(HERE, 'patcher', 'mods_README.txt'), os.path.join(fl, 'mods', 'README.txt'), crlf=True)   # (tracks)
 
     # the toolchain (x86-64 only)
     t = os.path.join(P, 'toolchain')
@@ -231,8 +233,8 @@ def main():
         'chunk_cmd': ['clang.exe'] + CHUNK_FLAGS + (PGO_FLAGS if pgo else []) + ['-c', '{SRC}', '-o', '{OBJ}'],
         'link_cmd': ['clang.exe', '-O3', '-DNDEBUG', '-static-libgcc', '-static-libstdc++', '-Wl,--stack,268435456',
                      '{RSP}', '-o', '{OUT}', '{LIB}/libSDL3.dll.a'] + LIBS,
-        'runtime_objs': names, 'exe': EXE, 'out_folder': 'Shrek SnC PC Online' if ONLINE else 'Shrek SnC PC',
-        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'README.txt'] + (['port_id.txt'] if ONLINE else ['mods/README.txt']),
+        'runtime_objs': names, 'exe': EXE, 'out_folder': 'Shrek SnC PC',
+        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'README.txt', 'mods/README.txt'] + (['port_id.txt'] if ONLINE else []),
         'online': ONLINE,
     }
     if ONLINE:                                        # the build's id for the lobby: everything that makes the program
@@ -245,7 +247,7 @@ def main():
         for f in ('dolrecomp.exe', 'entries.txt', 'hooks.txt', 'patches.txt', 'functions.txt'):
             h.update(open(os.path.join(rc, f), 'rb').read())
         with open(os.path.join(fl, 'port_id.txt'), 'w', newline='\r\n') as f:
-            f.write('Shrek SnC PC port, online build %s\n(the online lobby compares this: every player needs the same '
+            f.write('Shrek SnC PC port, build %s\n(the online lobby compares this: every player needs the same '
                     'patcher)\n' % h.hexdigest()[:16])
     json.dump(cfg, open(os.path.join(P, 'build.json'), 'w'), indent=1)
     with open(os.path.join(OUT, 'Patch.cmd'), 'w', newline='\r\n') as f:

@@ -1458,6 +1458,17 @@ static float hud_run_shift(float lo, float hi, float ylo, float yhi, float edge)
    (the loading screens) is squeezed into the middle 4:3 and nothing drew the sides - the last 3D frame stayed there.
    Such a frame gets its sides cleared black as it is shown (copy_display) */
 static bool g_frame_pic, g_frame_3d;
+/* FAST LOADING UNPACED (user 2026-12-08: "Fast loading doesn't take advantage of unlocked framerate"): the level's
+   loading screen ran paced to real time (and vsync) like any frame, so it took as long whatever the refresh rate.
+   Now while a race level loads (quickrace_loading: the level is there, the player's racer is not yet), the last
+   frame shown drew no 3D (a loading screen), Fast Loading is on (Options > Video) and no online session: no waits
+   for real time and no vsync - the game runs as fast as the PC can until the racers are in (as the editor's Test
+   loading, quickrace_fast: ~330% of full speed there) */
+static volatile bool g_load_frame;                     /* (the last frame shown drew no 3D) */
+static bool loading_fast(void) {
+    bool settings_fast_loading(void), net_in_session(void); int quickrace_loading(void);
+    return g_load_frame && settings_fast_loading() && !net_in_session() && quickrace_loading();
+}
 static void wide_2d(GfxVertex* v, u32 count, u32 prim) {
     {   float xl = v[0].pos[0], xh = xl, yl = v[0].pos[1], yh = yl;
         for (u32 i = 1; i < count; i++) { if (v[i].pos[0] < xl) xl = v[i].pos[0]; if (v[i].pos[0] > xh) xh = v[i].pos[0];
@@ -2600,7 +2611,7 @@ static int g_vsync_mode;
 static void vsync_apply(void) {
     static int set = -1;
     int settings_vsync(void); int quickrace_fast(void);
-    int want = quickrace_fast() ? 0 : settings_vsync();   /* (the editor's Test loading: no vsync, quickrace.c) */
+    int want = quickrace_fast() || loading_fast() ? 0 : settings_vsync();   /* (the editor's Test loading, Fast Loading: no vsync) */
     g_vsync_mode = want;
     if (want != set) {
         set = want;
@@ -3079,6 +3090,12 @@ static void efb_copy(u32 v) {
                 st_invalidate();
             }
         }
+        g_load_frame = !g_frame_3d;
+        {   static int lg = -1, was = -1;                /* (tests) SNC_FASTLOADLOG=1: when Fast Loading's no-pacing starts / ends
+                                                            (headless runs are never paced: the switch itself, not the time) */
+            if (lg < 0) lg = getenv("SNC_FASTLOADLOG") != NULL;
+            if (lg) { int quickrace_loading(void); u64 vi_fields(void); const int on = loading_fast(), why = (g_load_frame ? 1 : 0) | (quickrace_loading() ? 2 : 0);
+                      if (on != was || (lg > 1 && why != lg - 2)) { was = on; lg = 2 + why; fprintf(stderr, "gfx: frame %llu field %llu: fast loading %s (no 3D %d, level loading %d)%c", (unsigned long long)g_gfx_frames, (unsigned long long)vi_fields(), on ? "on (no pacing, no vsync)" : "off (paced)", why & 1, why >> 1, 10); } } }
         g_frame_pic = g_frame_3d = false;
         static long long dump_from = -1;                /* (tests) SNC_DUMPFROM=<frame>: no dumps before it */
         if (dump_from < 0) { const char* e = getenv("SNC_DUMPFROM"); dump_from = e ? atoll(e) : 0; }
@@ -3271,7 +3288,7 @@ void gfx_poll(void) {
     }
     if (slow != slow_was) { host0 = now; guest0 = guest; slow_was = slow; }   /* (a new start at the new speed) */
     int quickrace_fast(void);                        /* (the editor's Test: no waits until the race, quickrace.c) */
-    if (k[SDL_SCANCODE_TAB] || net_rerunning() || (double)guest / 1e9 < pace_from || quickrace_fast()) { host0 = now; guest0 = guest; }   /* netplay re-runs: no waits */
+    if (k[SDL_SCANCODE_TAB] || net_rerunning() || (double)guest / 1e9 < pace_from || quickrace_fast() || loading_fast()) { host0 = now; guest0 = guest; }   /* netplay re-runs: no waits */
     else {
         u64 g = (u64)((double)(guest - guest0) * slow), h = now - host0;
         if (g > h + 1000000000ull) { host0 = now; guest0 = guest; }   /* the game's clock JUMPED (another PC's game
@@ -3340,9 +3357,7 @@ bool gfx_init(bool window) {
         if (g_res != 1) fprintf(stderr, "internal resolution %dx%d (x%d), window %dx%d\n", 640 * g_res, 528 * g_res,
                                 g_res, g_win_w, g_win_h);
     }
-#if defined(SNC_PLAYER) && defined(SNC_ONLINE)
-    const char* title = "Shrek Smash n' Crash Racing (PC port, online)";
-#elif defined(SNC_PLAYER)
+#if defined(SNC_PLAYER)                                   /* (1.1.0: the one game build, online or not) */
     const char* title = "Shrek Smash n' Crash Racing (PC port)";
 #else
     const char* title = "Shrek Smash n' Crash - PC port (phase 2)";

@@ -341,6 +341,8 @@ bool snc_hook(CPUState* c, u32 a) {
     }
     if (a == 0x80054D8C || a == 0x80054F84) { bool itemodds_give_hook(CPUState*, u32); return itemodds_give_hook(c, a); }   /* an item given: Clobberin' Time with one throw (itemodds.c) */
     if (a == 0x80092500) { bool ailoop_hook(CPUState*); return ailoop_hook(c); }   /* a racer's controls: AI racers in packs' loops (ailoop.c) */
+    if (a == 0x800462B0) { bool respawn_build_hook(CPUState*); return respawn_build_hook(c); }   /* the respawn candidates: packs' own respawn points (respawn.c) */
+    if (a == 0x8004E12C) { bool respawn_copy_hook(CPUState*); return respawn_copy_hook(c); }   /* the respawn record's update: packs' surfaces that do not update it (respawn.c) */
     if (a == 0x8000C880) { bool aigate_ai(CPUState*); return aigate_ai(c); }   /* an AI racer's update: packs' gates (aigate.c) */
     if (a == 0x80099F38 || a == 0x80099F88) { bool logiclog_hook(CPUState*, u32); logiclog_hook(c, a); bool aigate_anim(CPUState*, bool); return aigate_anim(c, a == 0x80099F38); }   /* a world animation resumes: packs' gates (aigate.c) */
     if (a == 0x8002C09C || a == 0x80099EFC || a == 0x800100D4 || a == 0x800100F4 || a == 0x8005B94C || a == 0x8005B9B4 || a == 0x8005B688 ||

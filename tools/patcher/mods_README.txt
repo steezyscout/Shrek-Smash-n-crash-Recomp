@@ -8,4 +8,4 @@ you have
 The game sees new packs the next time it starts and builds what it needs from your own game files (a window may
 show for a moment). At most 3 tracks and 4 characters at a time. To remove one, delete its folder.
 
-Only put in DLLs you trust: the game runs them as part of itself.
+For an online game, every player needs the same tracks in their mods folder (the lobby checks it).

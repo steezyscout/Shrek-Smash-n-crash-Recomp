@@ -1,7 +1,7 @@
 # Building from source
 
-Players don't need this: the patchers in the [releases](https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases)
-build everything on their PC. This page is for working on the port itself and for making the patchers.
+Players don't need this: the patcher in the [releases](https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases)
+builds everything on their PC. This page is for working on the port itself and for making the patcher.
 
 Everything runs from a **bash** shell (Git Bash works) in the repository folder, on Windows 10/11 x64.
 
@@ -14,7 +14,7 @@ Everything runs from a **bash** shell (Git Bash works) in the repository folder,
 | [Ninja](https://ninja-build.org/) | on PATH (`pip install ninja` works) |
 | [SDL3](https://github.com/libsdl-org/SDL/releases) 3.4.20, the `SDL3-devel-3.4.20-mingw` package | `toolchain/SDL3-3.4.20/` |
 | [Python](https://www.python.org/) 3.10 with [Pillow](https://pypi.org/project/pillow/) | on PATH |
-| For the patchers only: the [Python 3.10.11 embeddable package](https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip) (MD5 `f1c0538b060e03cbb697ab3581cb73bc`) | `thirdparty/python_embed_dl/` |
+| For the patcher only: the [Python 3.10.11 embeddable package](https://www.python.org/ftp/python/3.10.11/python-3.10.11-embed-amd64.zip) (MD5 `f1c0538b060e03cbb697ab3581cb73bc`) | `thirdparty/python_embed_dl/` |
 
 `source toolchain/env.sh` puts the compiler and CMake first on PATH (every script below does it itself).
 
@@ -44,8 +44,8 @@ the upstream commit named at its top.
 
 ```bash
 bash tools/regen.sh trial/dolrecomp_player trial/dolrecomp_patches.txt trial/dolrecomp_hooks_player.txt
-bash trial/pgo_player.sh        # player build, trained with profile-guided optimisation -> build_player/
-bash trial/build_online.sh      # the online player build -> build_online/
+bash trial/pgo_player.sh        # trains the speed profile (and builds the offline player build -> build_player/)
+bash trial/build_online.sh      # THE game build (online lobby included) with that profile -> build_online/
 ```
 
 - `tools/regen.sh` recompiles `orig/main.dol` into C under `trial/dolrecomp_player/generated` (generated from your
@@ -56,25 +56,37 @@ bash trial/build_online.sh      # the online player build -> build_online/
 - A build without the profile: `cmake -S port -B build_player -G Ninja -DCMAKE_BUILD_TYPE=Release -DSNC_PLAYER=ON
   -DSNC_GENERATED=$(pwd)/trial/dolrecomp_player/generated` then `cmake --build build_player`.
 - Run it: `./build_player/snc_harness.exe orig/main.dol boot 100000000000000` with `SNC_GFX=window` set
-  (the patchers' `Play.cmd` shows the other options).
+  (the patcher's `Play.cmd` shows the other options).
 
-CMake options: `SNC_PLAYER` (the build the patchers make), `SNC_ONLINE` (with the online lobby), `SNC_PGO`
+CMake options: `SNC_PLAYER` (a player build), `SNC_ONLINE` (with the online lobby: the patcher's build), `SNC_PGO`
 (`gen` / `use`), `SNC_ARCH` (default `x86-64-v3`, needs AVX2). Without `SNC_PLAYER` you get the developer build,
 which has the SnC tool (F1 panel: collision, triggers, camera, photo mode) built in.
 
-## 5. The patchers
+## 5. The patcher
 
 ```bash
-python tools/make_patcher.py            # -> ../snc_patcher/ShrekSnC_Patcher
-python tools/make_patcher.py --online   # -> ../snc_patcher/ShrekSnC_Online_Patcher
+python tools/make_patcher.py            # -> ../snc_patcher/ShrekSnC_Patcher (from build_online)
 ```
 
-A patcher holds DolRecomp, the recompile settings, the runtime as prebuilt objects, the compiler kit cut down to
+Since 1.1.0 there is one game build: single player, split screen and online play. The patcher holds DolRecomp, the recompile settings, the runtime as prebuilt objects, the compiler kit cut down to
 x86-64, the embeddable Python with the patch script and the game-file tools, and the licences. It refuses to write
 any game data (the main.dol, generated C, chunks, the Packfile, movies, disc images). On the player's PC,
 `tools/patcher/patch.py` checks the disc (game id and main.dol SHA-1), imports it, recompiles, compiles and links.
 
-## 6. The public source tree
+## 6. The track editor
+
+```bash
+source toolchain/env.sh
+cmake -S editor -B build_editor -G Ninja -DCMAKE_BUILD_TYPE=Release
+cmake --build build_editor
+```
+
+A development build runs its scripts (`editor/tools`, `tools`, `devtools`) from this folder with the `python` on
+PATH (3.10 with Pillow). `python tools/make_editor_zip.py <public source tree> <out folder>` builds the download from
+the public source tree: the program, SDL3, the embeddable Python with Pillow (taken from a made patcher) and the
+scripts it runs, then checks the zip like the patcher zips. See `editor/README.md`.
+
+## 7. The public source tree
 
 `python tools/make_release_src.py <folder>` copies this repository from the developer's working folder (an
 allowlist: no game data, builds, saves, logs, developer-only test tools) and checks the result for personal paths,

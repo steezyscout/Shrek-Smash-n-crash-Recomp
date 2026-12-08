@@ -25,6 +25,41 @@ Playing:
   - Options > Video: refresh rate, widescreen, resolution, texture filtering. Options > Controls: remap keys / pad.
   - Your save game is memcard_a.raw in the game folder.
   - Play.cmd's own text lists command-line options.
+  - Custom tracks and characters (for example made with the SnC Track Editor) go into the mods folder of the game:
+    see mods\README.txt there.
+
+Multiplayer (main menu > Multiplayer):
+  Local  the usual split screen on one PC.
+  Host   opens your lobby, where the players who join are listed. Its "Game: LAN / Online" row says who can join:
+         LAN = only players on your network (the line at the bottom shows this PC's address), Online = players over
+         the internet too. Changing it asks Yes / No first.
+  Join   lists the games hosted on your network: pick one. For a game over the internet pick Enter Address and type
+         the host's address (Ctrl+V pastes; add :port if the host's port is not 7100).
+  Every player must have made their game with THIS SAME patcher from the same PAL disc, and have the same custom
+  tracks in the mods folder (the lobby checks it). Up to 4 players. Every PC plays its own game, with its own save.
+  When everyone is in, the host picks Start Game, then a game type and a track (or cup / arena) while the players
+  wait in their lobby. Then everyone is on the same character select: each player picks their character (and a hat
+  with Up / Down) on their own PC. Two players can pick the same character.
+  In a race, Esc / Start opens the pause menu on YOUR screen only - the race goes on: Resume, Options (Video,
+  Controls, Sound), Leave Race, Quit To Desktop. The host's Leave Race ends the race for everyone; a player's Leave
+  Race takes only that player back to their lobby, and the others race on.
+  After a race or a cup you stay together: the host picks what comes next while the players wait in their lobby
+  ("The host is choosing the next race."), then everyone picks their character again.
+  Between races a player can pick Leave in their lobby; the others play on. The host closes the game for everyone by
+  going Back out of the game type screen. If the host leaves or the connection is lost, a message says why.
+  Options > Video also has Show Ping (your ping in a corner of the screen during online games) and Online Tick Rate
+  (the host's setting: how many times a second the host sends the karts).
+  Over the internet: the HOST sets "Game: Online", forwards UDP port 7100 on their router to their PC (nobody else
+  needs to) and tells the others their public address (from a "what is my IP" page).
+  The HOST's Windows Firewall must let ShrekSnC.exe receive connections. Windows asks the first time you host, but
+  its question can hide behind the game window. If nobody can join: Windows Security > Firewall & network
+  protection > Allow an app through firewall > Change settings > Allow another app > ShrekSnC.exe in this folder,
+  then tick Private (and Public if your network is set to public).
+  If the host's internet connection has no public address of its own (phone hotspots, some mobile / fibre
+  providers: the router's internet address differs from the "what is my IP" one), port forwarding cannot work:
+  let another player host.
+  Cannot connect? online_log.txt in the game folder lists what this PC sent and received, on both sides.
+  Not in this version: more than 4 players, joining a game that has already started.
 
 What is inside this patcher:
   patcher\python      the official Python 3.10.11 embeddable package (python.org) - runs the patch script

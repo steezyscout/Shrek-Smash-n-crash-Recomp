@@ -16,8 +16,8 @@
     <p class="lead">The GameCube kart racer, running natively on Windows. High refresh rates, widescreen, remappable
       controls and online play. Built on your PC from <strong>your own</strong> PAL disc.</p>
     <div class="buttons">
-      <a class="btn primary" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Patcher.zip">Download patcher</a>
-      <a class="btn" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Online_Patcher.zip">Download online patcher</a>
+      <a class="btn primary" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Patcher.zip">Download the game patcher</a>
+      <a class="btn" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Track_Editor.zip">Download the track editor (beta)</a>
     </div>
     <p class="small">Windows 10/11 64-bit · needs the PAL GameCube disc (G4IP52) ·
       <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest">release notes</a> ·
@@ -40,10 +40,10 @@
     <li><b>Native PC game</b>The game's code is recompiled to run directly on your processor – no emulator window.</li>
     <li><b>High refresh rates</b>Drawing follows your monitor (144 Hz, 240 Hz …) while the race logic keeps the game's
       own timing.</li>
-    <li><b>Sharper picture</b>Resolution scaling, widescreen, anisotropic filtering, borderless fullscreen.</li>
-    <li><b>Your controls</b>Keyboard or gamepad, remapped from the game's own Options menu, even mid-race.</li>
+    <li><b>Sharper picture</b>Resolution scaling, widescreen, anisotropic filtering.</li>
+    <li><b>Your controls</b>Keyboard or gamepad, remapped from the game's own Options menu.</li>
     <li><b>Online play</b>Race friends over your network or the internet, up to 4 players.</li>
-    <li><b>Handy extras</b>Fast forward (hold Tab), savestates (F5), faster loading.</li>
+    <li><b>Handy extras</b>Fast forward (hold Tab), faster loading.</li>
   </ul>
 </section>
 
@@ -61,7 +61,7 @@
   <div class="note">You need a 1:1 disc image (<code>.iso</code>) of <b>your own</b> PAL GameCube disc, game id
     <b>G4IP52</b>, unmodified. No game files come with the download, and other versions are refused.</div>
   <ol class="steps">
-    <li><b>Download</b> a patcher and unpack the zip into its own folder (a short path such as
+    <li><b>Download</b> the patcher and unpack the zip into its own folder (a short path such as
       <code>C:\Games\SnC</code> works best).</li>
     <li><b>Drag your .iso onto <code>Patch.cmd</code></b>. It checks the disc, copies the game files out of it and builds
       the PC version with the compiler that comes in the zip. This takes a few minutes and uses all your processor
@@ -76,22 +76,15 @@
     <li>Graphics with OpenGL 3.3</li>
     <li>About 2 GB free while patching, about 0.9 GB afterwards</li>
   </ul>
-  <h3>Default keys</h3>
-  <table class="keys">
-    <tr><td>W</td><td>Gas</td><td>N</td><td>Attack</td></tr>
-    <tr><td>S</td><td>Brake / reverse</td><td>M</td><td>Use item</td></tr>
-    <tr><td>A / D</td><td>Steer</td><td>Space</td><td>Jump</td></tr>
-    <tr><td>Left Shift</td><td>Look back</td><td>Esc</td><td>Pause</td></tr>
-    <tr><td>Tab (hold)</td><td>Fast forward</td><td>F5</td><td>Savestate</td></tr>
-  </table>
-  <p>A gamepad works too. Options › Controls › Remap Controls changes any of them; Options › Video has the refresh
+  <p>Keyboard or gamepad: Options › Controls › Remap Controls sets the keys and buttons; Options › Video has the refresh
     rate, widescreen, resolution and filtering.</p>
 </section>
 
 <section id="online">
   <h2>Online play</h2>
-  <p>Use the <b>online patcher</b>. Everyone must make their game with the <b>same online patcher release</b> from the
-    same PAL disc – the lobby checks this.</p>
+  <p>Main menu › <b>Multiplayer</b>: <b>Local</b> is split screen on one PC, <b>Host</b> and <b>Join</b> play online.
+    Everyone must make their game with the <b>same patcher release</b> from the same PAL disc, and have the same custom
+    tracks in their <code>mods</code> folder – the lobby checks this.</p>
   <ul>
     <li><b>Same network:</b> one player hosts (Multiplayer › Host), the others pick the game from the LAN list.</li>
     <li><b>Over the internet:</b> the host forwards <b>UDP port 7100</b> on their router to their PC and shares their
@@ -106,10 +99,23 @@
 </section>
 
 <section id="editor">
-  <h2>Track editor <span class="soon">coming later</span></h2>
-  <p>A track editor is in the works: lay out roads, ramps, loops and hazards, paint the ground, place scenery from the
-    game, set the AI's racing line, and test-drive with one click. Tracks are shared as folders that you drop into the
-    game's <code>mods</code> folder. It needs no game files of its own – it reads them from your patched game.</p>
+  <h2>Track editor <span class="soon">work in progress</span></h2>
+  <p>Build your own tracks: lay out roads, ramps, loops and hazards, paint the ground, place scenery from the game,
+    set the AI's racing line, and test-drive with one click (F5). Tracks are shared as folders that you drop into the
+    game's <code>mods</code> folder. The editor needs no game files of its own – it reads them from your patched
+    game.</p>
+  <p class="cta"><a class="btn primary" href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases/latest/download/ShrekSnC_Track_Editor.zip">Download the track editor (beta)</a></p>
+  <ol class="steps">
+    <li><b>Make your game first</b> with the patcher above.</li>
+    <li><b>Unpack</b> the editor into its own folder and start <code>snc_editor.exe</code>.</li>
+    <li><b>Get game assets</b>: pick your patched game folder (the one with <code>ShrekSnC.exe</code>). It is only read,
+      never changed.</li>
+    <li><b>Draw a road</b>, add scenery and hazards, press <b>Test (F5)</b> – the game opens straight into a race on
+      your track. <b>File › Export track</b> puts it into the game's <code>mods</code> folder.</li>
+  </ol>
+  <p class="muted">This is an early beta: things may change or break, and tracks saved now may need fixing in a later
+    version. Please report problems on the <a href="https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/issues">issue tracker</a>
+    with <code>export_log.txt</code> and <code>test_game_log.txt</code> from the editor's folder.</p>
 </section>
 
 <section id="faq">
