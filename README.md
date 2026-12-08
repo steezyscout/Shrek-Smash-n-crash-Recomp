@@ -74,6 +74,8 @@ Offline:
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
 - Sometimes voice line audio gets queued and plays late or not at all
+- Birds, frogs and possible gnomes are not moving on the same fps/refresh rate as the game
+- Respawn spam after race
 
 Online:
 - Flickering Boot on Swamp
