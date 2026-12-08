@@ -71,10 +71,8 @@ their `mods` folder: the lobby checks this.
 ## Known issues / Notes
 Offline:
 - Shrek Doesn't alternate between 2 voice lines when going fast
-- Fast Loading option isn't taking advantage of Uncapped Framerate
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
-- Party hat is selected on character select
 - Sometimes voice line audio gets queued and plays late or not at all
 
 Online:
@@ -85,7 +83,6 @@ Online:
 Track Editor:
 - Odd word choices or excessive information on some editor settings
 - Entities when scaled up (Trolls etc) don't have all the parts scaled up so their weapons and eyeballs are misplaced
-- Stitching tool is unreliable when used on a road piece from backside
 - Editor lighting does not fully represent the look of during race
 
 ## Track editor (work in progress)
