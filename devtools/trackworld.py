@@ -126,6 +126,14 @@ class Track:
         return best, bh, (sh / sw if sw else bh)
 
 
+COARSE = None  # (SnC Track Editor, ground groups; ground_edits "coarse" [[i, j, k]]) {placed cell: k (2 or 4)}: the cell is in
+               # an area with a grid k times the ground's (2026-12-09, user: "group different parts of ground so some can
+               # use the setting of 5 and some the setting of 20"). Blocks are aligned: cells (i // k * k .. + k - 1, the same
+               # for j). Heights there follow the block's corners only (coarse_heights), and a whole block that is alike
+               # (MERGE_OK) is one quad. The editor's ground.h Ground.apply / main.cpp ground_geometry do the same.
+MERGE_OK = None      # f(the block's cell quads, the quads of the placed cells round it) -> True when they may be one quad
+COARSE_DEP = None    # what terrain made of COARSE for this build: {vertex: its height from its block's corners}
+COARSE_MERGED = None  # {a merged block's first cell: k}
 CELLS = None   # (SnC Track Editor) the ground placed by hand: a set of cells (i, j) (each from (i, j) * CELL, CELL wide);
                # None = the automatic ground all round the track (MARGIN)
 HILLS = True   # hills beyond HILLS_FROM (the automatic ground; placed ground stays low: the user shapes it)
@@ -134,6 +142,12 @@ SIDE = None    # (SnC Track Editor, "ground_road_level") {a road's cross-section
 #                road only within the verge on its side (narrowed in tight bends: no gap inside a hairpin), and its
 #                weighted height leaves raised parts out (no ground lifted beside a bridge); trackbuild.ground_sides
 SIDED = False  # (SnC Track Editor, "ground_sided", else as "ground_road_level") SIDE is worked out (trackbuild.ground_sides)
+BORDER_SMOOTH = False   # (SnC Track Editor, "ground_border": "smooth"; UX 13, user 2026-12-08: "change the borders of ground to make
+#                     the edges look smoother"): a placed cell at an outside corner of the placed ground (its two sides and the
+#                     cell across the corner empty, one such corner only, away from the roads) is cut along its diagonal - the
+#                     staircase edge becomes 45-degree lines. Its quad keeps 4 points: the cut corner on the diagonal's middle
+#                     (BORDER_CUT: {(i, j): the grid corner cut}; trackbuild drops that point from the floor, the edge follows the cut)
+BORDER_CUT = {}
 ROAD_LEVEL = False  # (SnC Track Editor, "ground_road_level") placed ground made level with the nearest roads (their
 #                     distance-weighted height), not blending into the natural ground's height away from them; not by
 #                     a race route that follows the ground (its sections lie "1e6" away)
@@ -168,6 +182,15 @@ EDIT = None   # (SnC Track Editor, the Ground tool) f(x, z, y) -> the ground's h
               # flatten; only beyond the verges (under a road the ground stays under it)
 SHAPES = None  # (SnC Track Editor, the Ground tool's terrain shapes: hills, plateaus, valleys ...) f(x, z) -> the
                # height they add to the ground there, before the edits; beyond the verges only, like EDIT
+TEX_UV = {}   # (SnC Track Editor, "ground_tex_size"; UX 13) {texture name: (width, length)}: its uvs divided by these
+
+
+def tex_uv(name, uv):
+    """A ground quad's uvs for its texture (TEX_UV)."""
+    s = TEX_UV.get(name)
+    return tuple((t[0] / s[0], t[1] / s[1]) for t in uv) if s else uv
+
+
 PAINT = None  # (SnC Track Editor, the Ground tool) f(terrain quad) -> its texture name, or None = GRASS
 FRINGE = None  # (SnC Track Editor, soft texture edges) f(terrain tiles, Track) -> per tile [(texture, 4 points, 4 uvs,
                # 4 alphas 0 .. 1, near)]: see-through quads over the ground, where a texture fades into the cells
@@ -217,14 +240,43 @@ def height(tr, x, z, verge, rise, free=False):
     return y, d
 
 
+def coarse_heights(H, ok):
+    """The ground groups' heights (COARSE): a placed cell's corner that is not on its group's grid takes the height
+    between the corners of its block (bilinear; on the block's side: straight between the two corners there, so the
+    blocks and finer cells beside them meet without a gap). The largest grid first; its corners can be such corners
+    of a larger block's side. Only where the vertex and the block's 4 corners are ok (off the roads, not joined,
+    not unstitched). H: {vertex: height} (every placed cell's corners). Returns {vertex: height}."""
+    out, done = {}, set()
+    for k in sorted({v for v in COARSE.values() if v >= 2}, reverse=True):
+        for v in sorted(H):
+            if v in done or (v[0] % k == 0 and v[1] % k == 0) or not ok(v):
+                continue
+            i, j = v
+            for c in ((i - 1, j - 1), (i, j - 1), (i - 1, j), (i, j)):
+                if COARSE.get(c) != k or c not in CELLS:
+                    continue
+                bi, bj = c[0] // k * k, c[1] // k * k
+                cs = ((bi, bj), (bi + k, bj), (bi, bj + k), (bi + k, bj + k))
+                if not all(q in H and ok(q) for q in cs):
+                    continue
+                tx, tz = (i - bi) / k, (j - bj) / k
+                h = [out.get(q, H[q]) for q in cs]
+                out[v] = h[0] * (1 - tx) * (1 - tz) + h[1] * tx * (1 - tz) + h[2] * (1 - tx) * tz + h[3] * tx * tz
+                done.add(v)
+                break
+    return out
+
+
 def terrain(fr, verge, rise):
     """Tiles of up-facing ground quads: [[(4 points, 4 uvs), ...] per tile]. Floors ordered like testtrack.quads
     (-(b-a)x(c-a) up)."""
     tr = Track(list(fr) + list(EXTRA_FRAMES))
     tr.pad = PAD
     tn = TILE if CELL == 20.0 else max(1, int(round(TILE * 20.0 / CELL)))
-    global JOIN_MOVE
+    global JOIN_MOVE, COARSE_DEP, COARSE_MERGED
     JOIN_MOVE = None
+    COARSE_DEP, COARSE_MERGED = None, None
+    BORDER_CUT.clear()
     if CELLS is not None:                                 # placed by hand: only those cells (their corners' heights)
         H, D, tiles = {}, {}, {}
         jc, js = (set(JOIN[0]) & CELLS, {}) if JOIN else (set(), {})
@@ -245,11 +297,59 @@ def terrain(fr, verge, rise):
             for a, b in ((0, 0), (0, 1), (1, 1), (1, 0)):
                 if (i + a, j + b) not in H:
                     H[i + a, j + b], D[i + a, j + b] = height(tr, (i + a) * CELL, (j + b) * CELL, verge, rise, (i + a, j + b) in jf)
+        merged, inside = {}, set()
+        if COARSE:                                        # ground groups: their heights, and their blocks that are one quad
+            def ok(v):
+                return D[v] > verge + 0.5 and v not in js and v not in jf
+            COARSE_DEP = coarse_heights(H, ok) or None
+            H.update(COARSE_DEP or {})
+
+            def quad(i, j, k=1):
+                return tuple((((i + a * k) * CELL, H[i + a * k, j + b * k], (j + b * k) * CELL)) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0)))
+            for (i, j), k in sorted(COARSE.items()):
+                if k < 2 or i % k or j % k:
+                    continue
+                cells = [(i + a, j + b) for a in range(k) for b in range(k)]
+                if not all(c in CELLS and COARSE.get(c) == k and c not in jc for c in cells):
+                    continue
+                if not all((i + a, j + b) in H and ok((i + a, j + b)) for a in range(k + 1) for b in range(k + 1)):
+                    continue
+                if BORDER_SMOOTH and any(sum(1 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))
+                                             if not ({(ci + (1 if a else -1), cj), (ci, cj + (1 if b else -1)), (ci + (1 if a else -1), cj + (1 if b else -1))} & CELLS)) == 1
+                                         for ci, cj in cells):
+                    continue                              # (a cell of it would be cut: smooth border)
+                ring = [(i + a, j + b) for a in range(-1, k + 1) for b in range(-1, k + 1)
+                        if not (0 <= a < k and 0 <= b < k) and (i + a, j + b) in CELLS]
+                if MERGE_OK and not MERGE_OK([quad(*c) for c in cells], [quad(*c) for c in ring]):
+                    continue
+                merged[i, j] = k
+                inside.update(c for c in cells if c != (i, j))
+            COARSE_MERGED = merged or None
+        for i, j in sorted(CELLS):
+            if (i, j) in inside:
+                continue                                  # (in a block drawn as one quad)
+            if (i, j) in merged:
+                k = merged[i, j]
+                P = [((i + a * k) * CELL, H[i + a * k, j + b * k], (j + b * k) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
+                uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
+                near = min(D[i + a, j + b] for a in (0, k) for b in (0, k)) < verge + NEAR
+                tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))
+                continue
             if max(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge - (4.0 if SIDE else 2.0):
                 continue                                  # entirely under the road ribbon (SIDE: well under it)
             if (i, j) in jc and all(js[i + a, j + b] != 0 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))):
                 continue                                  # joined and all on a road (its corners moved onto the edge)
             P = [((i + a) * CELL, H[i + a, j + b], (j + b) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
+            if BORDER_SMOOTH and (i, j) not in jc:
+                outer = [k for k, (a, b) in enumerate(((0, 0), (0, 1), (1, 1), (1, 0)))
+                         if not ({(i + (1 if a else -1), j), (i, j + (1 if b else -1)), (i + (1 if a else -1), j + (1 if b else -1))} & CELLS)]
+                if len(outer) == 1:
+                    k = outer[0]
+                    a, b = ((0, 0), (0, 1), (1, 1), (1, 0))[k]
+                    if D[i + a, j + b] >= verge + CELL and (i + a, j + b) not in jf:   # (away from the roads)
+                        p0, p1 = P[k - 1], P[(k + 1) % 4]
+                        P[k] = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2)
+                        BORDER_CUT[i, j] = (i + a, j + b)
             uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
             near = min(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge + NEAR
             tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))

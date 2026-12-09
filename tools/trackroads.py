@@ -25,6 +25,8 @@ WALL_IN_KEEP = 4.0   # walls moved in ("wall_in") keep a way this wide either si
 WALL_GAP = 1.5       # two back-to-back walls of a shared divide stay this far apart (faces under 0.25 apart trap the
                      # racer: the SnC tool's thin-wall rule)
 WALL_TURN = 50.0     # a wall piece runs within this many degrees of the road's direction (no spikes into the road)
+SPLIT_REACH = 30.0   # a racing-line split's ends: on the racing line within this (Network.attach_split; the editor snaps them)
+SPLIT_RACE_BONUS = 3.0   # (attach_split: the race route before another split this much nearer)
 BRIDGE_CLEAR = 8.0   # parts at least this far apart in height pass over / under each other: each keeps its own verges
                      # and walls. The kart's collision reaches ~6 above the road (sphere r 1.55 at +2.25 over the body
                      # origin, the wheels ~2 below it), as high as the lower road's wall tops (VERGE_RISE + WALL_H)
@@ -198,6 +200,7 @@ class Road:
         # ... and follows the ground (project "route_on_ground", ground placed by hand): it does not shape the ground
         # (frames_all: FREE_PAD) and its heights are the surface's under it (set_heights, trackbuild.route_heights)
         self.free = self.ghost and bool(spec.get('on_ground'))
+        self.split = spec.get('_split')                  # a racing-line split drawn by hand (trackbuild.split_specs): its number
         w = spec.get('width', spec['points'][0].get('width', 18.0) if spec['points'] else 18.0)
         if spec.get('closed') and len(spec['points']) == 2:
             spec = dict(spec, points=oval_points(spec['points'], max(MIN_WIDTH, min(MAX_WIDTH, float(w)))))
@@ -452,6 +455,12 @@ class Room:
         return out
 
 
+def _pit_near(hz, x, z, m):
+    """(x, z) in a pit's outline or within m of it."""
+    import pitshape as PS
+    return PS.near(hz.pts, x, z, m) if hz.pts else math.hypot(x - hz.x, z - hz.z) < hz.r + m
+
+
 class Hazard:
     """Something on a road to avoid: a pit (a round hole, a shaft down, a respawn box in it) or a spin patch (a
     spin-out trigger, drawn in the wall's red and white stripes). Centre (x, z), radius r; its height is the road
@@ -463,6 +472,15 @@ class Hazard:
         self.x, self.z = float(spec['x']), float(spec['z'])
         self.y = float(spec['y']) if 'y' in spec else None
         self.r = max(HAZ_MIN, min(HAZ_MAX, float(spec.get('radius', 8.0))))
+        self.pit = None              # a pit's shape and looks (pitshape.settings; UX 13), pts its outline (x, z)
+        self.pts = []
+        import pitshape as PS
+        if self.kind == 'pit':
+            self.pit = PS.settings(spec, PIT_SHAFT)
+            self.pts = PS.outline(self.x, self.z, self.pit)
+            self.r = PS.reach(self.x, self.z, self.pts)      # (its reach: the checks and the racing line round it)
+        self.spin_tex = str(spec.get('tex') or '') if self.kind == 'spin' else ''
+        self.spin_size = PS._size(spec.get('tex_size') or (1, 1))
         self.id = int(spec['id']) if 'id' in spec else -1   # (levers, breakables, timers name a spin patch in "opens"; links name either)
         self.off = False             # a spin patch a lever or a breakable turns on: off, and not striped, until then (trackbuild)
 
@@ -481,7 +499,30 @@ class Zone:
     def __init__(self, k, spec):
         self.k = k
         kind = spec.get('kind')
+        # (UX 13, user 2026-12-08: "one sizeable trigger that you can decide if it respawns you or if it acts as water.
+        # Then an option for the look ... water, lava or custom texture. Option to change animation speed": "act"
+        # respawn | water, "show" none | water | lava | custom ("tex", "tex_size"), "speed" (its scroll x; 1 = the
+        # stock texture's own). Kinds as before: water acts as water; respawn shown as nothing is the invisible box,
+        # shown as anything a surface that respawns racers who touch it (as lava))
+        act, show = spec.get('act'), spec.get('show')
+        if act in ('respawn', 'water'):
+            if show not in ('none', 'water', 'lava', 'custom'):
+                show = 'water' if act == 'water' else 'none'
+            if show == 'custom' and ':' not in str(spec.get('tex') or ''):
+                show = 'water' if act == 'water' else 'lava'
+            kind = 'water' if act == 'water' else 'respawn' if show == 'none' else 'lava'
         self.kind = kind if kind in ('respawn', 'lava', 'water') else 'respawn'
+        self.show = show if act in ('respawn', 'water') else {'respawn': 'none', 'lava': 'lava', 'water': 'water'}[self.kind]
+        self.tex = str(spec.get('tex') or '')
+        try:
+            ts = spec.get('tex_size') or (1, 1)
+            self.tex_size = (max(0.05, float(ts[0])), max(0.05, float(ts[1])))
+        except (TypeError, ValueError, IndexError):
+            self.tex_size = (1.0, 1.0)
+        try:
+            self.speed = max(0.0, min(20.0, float(spec.get('speed', 1.0))))
+        except (TypeError, ValueError):
+            self.speed = 1.0
         self.x, self.y, self.z = float(spec.get('x', 0.0)), float(spec.get('y', 0.0)), float(spec.get('z', 0.0))
         self.w = max(ZONE_MIN, min(ZONE_MAX, float(spec.get('w', 20.0))))
         self.d = max(ZONE_MIN, min(ZONE_MAX, float(spec.get('d', 20.0))))
@@ -956,6 +997,7 @@ class Network:
         self.all_roads = list(roads)                         # (with a ghost race route: it first)
         self.roads = [r for r in roads if not r.ghost]       # the roads that are built (a ghost route is not)
         self.others = [r for r in self.roads if r is not self.race]
+        self.splits = [r for r in roads if getattr(r, 'split', None) is not None]   # (ghosts: branches only)
         self.vmax_all = max(r.verge for r in roads)
         self.grid = {}
         for r in self.roads:
@@ -1343,8 +1385,8 @@ class Network:
         return out
 
     def _pit_cells(self, q, t):
-        """A floor quad near a pit as cells about PIT_CELL across (bilinear in the quad), those whose middle is in
-        the hole left out; None when no pit is near."""
+        """A floor quad near a pit as cells about PIT_CELL across (bilinear in the quad), clipped along the pits'
+        outlines (pitshape.cut_cell: smooth, no staircase; UX 13); None when no pit is near."""
         pits = [hz for hz in self.hazards if hz.kind == 'pit']
         if not pits:
             return None
@@ -1361,15 +1403,21 @@ class Network:
             a = [L[0][c] + (L[1][c] - L[0][c]) * u for c in range(len(L[0]))]
             b = [L[3][c] + (L[2][c] - L[3][c]) * u for c in range(len(L[0]))]
             return tuple(a[c] + (b[c] - a[c]) * v for c in range(len(a)))
+        import pitshape as PS
+        parts, boxes = PS.parts_of([hz.pts for hz in near])
         out = []
         for iu in range(nu):
             for iv in range(nv):
                 u0, u1, v0, v1 = iu / nu, (iu + 1) / nu, iv / nv, (iv + 1) / nv
-                m = P(q, (u0 + u1) / 2, (v0 + v1) / 2)
-                if any(math.hypot(m[0] - hz.x, m[2] - hz.z) < hz.r for hz in near):
+                uvs = ((u0, v0), (u1, v0), (u1, v1), (u0, v1))
+                cell = [P(q, u, v) for u, v in uvs]
+                pieces = PS.cut_cell([(c[0], c[2], u, v) for c, (u, v) in zip(cell, uvs)], parts, boxes)
+                if pieces is None:
+                    out.append((tuple(cell), tuple(P(t, u, v) for u, v in uvs)))
                     continue
-                out.append((tuple(P(q, u, v) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1))),
-                            tuple(P(t, u, v) for u, v in ((u0, v0), (u1, v0), (u1, v1), (u0, v1)))))
+                for pc in pieces:
+                    for qd in PS.as_quads(pc):
+                        out.append((tuple((p[0], P(q, p[2], p[3])[1], p[1]) for p in qd), tuple(P(t, p[2], p[3]) for p in qd)))
         return out
 
     def on_grid(self, hz, start_frac):
@@ -1462,9 +1510,10 @@ class Network:
                 tl += [(b, b + 1, b + 2), (b, b + 2, b + 3)]
         y = zn.y + 0.05
         top = []
+        uu, uv2 = uv if isinstance(uv, tuple) else (uv, uv)
         for q in zn.surface_quads(10.0 if zn.kind == 'water' else 12.0):
             P = [zn.world(u, v) for u, v in q]
-            top.append(([(x, y, z) for x, z in P], [tuple(colour)] * 4, [(x / uv, z / uv) for x, z in P]))
+            top.append(([(x, y, z) for x, z in P], [tuple(colour)] * 4, [(x / uu, z / uv2) for x, z in P]))
         add(tex, top)
         low = zn.y - (zn.depth if zn.kind == 'water' and not zn.deep else 8.0)
         edge = zn.outline(48)
@@ -1501,15 +1550,17 @@ class Network:
         out = []
         for hz in self.hazards:
             if hz.kind == 'pit':
-                n = 16
+                if hz.pit['wall_tex'] or hz.pit['fog']:
+                    continue                                 # (walls of its own texture: trackbuild.pit_models)
+                n = len(hz.pts)
+                dep = max(hz.pit['depth'], hz.pit['bottom_depth'] if hz.pit['bottom'] else 0.0)
                 for k in range(n):
-                    a0, a1 = 2 * math.pi * k / n, 2 * math.pi * (k + 1) / n
-                    p0 = (hz.x + hz.r * math.cos(a0), hz.y + 0.02, hz.z + hz.r * math.sin(a0))
-                    p1 = (hz.x + hz.r * math.cos(a1), hz.y + 0.02, hz.z + hz.r * math.sin(a1))
-                    q = (p0, p1, (p1[0], p1[1] - PIT_SHAFT, p1[2]), (p0[0], p0[1] - PIT_SHAFT, p0[2]))
-                    mx, mz = (p0[0] + p1[0]) / 2, (p0[2] + p1[2]) / 2
-                    out.append(_facing(q, ((k / 4, 0.97), ((k + 1) / 4, 0.97), ((k + 1) / 4, 1.0), (k / 4, 1.0)), (hz.x - mx, 0.0, hz.z - mz)))
-            elif not hz.off:                                 # (one a lever / breakable turns on: unseen, as Swamp's outhouse's)
+                    (x0, z0), (x1, z1) = hz.pts[k], hz.pts[(k + 1) % n]
+                    p0, p1 = (x0, hz.y + 0.02, z0), (x1, hz.y + 0.02, z1)
+                    q = (p0, p1, (p1[0], p1[1] - dep, p1[2]), (p0[0], p0[1] - dep, p0[2]))
+                    # (facing in: towards the inside of a counter-clockwise outline, its edge's left)
+                    out.append(_facing(q, ((k / 4, 0.97), ((k + 1) / 4, 0.97), ((k + 1) / 4, 1.0), (k / 4, 1.0)), (-(z1 - z0), 0.0, x1 - x0)))
+            elif not hz.off and not hz.spin_tex:                                 # (one a lever / breakable turns on: unseen, as Swamp's outhouse's)
                 r, y = hz.r, hz.y + 0.06
                 q = ((hz.x - r, y, hz.z - r), (hz.x + r, y, hz.z - r), (hz.x + r, y, hz.z + r), (hz.x - r, y, hz.z + r))
                 out.append(_facing(q, ((0, 0.1), (r / 4, 0.1), (r / 4, 0.9), (0, 0.9)), (0.0, 1.0, 0.0)))
@@ -2118,7 +2169,7 @@ class Network:
             lim = y
             a0, i0 = owner[g0]
             for hz in self.hazards:                           # under a pit: down to just above the catch plane
-                if hz.kind == 'pit' and math.hypot(x - hz.x, z - hz.z) < hz.r + 3.0 and floor < lim:
+                if hz.kind == 'pit' and floor < lim and math.hypot(x - hz.x, z - hz.z) < hz.r + 3.0 and _pit_near(hz, x, z, 3.0):
                     return (floor, True)
             for zn in self.zones:                             # under water / lava: below its surface (its bed)
                 if zn.kind != 'respawn' and not zn.fill and zn.inside(x, z):
@@ -2146,8 +2197,8 @@ class Network:
                 if math.hypot(c[0] - x, c[2] - z) <= vmax[g] + 0.5 and hs[g] - under[g] < lim:
                     lim = hs[g] - under[g]
                     out = (lim, False)
-            if not stacked:
-                return out
+            if not stacked or free:                      # (free: no cut from roads stacked over each other either;
+                return out                               #  2026-12-09, == the editor's ground.h)
             c0 = fr[g0][0]
             cx, cz = int(x // 40), int(z // 40)
             for gx in range(cx - r, cx + r + 1):
@@ -2201,6 +2252,22 @@ class Network:
                 best = (b, jj)
         return best
 
+    def attach_split(self, a, e):
+        """A racing-line split's end sample e on the racing line or on another split (a split on a split, user
+        2026-12-08: "You should be able to make forks on forks too"): (road, sample) - the nearest sample within
+        SPLIT_REACH of the race route, another road the line takes or another split (the editor snaps the ends onto
+        the line); the race route wins by SPLIT_RACE_BONUS (two splits leaving at one place both leave the race
+        route). None: on none."""
+        p = a.c[e]
+        best = None
+        for b in [self.race] + self.others + [s for s in self.splits if s is not a]:
+            bonus = SPLIT_RACE_BONUS if b is self.race else 0.0
+            for k, c in enumerate(b.c):
+                d = math.hypot(c[0] - p[0], c[2] - p[2])
+                if d <= SPLIT_REACH and abs(c[1] - p[1]) <= SPLIT_REACH and (best is None or d - bonus < best[0]):
+                    best = (d - bonus, b, k)
+        return (best[1], best[2]) if best else None
+
     def branches(self):
         """Roads the racing line takes besides the race route: open roads whose two ends lie on roads already in it,
         driven from their first point to their last (on the race route, the way round that bypasses less).
@@ -2210,10 +2277,13 @@ class Network:
         changed = True
         while changed:
             changed = False
-            for a in self.others:
+            for a in self.others + self.splits:
                 if id(a) in net or a.closed:
                     continue
-                s, e = self.attach(a, 0), self.attach(a, a.n - 1)
+                if a.split is not None:
+                    s, e = self.attach_split(a, 0), self.attach_split(a, a.n - 1)
+                else:
+                    s, e = self.attach(a, 0), self.attach(a, a.n - 1)
                 if not s or not e or id(s[0]) not in net or id(e[0]) not in net:
                     continue
                 rev = False
@@ -2226,6 +2296,7 @@ class Network:
                 out.append((a, rev, s, e))
                 net.add(id(a))
                 changed = True
+        self.split_missed = [(a.split, 'its two ends are not both on the racing line (or on a split joined to it): left out') for a in self.splits if id(a) not in net]
         return out
 
     def bypassed(self):
@@ -2350,7 +2421,7 @@ class Network:
                 continue
             for a in self.all_roads:
                 for k in range(a.n):
-                    if math.hypot(a.c[k][0] - hz.x, a.c[k][2] - hz.z) < hz.r + 12.0 and abs(a.c[k][1] - hz.y) < BRIDGE_CLEAR:
+                    if abs(a.c[k][1] - hz.y) < BRIDGE_CLEAR and _pit_near(hz, a.c[k][0], a.c[k][2], 12.0):
                         nrpos.add(P(a, k))
         for a in self.all_roads:              # nor in or right by a deadly zone on the road
             for k in range(a.n):
@@ -2360,6 +2431,18 @@ class Network:
             for k in range(lp['a'].n):
                 if -lp['R'] - 30.0 <= loop_ds(lp, k) <= lp['R'] + 12.0:
                     nrpos.add(P(lp['a'], k))
+        for lx, ly, lz, fx, fz, LR, LW, LD in getattr(self, 'stock_loops', None) or ():   # a stock loop (trackbuild.
+            rx, rz = fz, -fx                                                            # stock_loops_route): the lines
+            fwd = [int(round(4095 * fx)), 0, int(round(4095 * fz))]                     # up on it point straight on, and
+            lo, hi = min(0.0, LD) - LW / 2 - 3.0, max(0.0, LD) + LW / 2 + 3.0           # nobody respawns there
+            for a in self.all_roads:
+                for k in range(a.n):
+                    p = P(a, k)
+                    dx, dz, h = p[0] - lx, p[2] - lz, p[1] - ly
+                    s, lat = dx * fx + dz * fz, dx * rx + dz * rz
+                    if -LR - 2.0 <= s <= LR + 2.0 and lo <= lat <= hi and 3.0 < h <= 2 * LR + 4.0:
+                        loop_dir[p] = fwd
+                        nrpos.add(p)
 
         def unit(p, q):
             d = [q[i] - p[i] for i in range(3)]
@@ -2393,8 +2476,11 @@ class Network:
             for p in pts + [P(lp['a'], kk) for kk in range(lp['a'].n) if 0 < loop_ds(lp, kk) <= lp['R']]:
                 loop_dir[p] = fwd
         nsec = len(order)
+        ridx, rend = {}, {}                   # a split's samples in driving order; a branch's two ends (splits on splits)
         for a, rev, s, e in branches:
             idx = list(range(a.n))[::-1] if rev else list(range(a.n))
+            ridx[id(a)] = idx
+            rend[id(a)] = (s, e)
             ks = idx[every // 2: len(idx) - every // 2: every] or [idx[len(idx) // 2]]
             first = nsec
             secs[id(a)] = [(k, nsec + m) for m, k in enumerate(ks)]
@@ -2406,8 +2492,8 @@ class Network:
             last = nsec + len(ks) - 1
             nsec += len(ks)
             branch_secs = (first, last, ks, idx)
-            if s[0] is R and e[0] is R:
-                odds.append([a, first, last, None, None])
+            if (s[0] is R and e[0] is R) or getattr(a, 'split', None) is not None:
+                odds.append([a, first, last, None, None, s[0] is R and e[0] is R])
             chains.append(('fork', s, branch_secs, a))
             chains.append(('merge', e, branch_secs, a))
         # sections: positions
@@ -2419,12 +2505,17 @@ class Network:
         links = [[] for _ in range(nsec)]
         geo = [[] for _ in range(nsec)]   # per link (as links): (target section, its points to the target's)
 
+        on_deck = getattr(self, 'on_deck', None)   # (trackbuild: a point on a drawbridge's deck)
+
         def add(si, pts, tgt, first=False, cost=None):
             na = len(pa.nodes)
             for m, p in enumerate(pts):
                 q = pts[m + 1] if m + 1 < len(pts) else pos[tgt]
                 d, ln = unit(p, q)
                 d = loop_dir.get(p, d)
+                if p not in loop_dir and on_deck and on_deck(p) and (d[0] or d[2]):   # (a drawbridge's raised
+                    hl = math.hypot(d[0], d[2])                                     #  deck: its pitch is no
+                    d = [int(round(4095 * d[0] / hl)), 0, int(round(4095 * d[2] / hl))]   #  bend to the AI)
                 fl = min(0x7FFF, int(round(ln))) - (0x8000 if p in nrpos else 0)     # (bit 15: no respawn; s16)
                 pa.nodes.append(p + ((na + m + 1) if m + 1 < len(pts) else -1,) + tuple(d) + (fl,))
             route = sum(math.dist(pts[m], pts[m + 1] if m + 1 < len(pts) else pos[tgt]) for m in range(len(pts)))
@@ -2435,20 +2526,42 @@ class Network:
                              (min(0x7FFF, int(round(route if cost is None else cost))), code, dl[0], dl[1], dl[2], min(0x7FFF, int(round(ld)))))
             geo[si].insert(0 if first else len(geo[si]), (tgt, list(pts) + [pos[tgt]]))
 
-        def section_before(road, k):
+        def section_before(road, k, depth=0):
             lst = secs[id(road)]
             if road is R:
                 cands = [(kk, si) for kk, si in lst if kk <= k]
                 return (cands[-1] if cands else lst[-1])
+            if getattr(road, 'split', None) is not None and id(road) in ridx:   # (a split on a split: its section before k;
+                idx = ridx[id(road)]                                              #  before the first one, where that split leaves)
+                cands = [(kk, si) for kk, si in lst if idx.index(kk) <= idx.index(k)]
+                if cands:
+                    return cands[-1]
+                s0 = rend[id(road)][0]
+                if depth < 8 and s0[0] is not road:
+                    return section_before(s0[0], s0[1], depth + 1)
             ks = [(kk, si) for kk, si in lst]
             return ks[0]
 
-        def section_after(road, k):
+        def section_after(road, k, depth=0):
             lst = secs[id(road)]
             if road is R:
                 cands = [(kk, si) for kk, si in lst if kk > k]
                 return (cands[0] if cands else lst[0])
+            if getattr(road, 'split', None) is not None and id(road) in ridx:   # (its section after k; past the last one,
+                idx = ridx[id(road)]                                              #  where that split joins)
+                cands = [(kk, si) for kk, si in lst if idx.index(kk) > idx.index(k)]
+                if cands:
+                    return cands[0]
+                e0 = rend[id(road)][1]
+                if depth < 8 and e0[0] is not road:
+                    return section_after(e0[0], e0[1], depth + 1)
             return lst[-1]
+
+        def along(road, k_from, k_to):        # a split's samples from k_from (not it) up to k_to, every third (link points)
+            idx = ridx.get(id(road))
+            if idx is None or k_from not in idx or k_to not in idx:
+                return []
+            return [P(road, idx[m]) for m in range(idx.index(k_from) + 2, idx.index(k_to) + 1, 3)]
         for c in chains:
             if c[0] == 'fork':
                 _, (road, k), (first, last, ks, idx), a = c
@@ -2457,6 +2570,8 @@ class Network:
                 if road is R:
                     for kk in range(k0 + 2, k0 + ((k - k0) % road.n) + 1, 3):
                         pts.append(P(road, kk % road.n))
+                elif getattr(road, 'split', None) is not None and secs.get(id(road)) and any(si == s2 for _, s2 in secs[id(road)]):
+                    pts += along(road, k0, k)
                 pts += [P(a, idx[m]) for m in range(0, idx.index(ks[0]), 3)]
                 add(si, pts, first)
                 for o in odds:
@@ -2468,6 +2583,8 @@ class Network:
                 if road is R:
                     for kk in range(k, k + ((k1 - k) % road.n), 3):
                         pts.append(P(road, kk % road.n))
+                elif getattr(road, 'split', None) is not None and any(si == s2 for _, s2 in secs.get(id(road), ())):
+                    pts += [P(road, k)] + along(road, k, k1)[:-1]
                 add(last, pts, si)
                 for o in odds:
                     if o[0] is a: o[4] = si
@@ -2475,8 +2592,32 @@ class Network:
                 si, pts, tgt = c
                 add(si, pts, tgt)
         self.ai_odds = []
-        for a, first, last, fork, merge in odds:      # how often the AI takes each branch off the race route
+        self.split_links = []                 # racing-line splits the port rolls each racer's way at (aigate.c splits.txt)
+        for a, first, last, fork, merge, on_race in odds:      # how often the AI takes each branch off the race route
+            sp = getattr(a, 'split', None)
+            if sp is not None and not on_race:  # (a split on a split: the port's odds; no estimate by length)
+                if a.ai not in ('length', 'never', '0'):
+                    self.ai_odds.append((a.spec_index, None, None))
+                    self.split_links.append((sp, fork, first, max(0.0, min(100.0, float(a.ai)))))
+                continue
+            if sp is not None and a.ai not in ('length', 'never', '0'):
+                # (a split drawn by hand with odds, UX 13: its costs stay as its length says - the game's route search
+                #  did not follow them on a split (2026-12-08: asked 25 %, taken 15 of 15) - and the port picks each
+                #  racer's way by those odds whenever it plans, keeping the other way out of that racer's search)
+                ai, a.ai = a.ai, 'length'
+                ri, by_len, _ = ai_branch_odds(links, len(order), a, first, last, fork, merge)
+                a.ai = ai
+                self.ai_odds.append((ri, by_len, None))
+                self.split_links.append((sp, fork, first, max(0.0, min(100.0, float(ai)))))
+                continue
             self.ai_odds.append(ai_branch_odds(links, len(order), a, first, last, fork, merge))
+        def link_at(si, tgt):
+            return next((k for k, l in enumerate(links[si]) if (l[1] & 0xFF) == tgt), -1)
+        def main_link(si):                    # the way on at a fork: its first link that is no split's (the race route's
+            firsts = {f for _, s2, f, _ in self.split_links if s2 == si}   # or the split's it leaves)
+            return next((k for k, l in enumerate(links[si]) if (l[1] & 0xFF) not in firsts), -1)
+        self.split_links = [(sp, fork, main_link(fork), link_at(fork, first), pc)
+                            for sp, fork, first, pc in self.split_links]
         for si in range(nsec):
             pa.sections.append((pos[si], links[si], b''))
         self.path_geo = geo                   # (gate_links)

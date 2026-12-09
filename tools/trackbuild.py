@@ -152,6 +152,30 @@ def auto_route(project):
     return spec
 
 
+SPLIT_INDEX = 1000     # a racing-line split's '_index' (its log line: "split N")
+
+
+def split_specs(project):
+    """The racing line's splits drawn by hand (project "racing_splits": [{"points": [{x, y, z}, ...], "odds": 0..100}],
+    the AI tool; UX 13, user 2026-12-08: "split the racing line and on points where the Y type of a split happens ...
+    set the chances on which way the Bot goes"): each one a branch of the racing line that is no road (a ghost as
+    auto_route's: nothing is built, it follows the ground), from its first point (on the race route: the fork) to its
+    last (the merge; trackroads.Network.attach_split); the AI takes it "odds" %% of the time (ai_branch_odds)."""
+    out = []
+    for k, s in enumerate(project.get('racing_splits') or []):
+        if not isinstance(s, dict):
+            continue
+        pts = [p for p in s.get('points') or [] if isinstance(p, dict)]
+        if len(pts) < 2:                              # (two: straight from the split to where it joins)
+            continue
+        o = s.get('odds', 40)                         # ("length" or under 0: as its length says)
+        odds = 'length' if o == 'length' or (isinstance(o, (int, float)) and o < 0) else max(0, min(100, int(round(float(o)))))
+        out.append({'points': [{'x': float(p.get('x', 0)), 'y': float(p.get('y', 0)), 'z': float(p.get('z', 0))} for p in pts],
+                    'closed': False, 'ghost': True, 'on_ground': True, 'width': AUTO_ROUTE_WIDTH, 'ai': str(odds),
+                    '_index': SPLIT_INDEX + k, '_split': k})
+    return out
+
+
 def road_specs(project):
     """The project's roads, the race route first (the road marked "race", else the first closed one; two points
     make a loop: trackroads.oval_points), then the others in the project's order. Each spec keeps its index in the
@@ -160,9 +184,9 @@ def road_specs(project):
     loops = [r for r in roads if r.get('closed')]
     race = [r for r in loops if r.get('race')] or loops
     if not race:
-        return [auto_route(project)] + roads
+        return [auto_route(project)] + roads + split_specs(project)
     first = race[0]
-    return [first] + [r for r in roads if r is not first]
+    return [first] + [r for r in roads if r is not first] + split_specs(project)
 
 
 def menu_pictures(folder, net, fast, picture=None):
@@ -450,10 +474,17 @@ def hazard_entities(ent, hazards):
     for hz in hazards:
         if hz.kind == 'pit':
             nm = 'AreaTrigger_SNCPIT%d' % hz.k
+            # (its outline's box; a bottom of its own higher up than PIT_TRIGGER: just over the bottom, so racers
+            # respawn as they reach it - pitshape, UX 13)
+            xs, zs = [p[0] for p in hz.pts] or [hz.x - hz.r, hz.x + hz.r], [p[1] for p in hz.pts] or [hz.z - hz.r, hz.z + hz.r]
+            cx, cz, ex, ez = (min(xs) + max(xs)) / 2, (min(zs) + max(zs)) / 2, (max(xs) - min(xs)) / 2, (max(zs) - min(zs)) / 2
+            below = TR.PIT_TRIGGER
+            if hz.pit and hz.pit['bottom']:
+                below = max(4.0, min(below, hz.pit['bottom_depth'] - 1.0))
             blocks.append(T + 'EntityAreaTrigger |_ENTITIES|' + nm + N + T + '{' + N + T * 2 + 'Transform' + N + T * 2 + '{' + N +
                           ''.join(r[1:] for r in ident.splitlines(True)) +
-                          T * 3 + '%.6f %.6f %.6f 1.000000' % (-hz.x, hz.y - TR.PIT_TRIGGER, hz.z) + N + T * 2 + '}' + N +
-                          T * 2 + 'TSEVec4 m_v4Extent = %.6f 3.000000 %.6f 0' % (hz.r, hz.r) + N + T + '}' + N)
+                          T * 3 + '%.6f %.6f %.6f 1.000000' % (-cx, hz.y - below, cz) + N + T * 2 + '}' + N +
+                          T * 2 + 'TSEVec4 m_v4Extent = %.6f 3.000000 %.6f 0' % (ex, ez) + N + T + '}' + N)
             conns.append(T + '|_ENTITIES|' + nm + ' EntityAreaTrigger_Output_Enter |_ENTITIES|RespawnPlayer_RespawnPlayer '
                          'EntityRespawnPlayer_Input_Respawn' + N)
         else:
@@ -574,7 +605,8 @@ def fill_surface(zn, net, TT, tex, colour, uv):
     zn.fill_depth = (zn.y - deepest) if deepest is not None else 0.0
     if not tris:
         return None, 0
-    return (pos, [tuple(colour)] * len(pos), [(p[0] / uv, p[2] / uv) for p in pos], [tris], [tex]), len(tris) // 2
+    uu, uv2 = uv if isinstance(uv, tuple) else (uv, uv)
+    return (pos, [tuple(colour)] * len(pos), [(p[0] / uu, p[2] / uv2) for p in pos], [tris], [tex]), len(tris) // 2
 
 
 def zone_models(project, net, TT, game, log):
@@ -596,36 +628,59 @@ def zone_models(project, net, TT, game, log):
             log('respawn zone %d at (%.0f, %.0f, %.0f): %.0f x %.0f, %.0f deep%s' % (zn.k + 1, zn.x, zn.y, zn.z, 2 * zn.w, 2 * zn.d, zn.depth,
                                                                             ', round' if zn.round else ''))
             continue
+        if zn.show == 'none':                                 # (water shown as nothing: the drag only)
+            log('water %d at (%.0f, %.0f, %.0f): %.0f x %.0f, not shown' % (zn.k + 1, zn.x, zn.y, zn.z, 2 * zn.w, 2 * zn.d))
+            continue
         key = zn.look or project.get('look') or ''
-        liq = ((th.get(key) or {}).get('liquids') or {}).get(zn.kind) or (WATER_LOOK if zn.kind == 'water' else LAVA_LOOK)
-        (lv, name), colour = liq[0].split(':', 1), liq[1]
+        which = 'lava' if zn.show == 'lava' else 'water'
+        if zn.show == 'custom':                               # (a texture of its own, any game texture; UX 13)
+            (lv, name) = zn.tex.split(':', 1)
+            colour = [255, 255, 255, 170] if zn.kind == 'water' else [255, 255, 255, 255]
+            _TEX_FROM.setdefault(name, lv)
+        else:
+            liq = ((th.get(key) or {}).get('liquids') or {}).get(which) or (WATER_LOOK if which == 'water' else LAVA_LOOK)
+            (lv, name), colour = liq[0].split(':', 1), liq[1]
+        base = 40.0 if zn.kind == 'water' else 30.0
+        uvs = (base * zn.tex_size[0], base * zn.tex_size[1])
         if zn.fill:
-            m, nq = fill_surface(zn, net, TT, name, colour, 40.0)
+            m, nq = fill_surface(zn, net, TT, name, colour, uvs)
             if m is None:
                 log('water level %d at (%.0f, %.0f, %.0f): no ground in it is lower than it (no water)' % (zn.k + 1, zn.x, zn.y, zn.z))
                 continue
         else:
-            m = net.zone_model(zn, name, colour, 40.0 if zn.kind == 'water' else 30.0, POOL_TEX.split(':')[1], POOL_TEX.split(':')[1])
-        scroll = name.lower() in have
-        p = 'common/levels/%s/%s.uvanim' % (lv, lv)
-        if not scroll and game.has(p):
-            for ln in game.get(p).decode('latin1').splitlines():
-                f = ln.split()
-                if len(f) >= 4 and f[0].lower() == name.lower() and f[1] == 'scroll':
-                    scroll = True
-                    if name not in [x.split()[0] for x in lines]:
-                        lines.append('%s\tscroll\t%s\t%s' % (name, f[2], f[3]))
-                    break
+            m = net.zone_model(zn, name, colour, uvs, POOL_TEX.split(':')[1], POOL_TEX.split(':')[1])
+        # its scroll: the stock texture's own line (Suburbs' are in every pack), times its speed; a custom texture
+        # (no line of its own) flows 0.5 a second at speed 1 (the textures' scroll is per texture: one speed each)
+        stock = None
+        for src in ((SUBURBS,) if name.lower() in have else ()) + (lv,):
+            p = 'common/levels/%s/%s.uvanim' % (src, src)
+            if stock is None and game.has(p):
+                for ln in game.get(p).decode('latin1').splitlines():
+                    f = ln.split()
+                    if len(f) >= 4 and f[0].lower() == name.lower() and f[1] == 'scroll':
+                        stock = (float(f[2]), float(f[3]))
+                        break
+        if stock is None and zn.show == 'custom':
+            stock = (0.0, 0.5)
+        scroll = stock is not None and zn.speed > 0
+        mine = [x for x in lines if x.split()[0].lower() == name.lower()]
+        if mine:
+            if abs(float(mine[0].split()[2]) - (stock[0] * zn.speed if stock else 0)) > 1e-6 or abs(float(mine[0].split()[3]) - (stock[1] * zn.speed if stock else 0)) > 1e-6:
+                log('zone %d: %s flows as the zone before it that uses it (one speed for each texture)' % (zn.k + 1, name))
+            scroll = bool(stock) and float(mine[0].split()[2]) ** 2 + float(mine[0].split()[3]) ** 2 > 0
+        elif stock is not None and (name.lower() not in have or abs(zn.speed - 1.0) > 1e-6):
+            lines.append('%s\tscroll\t%g\t%g' % (name, stock[0] * zn.speed, stock[1] * zn.speed))
         # (water see-through: TOR flags 7, as every stock water atomic; lava opaque; scrolling: the MatFX UV transform)
-        models.append(m + ({'flags': 7 if zn.kind == 'water' else 0, 'scroll': [name] if scroll else []},))
+        models.append(m + ({'flags': 7 if zn.show == 'water' or (zn.show == 'custom' and zn.kind == 'water') else 0, 'scroll': [name] if scroll else []},))
         texs |= set(m[4])
         if zn.fill:
             log('water level %d at (%.0f, %.0f, %.0f): %.0f x %.0f%s, %s, %d surface quads, the deepest ground %.1f under it%s' % (
                 zn.k + 1, zn.x, zn.y, zn.z, 2 * zn.w, 2 * zn.d, ', round' if zn.round else '', name, nq, zn.fill_depth,
                 ', racers respawn deeper than %.1f' % zn.depth if zn.deep else ''))
             continue
-        log('%s %d at (%.0f, %.0f, %.0f): %.0f x %.0f%s, %s, %s' % (
+        log('%s %d at (%.0f, %.0f, %.0f): %.0f x %.0f%s, %s%s, %s' % (
             zn.kind, zn.k + 1, zn.x, zn.y, zn.z, 2 * zn.w, 2 * zn.d, ', round' if zn.round else '', name,
+            '' if abs(zn.speed - 1) < 1e-6 and zn.tex_size == (1.0, 1.0) else ' (speed %.2f, size %.2f x %.2f)' % (zn.speed, zn.tex_size[0], zn.tex_size[1]),
             'deep (respawn under it)' if zn.deep else ('%.1f deep, %d floor cells' % (zn.depth, len(net._pool_cells(zn)))) if zn.kind == 'water' else 'respawn at its surface'))
     TT.MODELS = tuple(models)
     blocked = {(a.spec_index, k) for a, k in net.zone_blocked}
@@ -1146,6 +1201,7 @@ def place_scenery(objects, net, TT, game, log, extra=()):
     sc_objs = [o for o in objects if o.get('type') == 'scenery']
     TT.SCENERY_OF, TT.SCENERY_DRAW = None, {}
     TT.STOCK_POLYS = ()
+    del _STOCK_LOOPS[:]
     if not sc_objs and not extra:
         TT.SCENERY = ()
         return [], set()
@@ -1187,7 +1243,12 @@ def place_scenery(objects, net, TT, game, log, extra=()):
             cy_, sn_ = math.cos(yaw) * sc, math.sin(yaw) * sc
             own = scenery_group_collision(game, lv, grp) if o.get('collide', True) else []
             if own:                                      # (its level's own collision: a loop drives as a loop)
-                stock += [(mat, [(x + px * cy_ - pz * sn_, y + py * sc, z + px * sn_ + pz * cy_) for px, py, pz in q]) for mat, q in own]
+                placed = [(mat, [(x + px * cy_ - pz * sn_, y + py * sc, z + px * sn_ + pz * cy_) for px, py, pz in q]) for mat, q in own]
+                stock += placed
+                shp = stock_loop_shape(placed)           # (a loop: the AI racers need the port's help round it)
+                if shp:
+                    shp['name'] = '%s %d' % (lv, ai)
+                    _STOCK_LOOPS.append(shp)
             for a, ox, oy, oz in grp['members']:
                 info = scenery_atomic(game, lv, a)
                 if info is None:
@@ -1909,8 +1970,26 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
         b += T * 2 + 'enum m_uCategory = %s' % cat + N + T + '}' + N
         return b
 
-    def boost(name, x, y, z, fx, fz, half, frame=None, on=True, hidden=False, any_dir=False):
-        b = (T + 'EntityBoostTrigger |_ENTITIES|' + name + N + T + '{' + N + transform(x, y + 2.0, z, fx, fz) +
+    def transform_rows(x, y, z, R, ind=2):
+        """transform with its rows given (project space: side, up, front)"""
+        rows = ['%.6f %.6f %.6f 0.000000' % tuple(R[r][c] * F[c] * F[r] + 0.0 for c in range(3)) for r in range(3)]
+        return (T * ind + 'Transform' + N + T * ind + '{' + N + ''.join(T * (ind + 1) + r + N for r in rows) +
+                T * (ind + 1) + '%.6f %.6f %.6f 1.000000' % (-x, y, z) + N + T * ind + '}' + N)
+
+    def boost(name, x, y, z, fx, fz, half, frame=None, on=True, hidden=False, any_dir=False, pitch=0.0, roll=0.0):
+        if pitch or roll:                            # (tipped / turned over: the editor's obj_rot Ry(face) Rx(pitch) Rz(roll),
+            p, r = math.radians(pitch), math.radians(roll)   # its rows the turned side, up, front; 2 up along its own up)
+            cp, sp, cr, sr = math.cos(p), math.sin(p), math.cos(r), math.sin(r)
+            Ry = ((fz, 0.0, fx), (0.0, 1.0, 0.0), (-fx, 0.0, fz))
+            Rx = ((1.0, 0.0, 0.0), (0.0, cp, -sp), (0.0, sp, cp))
+            Rz = ((cr, -sr, 0.0), (sr, cr, 0.0), (0.0, 0.0, 1.0))
+            mm = lambda A, B: [[sum(A[i][k] * B[k][j] for k in range(3)) for j in range(3)] for i in range(3)]
+            M = mm(Ry, mm(Rx, Rz))
+            R = [tuple(M[i][c] for i in range(3)) for c in range(3)]
+            tr = transform_rows(x + 2.0 * R[1][0], y + 2.0 * R[1][1], z + 2.0 * R[1][2], R)
+        else:
+            tr = transform(x, y + 2.0, z, fx, fz)
+        b = (T + 'EntityBoostTrigger |_ENTITIES|' + name + N + T + '{' + N + tr +
              T * 2 + 'EntityAreaTrigger m_pAreaTrigger' + N + T * 2 + '{' + N + ident +
              T * 3 + 'TSEVec4 m_v4Extent = %.6f 6.000000 4.000000 0' % half + N + T * 2 + '}' + N +
              (T * 2 + 'Entity m_pBoostJumpFrame = |_ENTITIES|' + frame if frame else T * 2 + 'fp32 m_fBoostSpeedKmH = 250.000000') +
@@ -1988,7 +2067,7 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
                 blocks.append(pickup('PickupItem_SNCO%d_%d' % (k, q), px, object_height(net, px, pz), pz, o))
         elif typ == 'boost':
             blocks.append(boost('BoostTrigger_SNCO%d' % k, x, y, z, fx, fz, max(3.0, float(o.get('size', 10))), on=int(o.get('id', -1)) not in worked,
-                                hidden=bool(o.get('hidden')), any_dir=bool(o.get('any_direction'))))
+                                hidden=bool(o.get('hidden')), any_dir=bool(o.get('any_direction')), pitch=obj_pitch(o), roll=obj_roll(o)))
         elif typ == 'launch':
             spots = launch_spots(o)
             on0 = int(o.get('id', -1)) not in worked
@@ -2001,7 +2080,7 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
                 f = t1 / (t1 + t2)
                 fr = 'Frame_SNCO%d' % k + ('_L%d' % i if i else '')
                 blocks.append(boost(launch_name(k, i), x, y, z, fx, fz, max(3.0, float(o.get('size', 10))), fr, on=on0 and i == 0,
-                                    hidden=bool(o.get('hidden')), any_dir=bool(o.get('any_direction'))))
+                                    hidden=bool(o.get('hidden')), any_dir=bool(o.get('any_direction')), pitch=obj_pitch(o), roll=obj_roll(o)))
                 blocks.append(T + 'EntityFrame |_ENTITIES|' + fr + N + T + '{' + N +
                               transform(x + (tx - x) * f, top, z + (tz - z) * f) + T + '}' + N)
             if len(spots) > 1:
@@ -2522,6 +2601,8 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
 
 
 _LOOPS = []                  # place_pieces: each loop piece's trackroads.loop_frame (for loops.txt)
+_STOCK_LOOPS = []            # place_scenery: stock whole pieces that are loops (stock_loop_shape), their frames once
+                             # the race route says which way they are driven (stock_loops_route)
 TIMER_MIN, TIMER_MAX = 1.0, 600.0   # a timer's "every": seconds (editor track.h TIMER_MIN / TIMER_MAX)
 _GATES = []                  # object_entities: (x, z, open at the start, section, link) of gates on a way with another (gates.txt)
 _COLS = []                   # object_entities: (index, MOVERS entry, "hull") of movers with hulls of their own (mover_cols)
@@ -2948,6 +3029,273 @@ def gates_file(out, level, log):
     log('gates: %d for the port (the AI racers go round them while they are shut)' % len(_GATES))
 
 
+def splits_file(out, level, log):
+    """splits.txt for the port (port/runtime/aigate.c): the level's name and, per racing-line split drawn by hand with
+    odds (UX 13), its fork section, the race route's link there ("fork <section> <link>") and the split's link with how
+    often (%) the computer racers take it ("split <section> <link> <odds>"). Each time an AI racer plans its way the port
+    rolls one of the ways at each fork for it and keeps the others out of its route search. Nothing (and an old one
+    removed) without such splits."""
+    path = os.path.join(out, 'splits.txt')
+    sl = [s for s in (getattr(_NET, 'split_links', None) or []) if s[2] >= 0 and s[3] >= 0]
+    if not sl:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    lines = ['# SnC Track Editor racing-line splits (port/runtime/aigate.c)', 'level %s' % level]
+    for sec in sorted({s[1] for s in sl}):
+        lines.append('fork %d %d' % (sec, next(s[2] for s in sl if s[1] == sec)))
+    for sp, sec, mk, bk, pc in sl:
+        lines.append('split %d %d %.1f' % (sec, bk, pc))
+    open(path, 'w').write(chr(10).join(lines) + chr(10))
+    log('splits: %d for the port (each computer racer rolls its way at a fork when it plans)' % len(sl))
+
+
+# The racing line's looseness (2026-12-09, user: "Make AI more dynamic on how loosely they follow the path ... have a
+# setting on the racing line which is like the "Width" option that visually shows how loosely the bots can drive on that
+# racing line point. A Slider for it"): a racing-line point's "loose" (and a split point's) is how far each side of the
+# line the computer racers may drive there; between points it goes evenly from one to the next
+LOOSE_MAX = 40.0             # (the port's cap too)
+LOOSE_REACH = 40.0           # a node this far from every line drawn by hand: not loose
+LOOSE_RISE = 15.0
+
+
+def loose_lines(project):
+    """[(points [(x, y, z)], their "loose" values, closed)]: the racing line drawn by hand and its splits."""
+    def val(p):
+        try:
+            v = float(p.get('loose', 0) or 0)
+        except (TypeError, ValueError):
+            v = 0.0
+        return max(0.0, min(LOOSE_MAX, v)) if math.isfinite(v) else 0.0
+    out = []
+    rl = [p for p in project.get('racing_line') or [] if isinstance(p, dict)]
+    if len(rl) >= 3:
+        out.append(([(float(p.get('x', 0)), float(p.get('y', 0)), float(p.get('z', 0))) for p in rl], [val(p) for p in rl], True))
+    for s in project.get('racing_splits') or []:
+        ps = [p for p in (s.get('points') or []) if isinstance(p, dict)] if isinstance(s, dict) else []
+        if len(ps) >= 2:
+            out.append(([(float(p.get('x', 0)), float(p.get('y', 0)), float(p.get('z', 0))) for p in ps], [val(p) for p in ps], False))
+    return out
+
+
+def loose_upside(P, closed):
+    """Each section of a line (points P): -1 where it runs upside down (over a loop's top), else 1. The line's "left" is
+    carried along it (turned each step as the way turns, about the axis square to both: a sharp level bend keeps it
+    level, a loop keeps it across): where "up" (left x way) points down, the port's across (square to the node's level
+    way, which turns round there) is the other way round, so the width is given negative."""
+    n = len(P)
+    m = n if closed else n - 1
+    out, lf, tp = [], None, None
+    for i in range(m):
+        a, b = P[i], P[(i + 1) % n]
+        t = (b[0] - a[0], b[1] - a[1], b[2] - a[2])
+        tl = math.sqrt(t[0] * t[0] + t[1] * t[1] + t[2] * t[2])
+        if tl < 1e-6:
+            out.append(out[-1] if out else 1)
+            continue
+        t = (t[0] / tl, t[1] / tl, t[2] / tl)
+        if lf is None:
+            hl = math.hypot(t[0], t[2])
+            if hl < 0.2:
+                out.append(1)
+                continue
+            lf = (-t[2] / hl, 0.0, t[0] / hl)
+        else:
+            ax = (tp[1] * t[2] - tp[2] * t[1], tp[2] * t[0] - tp[0] * t[2], tp[0] * t[1] - tp[1] * t[0])
+            s, c = math.sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]), tp[0] * t[0] + tp[1] * t[1] + tp[2] * t[2]
+            if s < 1e-6 and c < 0:                         # (turned right round: about its up)
+                ax, s = (lf[1] * tp[2] - lf[2] * tp[1], lf[2] * tp[0] - lf[0] * tp[2], lf[0] * tp[1] - lf[1] * tp[0]), 1.0
+                sl = math.sqrt(ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2]) or 1.0
+                k, sn, cs = (ax[0] / sl, ax[1] / sl, ax[2] / sl), 0.0, -1.0
+            elif s >= 1e-6:
+                k, sn, cs = (ax[0] / s, ax[1] / s, ax[2] / s), s, c
+            else:
+                k = None
+            if k:                                          # (Rodrigues: lf turned about k)
+                kv = k[0] * lf[0] + k[1] * lf[1] + k[2] * lf[2]
+                cr = (k[1] * lf[2] - k[2] * lf[1], k[2] * lf[0] - k[0] * lf[2], k[0] * lf[1] - k[1] * lf[0])
+                lf = tuple(lf[j] * cs + cr[j] * sn + k[j] * kv * (1 - cs) for j in range(3))
+                d = lf[0] * t[0] + lf[1] * t[1] + lf[2] * t[2]   # (kept square to the way, unit)
+                q = (lf[0] - t[0] * d, lf[1] - t[1] * d, lf[2] - t[2] * d)
+                ql = math.sqrt(q[0] * q[0] + q[1] * q[1] + q[2] * q[2])
+                if ql > 1e-6:
+                    lf = (q[0] / ql, q[1] / ql, q[2] / ql)
+        tp = t
+        out.append(-1 if lf[2] * t[0] - lf[0] * t[2] < 0 else 1)
+    return out
+
+
+def loose_at(lines, x, y, z):
+    """The looseness at (x, y, z): the nearest line's (in plan, within LOOSE_RISE up or down), between its two points
+    there, negative where the line runs upside down (loose_upside); 0 further than LOOSE_REACH from them all."""
+    best, bd = 0.0, LOOSE_REACH
+    for P, V, closed in lines:
+        n = len(P)
+        up = loose_upside(P, closed)
+        for i in range(n if closed else n - 1):
+            a, b = P[i], P[(i + 1) % n]
+            ax, az, bx, bz = a[0], a[2], b[0], b[2]
+            vx, vz = bx - ax, bz - az
+            l2 = vx * vx + vz * vz
+            t = max(0.0, min(1.0, ((x - ax) * vx + (z - az) * vz) / l2)) if l2 > 1e-9 else 0.0
+            if abs(a[1] + (b[1] - a[1]) * t - y) > LOOSE_RISE:
+                continue
+            d = math.hypot(ax + vx * t - x, az + vz * t - z)
+            if d < bd:
+                bd, best = d, (V[i] + (V[(i + 1) % n] - V[i]) * t) * up[i]
+    return best
+
+
+def loose_file(out, level, project, path, log):
+    """loose.txt for the port (port/runtime/aigate.c): the level's name and each racing-line node with a looseness
+    ("node <index> <width each side>"): the port moves those nodes across the line for each computer racer by its own
+    drift, so each drives its own way within them. Nothing (and an old one removed) when no point is loose."""
+    fn = os.path.join(out, 'loose.txt')
+    lines = loose_lines(project)
+    if not path or not any(v > 0 for _, V, _ in lines for v in V):
+        if os.path.exists(fn):
+            os.remove(fn)
+        return
+    import pathfile
+    nodes = pathfile.Path(bytes(path)).nodes
+    rows = []                                              # (loops too: user 2026-12-09, "I want the band to show on racing
+    for i, n in enumerate(nodes):                          #  lines that go around up or down"; upside down: negative)
+        w = loose_at(lines, float(n[0]), float(n[1]), float(n[2]))
+        if abs(w) >= 0.1:
+            rows.append((i, w))
+    if not rows:
+        if os.path.exists(fn):
+            os.remove(fn)
+        return
+    open(fn, 'w').write(chr(10).join(['# SnC Track Editor racing-line looseness (port/runtime/aigate.c)', 'level %s' % level] +
+                                      ['node %d %.2f' % r for r in rows]) + chr(10))
+    log('racing line looseness: %d of %d nodes (%d upside down), up to %.0f each side (each computer racer drifts within it)'
+        % (len(rows), len(nodes), sum(1 for _, w in rows if w < 0), max(abs(w) for _, w in rows)))
+
+
+# Custom surfaces (the Ground tool's Surface brush, "Custom": a top speed 0-200 % and a grip 0-100 % of a normal road's;
+# 2026-12-08, user: "add a "Custom" as a surface option where you can change the speed from 0% to 200%? Friction also
+# from 0% to 100%"): each one takes a material slot no stock race level's collision uses (matattr GRATING, FLESH, PAPER,
+# CARDBOARD, PLASTIC, SLIME, WATERPIPE, STEAMPIPE: all 1.5 / 0.5 / 0); the port (port/runtime/surfaces.c) gives the
+# slot its friction and resistance on this level only
+CUSTOM_SLOTS = (2, 3, 4, 5, 21, 25, 27, 28)
+_CUSTOM = []                 # [(speed %, grip %)] in slot order (ground_edits)
+SURFACE_NAMES = {13: 'Stone', 17: 'Dirt', 16: 'Sand', 23: 'Snow', 7: 'Wood', 18: 'Gravel', 35: 'Mud', 24: 'Ice', 8: 'Grass'}
+ROAD_FRICTION = 1.5          # a normal road's friction (matattr): grip 100 %
+RES_K = 2.1                  # top speed = 1 / (1 + RES_K * resistance) of a road's (measured, snc-game-internals)
+
+
+def custom_surface(speed, grip):
+    """(friction, resistance, speed scale) for a Custom surface: under 100 % the game's own drag (resistance) holds karts
+    back; over 100 % no drag and the port raises the kart's top speed by the scale while a wheel is on it."""
+    s = max(0.02, speed / 100.0)
+    return ROAD_FRICTION * grip / 100.0, (1.0 / s - 1.0) / RES_K if s < 1 else 0.0, max(1.0, s)
+
+
+def surfaces_file(out, level, log):
+    """surfaces.txt for the port (port/runtime/surfaces.c): the level's name and each Custom surface's slot: friction,
+    resistance, top speed scale. Nothing (and an old one removed) when the track has none."""
+    path = os.path.join(out, 'surfaces.txt')
+    if not _CUSTOM:
+        if os.path.exists(path):
+            os.remove(path)
+        return
+    lines = ['# SnC Track Editor custom surfaces (port/runtime/surfaces.c): custom <material> <friction> <resistance> <speed scale>',
+             'level %s' % level]
+    for k, (sp, gr) in enumerate(_CUSTOM):
+        f, r, sc = custom_surface(sp, gr)
+        lines.append('custom %d %.4f %.5f %.4f' % (CUSTOM_SLOTS[k], f, r, sc))
+    open(path, 'w').write(chr(10).join(lines) + chr(10))
+    log('custom surfaces: %d for the port (%s)' % (len(_CUSTOM), ', '.join('%d %% speed %d %% grip' % c for c in _CUSTOM)))
+
+
+def stock_loop_shape(polys):
+    """A stock whole piece that is a loop-the-loop (Swamp's, r01_swamp 10017; user 2026-12-09: "the bots start reversing
+    when going the loop path"): from its own collision polygons [(material, [(x, y, z)] game space, wound as the
+    collision's: -(b-a)x(c-a) the driven side)] the material with the most faces turned down (a loop's top half) is its
+    road; its circle's plane is the one across which the road's faces turn (a level axis `ax`, the one the faces'
+    normals keep off), its bottom y0 and top the road's lowest and highest, the circle's middle (sc along fw, yc); the
+    road drifts sideways as it goes round (lat = l0 + k * angle, the angle from the bottom towards -fw). None when it
+    is no loop (too few faces turned down, or the road off a circle)."""
+    by = {}
+    for mat, q in polys:
+        if len(q) < 3:
+            continue
+        a, b, c = q[0], q[1], q[2]
+        u, v = (b[0] - a[0], b[1] - a[1], b[2] - a[2]), (c[0] - a[0], c[1] - a[1], c[2] - a[2])
+        n = (u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0])
+        nl = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+        if nl < 1e-6:
+            continue
+        by.setdefault(mat, []).append(((-n[0] / nl, -n[1] / nl, -n[2] / nl), q))
+    best = None
+    for mat, L in by.items():
+        down = sum(1 for n, q in L if n[1] < -0.5)
+        if down >= 8 and (best is None or down > best[0]):
+            best = (down, L)
+    if best is None:
+        return None
+    L = best[1]
+    ang = min((sum((n[0] * math.cos(a) + n[2] * math.sin(a)) ** 2 for n, q in L), a) for a in (math.radians(k * 0.5) for k in range(360)))[1]
+    ax, fw = (math.cos(ang), math.sin(ang)), (-math.sin(ang), math.cos(ang))
+    pts = [(p[0] * fw[0] + p[2] * fw[1], p[0] * ax[0] + p[2] * ax[1], p[1]) for n, q in L for p in q]
+    y0, y1 = min(p[2] for p in pts), max(p[2] for p in pts)
+    R = (y1 - y0) / 2
+    if not 6.0 <= R <= 120.0:
+        return None
+    yc = y0 + R
+    circ = [p for p in pts if p[2] > y0 + 0.2 * R]
+    sc = (min(p[0] for p in circ) + max(p[0] for p in circ)) / 2
+    if sum(1 for p in circ if abs(math.hypot(p[0] - sc, p[2] - yc) - R) < 0.15 * R) < 0.9 * len(circ):
+        return None
+    th = [(math.degrees(math.atan2(-(p[0] - sc), -(p[2] - yc))) % 360.0, p[1]) for p in circ]
+    mt, ml = sum(t for t, l in th) / len(th), sum(l for t, l in th) / len(th)
+    var = sum((t - mt) ** 2 for t, l in th)
+    if var < 1e-6:
+        return None
+    k = sum((t - mt) * (l - ml) for t, l in th) / var
+    l0 = ml - k * mt
+    dev = sorted(l - (l0 + k * t) for t, l in th)
+    W = dev[int(len(dev) * 0.97)] - dev[int(len(dev) * 0.03)]
+    return {'ax': ax, 'fw': fw, 'sc': sc, 'yc': yc, 'y0': y0, 'R': R, 'l0': l0, 'k': k, 'W': W,
+            'lat': (min(p[1] for p in pts), max(p[1] for p in pts))}
+
+
+def stock_loops_route(roads, log):
+    """The stock loops (_STOCK_LOOPS) into _LOOPS (loops.txt), each the way the race route or a split drives round it:
+    the turn of their sections high on its circle (an angle growing: from the bottom towards -fw first). A loop no
+    route climbs is left out (the AI racers never drive it). Returns the frames added."""
+    added = []
+    for shp in _STOCK_LOOPS:
+        ax, fw, sc, yc, R = shp['ax'], shp['fw'], shp['sc'], shp['yc'], shp['R']
+        lo, hi = shp['lat']
+        turn = 0.0
+        for r in roads:
+            P = [tuple(p) for p in getattr(r, 'c', ()) or ()]
+            prev = None
+            for p in P:
+                s, l = p[0] * fw[0] + p[2] * fw[1], p[0] * ax[0] + p[2] * ax[1]
+                on = p[1] > shp['y0'] + 0.3 * R and lo - 5 <= l <= hi + 5 and abs(s - sc) <= R + 5
+                t = math.degrees(math.atan2(-(s - sc), -(p[1] - yc))) if on else None
+                if t is not None and prev is not None:
+                    turn += (t - prev + 180.0) % 360.0 - 180.0
+                prev = t
+        if abs(turn) < 30.0:
+            log('loop %s: no racing line goes round it (the AI racers get no help there)' % shp['name'])
+            continue
+        d = 1.0 if turn > 0 else -1.0
+        l_in = shp['l0'] if d > 0 else shp['l0'] + 360.0 * shp['k']
+        l_out = shp['l0'] + 360.0 * shp['k'] if d > 0 else shp['l0']
+        x, z = sc * fw[0] + l_in * ax[0], sc * fw[1] + l_in * ax[1]
+        fx, fz = -d * fw[0], -d * fw[1]
+        D = (l_out - l_in) * (ax[0] * fz - ax[1] * fx)      # (the way out to the right of the way in: + right)
+        _LOOPS.append((x, shp['y0'], z, fx, fz, R, shp['W'], D))
+        added.append(_LOOPS[-1])
+        log('loop %s: the AI racers are helped round it (radius %.1f, road %.1f wide, the way out %.1f to the %s)'
+            % (shp['name'], R, shp['W'], abs(D), 'right' if D >= 0 else 'left'))
+    return added
+
+
 def loops_file(out, level, log):
     """loops.txt for the port (port/runtime/ailoop.c): the level's name and each loop's frame (game space), so the
     game's AI racers keep the throttle on and the brake off through them (they brake once the loop's top half points
@@ -3015,12 +3363,16 @@ def respawn_map(nodes, pts):
     return out
 
 
-def respawn_file(out, level, project, w, path, log, colcheck=None):
+RESPAWN_ZONE_GAP = 4.0       # a respawn point this close to a deadly zone (sideways) is left out
+
+
+def respawn_file(out, level, project, w, path, log, colcheck=None, zones=()):
     """respawn.txt for the port (port/runtime/respawn.c): the project's own respawn points (in race order) and which
     one each racing-line node respawns at, and the floors of the surfaces that do not update respawn (project
     "respawn_on"; w.src per polygon: r road, g ground, o object, w walls / the catch plane). Nothing (and an old
     one removed) when there are no points and every surface updates it. colcheck: also <colcheck>.src, the
-    polygons' kinds for the editor's Respawn tint."""
+    polygons' kinds for the editor's Respawn tint. zones: the deadly ones (lava, respawn boxes, deep water): a point in
+    one is left out (2026-12-09: a bot respawned at a point inside a lava zone came back into it 222 times a race)."""
     import pathfile
     src = getattr(w, 'src', None) or []
     if len(src) != len(w.polys):
@@ -3031,6 +3383,15 @@ def respawn_file(out, level, project, w, path, log, colcheck=None):
     fpath = os.path.join(out, 'respawn.txt')
     on = respawn_on(project)
     pts = respawn_points(project)
+    keep = []
+    for i, p in enumerate(pts):
+        hit = [zn for zn in zones or () if zn.lethal and zn.touches(p[1]) and zn.inside(p[0], p[2], RESPAWN_ZONE_GAP)]
+        if hit:
+            log('note: respawn point %d at (%.0f, %.0f, %.0f) is in a %s zone: left out (racers respawning there would '
+                'fall in again)' % (i + 1, p[0], p[1], p[2], hit[0].kind))
+        else:
+            keep.append(p)
+    pts = keep
     off = [c for c, v in on.items() if not v]
     if not pts and not off:
         if os.path.exists(fpath):
@@ -3162,10 +3523,13 @@ def ground_grid(project):
     Wd.JOIN = None                                         # (join_snap, once the roads are built)
     Wd.FREE = None
     Wd.PAST_END = None
+    Wd.COARSE = None
     if project.get('ground_auto', True) is False:
         ge = project.get('ground_edits') or {}
         Wd.CELLS = {(int(e[0]), int(e[1])) for e in ge.get('cells', []) if len(e) >= 2}
         _BACK = {(int(e[0]), int(e[1])) for e in ge.get('back', []) if len(e) >= 2} & Wd.CELLS
+        Wd.COARSE = {(int(e[0]), int(e[1])): int(e[2]) for e in ge.get('coarse', [])
+                     if len(e) >= 3 and int(e[2]) in (2, 4) and (int(e[0]), int(e[1])) in Wd.CELLS} or None
         _JOIN = {(int(e[0]), int(e[1])) for e in ge.get('join', []) if len(e) >= 2} & Wd.CELLS
         _FREE = {(int(e[0]), int(e[1])) for e in ge.get('free', []) if len(e) >= 2} & Wd.CELLS
         Wd.FREE = set(_FREE) or None
@@ -3174,6 +3538,9 @@ def ground_grid(project):
         Wd.CELLS = None
     Wd.HILLS = Wd.CELLS is None
     Wd.ROAD_LEVEL = Wd.CELLS is not None and project.get('ground_road_level') is True
+    Wd.BORDER_SMOOTH = Wd.CELLS is not None and project.get('ground_border') == 'smooth'
+    Wd.TEX_UV = {str(k): (min(20.0, max(0.05, float(v[0]))), min(20.0, max(0.05, float(v[1]))))
+                 for k, v in (project.get('ground_tex_size') or {}).items() if isinstance(v, (list, tuple)) and len(v) >= 2}
     Wd.SIDED = Wd.CELLS is not None and project.get('ground_sided', project.get('ground_road_level') is True) is True
     Wd.SIDE = None                                         # (ground_sides, once the roads are built)
     return Wd.CELLS
@@ -3432,6 +3799,10 @@ def place_pieces(objects, net, TT, log):
     def put(o, key, qs):
         lv_nm = obj_retex(o).get(key)
         if lv_nm:
+            rs = o.get('retex_size')                     # (UX 13: its size, times PIECE_RETEX_TILE; the editor's rt_sz)
+            if isinstance(rs, (list, tuple)) and len(rs) >= 2:
+                sw, sl = (min(20.0, max(0.05, float(rs[i]))) for i in (0, 1))
+                qs = [(q, tuple((t[0] / sw, t[1] / sl) for t in uv)) for q, uv in qs]
             _TEX_FROM.setdefault(lv_nm[1], lv_nm[0])
             stock.add(lv_nm[1])
             own.setdefault(lv_nm[1], []).extend(qs)
@@ -3567,6 +3938,115 @@ def place_shapes(objects, TT, log):
     return names
 
 
+def pit_models(net, TT, log):
+    """Pits' looks of their own (pitshape, UX 13): walls with a texture of their own (or, with fog, the stone of the
+    basic shapes), its bottom (seen only), the dark fog (FOG_LAYERS black see-through layers down the shaft, the walls
+    darker with depth); spin patches with a texture of their own. Appended to testtrack.MODELS; returns the textures'
+    names."""
+    import pitshape as PS
+    import trackbake as TB
+    import trackshape as SH
+    names = set()
+    models = []
+
+    def tex_name(key, dflt):
+        k = key if ':' in key else dflt
+        lv, nm = k.split(':', 1)
+        _TEX_FROM.setdefault(nm, lv)
+        names.add(nm)
+        return nm
+
+    def lit(n):
+        ln = math.sqrt(sum(c * c for c in n)) or 1.0
+        ndl = abs(sum(n[k] / ln * TB.SUN[k] for k in range(3)))
+        return [min(255.0, TB.AMBIENT[k] + TB.SUN_COLOUR[k] * ndl) for k in range(3)]
+
+    def emit(pos, col, uv, tris, tex, extra=None):
+        step = MODEL_TRIS_PER_ATOMIC // 2 - 2
+        for k in range(0, len(tris), step):
+            part = tris[k:k + step]
+            used = sorted({i for t in part for i in t})
+            remap = {i: j for j, i in enumerate(used)}
+            m = ([pos[i] for i in used], [col[i] for i in used], [uv[i] for i in used], [[tuple(remap[i] for i in t) for t in part]], [tex])
+            models.append(m + ((extra,) if extra else ()))
+    npit = 0
+    for hz in net.hazards:
+        if hz.kind == 'spin' and hz.spin_tex and not hz.off:
+            nm = tex_name(hz.spin_tex, SH.DEFAULT_TEX)
+            r, y = hz.r, hz.y + 0.06
+            q = ((hz.x - r, y, hz.z - r), (hz.x + r, y, hz.z - r), (hz.x + r, y, hz.z + r), (hz.x - r, y, hz.z + r))
+            c = tuple(int(v) for v in lit((0, 1, 0))) + (255,)
+            sw, sl = hz.spin_size
+            emit(list(q), [c] * 4, [(p[0] / (8.0 * sw), p[2] / (8.0 * sl)) for p in q], [(0, 1, 2), (0, 2, 3)], nm)
+            continue
+        if hz.kind != 'pit' or not hz.pit:
+            continue
+        P = hz.pit
+        dep = max(P['depth'], P['bottom_depth'] if P['bottom'] else 0.0)
+        fog_at = (lambda d: 1.0 - P['fog_dark'] * max(0.0, min(1.0, (d - P['fog_from']) / max(0.5, dep - P['fog_from'])))) if P['fog'] else (lambda d: 1.0)
+        n = len(hz.pts)
+        if P['wall_tex'] or P['fog']:
+            nm = tex_name(P['wall_tex'], SH.DEFAULT_TEX)
+            sw, sl = P['wall_size']
+            pos, col, uv, tris = [], [], [], []
+            bands = max(1, int(math.ceil(dep / 4.0))) if P['fog'] else 1
+            run = 0.0
+            for k in range(n):
+                (x0, z0), (x1, z1) = hz.pts[k], hz.pts[(k + 1) % n]
+                L = math.hypot(x1 - x0, z1 - z0)
+                base = lit((-(z1 - z0), 0.0, x1 - x0))
+                for b in range(bands):
+                    d0, d1 = dep * b / bands, dep * (b + 1) / bands
+                    o = len(pos)
+                    for (x, z, d, along) in ((x0, z0, d0, run), (x1, z1, d0, run + L), (x1, z1, d1, run + L), (x0, z0, d1, run)):
+                        pos.append((x, hz.y + 0.02 - d, z))
+                        f = fog_at(d)
+                        col.append(tuple(int(c * f) for c in base) + (255,))
+                        uv.append((along / (10.0 * sw), d / (10.0 * sl)))
+                    tris += [(o, o + 1, o + 2), (o, o + 2, o + 3)]
+                run += L
+            emit(pos, col, uv, tris, nm)
+        if P['bottom']:
+            nm = tex_name(P['bottom_tex'], PS.BOTTOM_TEX)
+            bw, bl = P['bottom_size']
+            y = hz.y - P['bottom_depth']
+            f = fog_at(P['bottom_depth'])
+            c = tuple(int(v * f) for v in lit((0, 1, 0))) + (255,)
+            pos, col, uv, tris = [], [], [], []
+            for t in PS.triangles(hz.pts):
+                o = len(pos)
+                for x, z in t:
+                    pos.append((x, y, z))
+                    col.append(c)
+                    uv.append((x / (10.0 * bw), z / (10.0 * bl)))
+                tris.append((o, o + 1, o + 2))
+            emit(pos, col, uv, tris, nm)
+        if P['fog'] and P['fog_dark'] > 0.01:
+            nm = tex_name(PS.FOG_TEX, PS.FOG_TEX)
+            a = 1.0 - (1.0 - min(0.99, P['fog_dark'])) ** (1.0 / PS.FOG_LAYERS)
+            top = min(P['fog_from'], dep - 0.5)
+            pos, col, uv, tris = [], [], [], []
+            for L in range(PS.FOG_LAYERS):
+                d = top + (dep - 0.3 - top) * (L + 1) / PS.FOG_LAYERS
+                for t in PS.triangles(hz.pts):
+                    o = len(pos)
+                    for x, z in t:
+                        pos.append((x, hz.y - d, z))
+                        col.append((0, 0, 0, int(255 * a)))
+                        uv.append((x / 10.0, z / 10.0))
+                    tris.append((o, o + 1, o + 2))
+            emit(pos, col, uv, tris, nm, {'flags': 7, 'scroll': []})
+        npit += 1
+        log('pit %d: %s %.0f x %.0f, turned %.0f, %.0f deep%s%s%s%s' % (
+            hz.k + 1, P['shape'], 2 * P['w'], 2 * P['d'], P['yaw'], P['depth'],
+            ', walls %s' % P['wall_tex'] if P['wall_tex'] else '', ', a bottom %.0f under the road' % P['bottom_depth'] if P['bottom'] else '',
+            ', dark fog %.0f %% from %.0f under' % (100 * P['fog_dark'], P['fog_from']) if P['fog'] else '',
+            ', outline %d corners' % len(hz.pts) if P['shape'] == 'custom' else ''))
+    if models:
+        TT.MODELS = tuple(TT.MODELS) + tuple(models)
+    return names
+
+
 def edge_model(quads, tex, uvs):
     """testtrack.MODELS entries for the edge's quads: lit by the road baker's sun (either face), one texture."""
     import trackbake as TB
@@ -3617,6 +4097,8 @@ def path_list(project):
         out.append(dict(pts=pts, width=min(PATH_WIDTH[1], max(PATH_WIDTH[0], float(p.get('width', 6.0)))),
                         soft=min(1.0, max(0.0, float(p.get('soft', 0.35)))),
                         tile=min(PATH_TILE[1], max(PATH_TILE[0], float(p.get('tile', 6.0)))),
+                        tile_w=min(PATH_TILE[1], max(PATH_TILE[0], float(p.get('tile_w', p.get('tile', 6.0))
+                                                                          if p.get('tile_link') is False else p.get('tile', 6.0)))),
                         tex=str(p['tex']), surface=bool(p.get('surface', True))))
     return out
 
@@ -3648,6 +4130,7 @@ def path_ribbon(P):
     for k in range(1, n):
         s.append(s[-1] + math.hypot(c[k][0] - c[k - 1][0], c[k][1] - c[k - 1][1]))
     S, W, soft, T = s[-1], P['width'], P['soft'], P['tile']
+    TW = P.get('tile_w', T)                              # (its size across: UX 13)
     half = W / 2
     cols = [-1.0, 1.0] if soft <= 0 else [-1.0, 0.0, 1.0] if soft >= 1 else [-1.0, -(1 - soft), 1 - soft, 1.0]
     F = soft * half
@@ -3658,7 +4141,7 @@ def path_ribbon(P):
         ln = math.hypot(tx, tz) or 1.0
         lx, lz = -tz / ln, tx / ln
         end = max(0.0, min(1.0, s[k] / F, (S - s[k]) / F)) if F > 0 else 1.0
-        rows.append([(c[k][0] + lx * t * half, c[k][1] + lz * t * half, (t + 1) / 2 * W / T, s[k] / T,
+        rows.append([(c[k][0] + lx * t * half, c[k][1] + lz * t * half, (t + 1) / 2 * W / TW, s[k] / T,
                       (0.0 if soft > 0 and abs(t) >= 1.0 else 1.0) * end) for t in cols])
     tris = []
     for k in range(n - 1):
@@ -3798,16 +4281,21 @@ def ground_edits(project, TT, log):
             T = {}
             for tile in tiles:
                 for q, _, _ in tile:
-                    t = tex(q)
-                    T[cell(q)] = t if t and t != own else None
+                    t = Wd.PAINT(q)
+                    i0, j0 = cell(q)
+                    n = max(1, round((max(p[0] for p in q) - min(p[0] for p in q)) / C))   # (a ground group's block: n cells)
+                    for a in range(n):
+                        for b in range(n):
+                            T[i0 + a, j0 + b] = t if t and t != own else None
             out, n = [], 0
             for tile in tiles:
                 fr = []
                 for q, t, near in tile:
                     i, j = cell(q)
                     mine = T[i, j] or ''
-                    over = sorted({T[i + a, j + b] for a in (-1, 0, 1) for b in (-1, 0, 1)
-                                   if (a or b) and (T.get((i + a, j + b)) or '') > mine})
+                    nb = max(1, round((max(p[0] for p in q) - min(p[0] for p in q)) / C))   # (a ground group's block: n cells)
+                    over = sorted({T[i + a, j + b] for a in range(-1, nb + 1) for b in range(-1, nb + 1)
+                                   if not (0 <= a < nb and 0 <= b < nb) and (T.get((i + a, j + b)) or '') > mine})
                     for name in over:
                         al = tuple(1.0 if any(T.get((round(p[0] / C) - a, round(p[2] / C) - b)) == name
                                               for a in (0, 1) for b in (0, 1)) else 0.0 for p in q)
@@ -3823,6 +4311,24 @@ def ground_edits(project, TT, log):
         def mat_of(q):                                    # painted with a road's (or a look's ground) texture: its material
             t = tex(q)
             return road_mat.get(t) if t else None
+    global _CUSTOM
+    _CUSTOM = []
+    surf = {}                                             # painted surfaces (the Surface brush): over paths and paint
+    for e in ge.get('surface', []):
+        if len(e) < 3:
+            continue
+        m, k = int(e[2]), (int(e[0]), int(e[1]))
+        if 0 <= m < 64:
+            surf[k] = m
+        elif m == -1 and len(e) >= 5:
+            key = (max(0, min(200, int(round(e[3])))), max(0, min(100, int(round(e[4])))))
+            if key not in _CUSTOM:
+                if len(_CUSTOM) >= len(CUSTOM_SLOTS):
+                    continue                              # (more custom surfaces than slots: logged below)
+                _CUSTOM.append(key)
+            surf[k] = CUSTOM_SLOTS[_CUSTOM.index(key)]
+    n_over = len({(max(0, min(200, int(round(e[3])))), max(0, min(100, int(round(e[4])))))
+                  for e in ge.get('surface', []) if len(e) >= 5 and int(e[2]) == -1}) - len(_CUSTOM)
     pc = path_cells(paths, C)
     if pc:                                                # (a path's surface over the paint)
         pmat, under_path = tex_mats(), mat_of
@@ -3831,6 +4337,44 @@ def ground_edits(project, TT, log):
             t = pc.get((round(min(p[0] for p in q) / C), round(min(p[2] for p in q) / C)))
             m = pmat.get(t) if t else None
             return m if m is not None else under_path(q) if under_path else None
+    Wd.MERGE_OK = None
+    if surf:
+        under_surf = mat_of
+
+        def mat_of(q):
+            m = surf.get((round(min(p[0] for p in q) / C), round(min(p[2] for p in q) / C)))
+            return m if m is not None else under_surf(q) if under_surf else None
+        log('ground surfaces painted: %d cells (%s)%s' % (len(surf), ', '.join(
+            '%d %s' % (n, SURFACE_NAMES.get(m) or 'Custom %d %% speed, %d %% grip' % _CUSTOM[CUSTOM_SLOTS.index(m)])
+            for m, n in sorted(__import__('collections').Counter(surf.values()).items())),
+            '; %d more Custom surfaces than the %d a track can have: left out' % (n_over, len(CUSTOM_SLOTS)) if n_over > 0 else ''))
+    if Wd.COARSE:                                         # ground groups: a block is one quad (scenery or not all alike),
+        mat_q, tex_q, blk = mat_of, Wd.PAINT, {}          # its texture and surface the ones most of its cells have (the
+                                                          # first of them on a tie; the editor's ground_geometry the same)
+        def ck(q):
+            return (round(min(p[0] for p in q) / C), round(min(p[2] for p in q) / C))
+
+        def big(q):
+            return max(p[0] for p in q) - min(p[0] for p in q) > C * 1.5
+
+        def most(xs):
+            n = __import__('collections').Counter(xs)
+            return max(xs, key=lambda x: (n[x], -xs.index(x)))
+
+        def merge_ok(quads, ring):
+            if len({ck(q) in _BACK for q in quads}) > 1:
+                return False                              # (scenery and driven ground in one block)
+            blk[ck(quads[0])] = (most([tex_q(q) for q in quads]) if tex_q else None, most([mat_q(q) for q in quads]) if mat_q else None)
+            return True
+        Wd.MERGE_OK = merge_ok
+        if tex_q:
+            def tex_blk(q):
+                return blk[ck(q)][0] if big(q) and ck(q) in blk else tex_q(q)
+            Wd.PAINT = tex_blk
+        if mat_q:
+            def mat_blk(q):
+                return blk[ck(q)][1] if big(q) and ck(q) in blk else mat_q(q)
+            mat_of = mat_blk
     if paths:
         log('ground paths: %d (%s), %d cells driven as their textures' % (len(paths), ', '.join(
             '%s %.1f wide' % (P['tex'].split(':')[-1], P['width']) for P in paths), len(pc)))
@@ -3862,7 +4406,7 @@ def merge_flat(floors, C, tol=1e-4, apart=()):
             V[round(p[0] / C), round(p[2] / C)] = p[1]
         ys = [p[1] for p in q]
         c = (round(min(p[0] for p in q) / C), round(min(p[2] for p in q) / C))
-        if max(ys) - min(ys) <= tol and c not in apart:
+        if max(ys) - min(ys) <= tol and c not in apart and len(q) == 4:
             by.setdefault((m, round(sum(ys) / 4, 3)), {})[c] = n
     repl, drop, cells_in = {}, set(), 0
     for (m, _), cells in by.items():
@@ -4132,6 +4676,240 @@ def route_heights(project, specs, TT):
     return fill_gaps(out) or [c[1] for c in race.c]
 
 
+def object_floor_grid(TT, cell=20.0):
+    """The placed objects' collision floors so far as triangles in a grid of cells: {(i, j): [(a, b, c), ...]}: TT.EXTRA's
+    floor quads past the ones the net made (which have owners: scenery boxes, custom models, pieces) and
+    TT.STOCK_POLYS' floors (not wall material; wound as floors: (b-a)x(c-a) down, steeper than 60 degrees up - an
+    underside is wound the other way) (whole stock pieces, basic shapes)."""
+    polys = []
+    ex = TT.EXTRA
+    if ex is not None:
+        co = getattr(ex, 'col_owner', None)
+        for j in (0, 1):
+            polys += [q[0] for q in ex.collision[j][len(co[j]) if co else 0:]]
+    for mat, q in getattr(TT, 'STOCK_POLYS', ()) or ():
+        if len(q) >= 3 and mat != TT.MAT_WALL:
+            a, b, c = q[0], q[1], q[2]
+            ux, uy, uz = b[0] - a[0], b[1] - a[1], b[2] - a[2]
+            vx, vy, vz = c[0] - a[0], c[1] - a[1], c[2] - a[2]
+            nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+            nl = math.sqrt(nx * nx + ny * ny + nz * nz)
+            if nl > 1e-9 and -ny / nl > 0.5:
+                polys.append(q)
+    grid = {}
+    for pts in polys:
+            for k in range(1, len(pts) - 1):
+                t = (pts[0], pts[k], pts[k + 1])
+                xs, zs = [p[0] for p in t], [p[2] for p in t]
+                for gi in range(int(math.floor(min(xs) / cell)), int(math.floor(max(xs) / cell)) + 1):
+                    for gj in range(int(math.floor(min(zs) / cell)), int(math.floor(max(zs) / cell)) + 1):
+                        grid.setdefault((gi, gj), []).append(t)
+    return grid
+
+
+ON_OBJECT = 6.0             # a racing line's / split's cross-section this near an object's surface (3D, as drawn) keeps
+                            # the height it was drawn at: a loop's walls and top, any model shaped like one
+
+
+def object_tri_grid(TT, cell=20.0, reach=ON_OBJECT):
+    """All the placed objects' collision triangles (floors, walls, a loop's top: EXTRA's past the net's own, and
+    TT.STOCK_POLYS), in a grid of cells widened by `reach`: {(i, j): [(a, b, c)]}."""
+    polys = []
+    ex = TT.EXTRA
+    if ex is not None:
+        co = getattr(ex, 'col_owner', None)
+        for j in (0, 1, 2):
+            polys += [q[0] for q in ex.collision[j][len(co[j]) if co else 0:]]
+    polys += [q for mat, q in getattr(TT, 'STOCK_POLYS', ()) or () if len(q) >= 3]
+    grid = {}
+    for pts in polys:
+        for k in range(1, len(pts) - 1):
+            t = (tuple(pts[0]), tuple(pts[k]), tuple(pts[k + 1]))
+            xs, zs = [p[0] for p in t], [p[2] for p in t]
+            for gi in range(int(math.floor((min(xs) - reach) / cell)), int(math.floor((max(xs) + reach) / cell)) + 1):
+                for gj in range(int(math.floor((min(zs) - reach) / cell)), int(math.floor((max(zs) + reach) / cell)) + 1):
+                    grid.setdefault((gi, gj), []).append(t)
+    return grid
+
+
+def tri_dist(p, a, b, c):
+    """The distance from p to the triangle abc (its nearest point: Ericson, Real-Time Collision Detection 5.1.5)."""
+    def sub(u, v): return (u[0] - v[0], u[1] - v[1], u[2] - v[2])
+    def dot(u, v): return u[0] * v[0] + u[1] * v[1] + u[2] * v[2]
+    ab, ac, ap = sub(b, a), sub(c, a), sub(p, a)
+    d1, d2 = dot(ab, ap), dot(ac, ap)
+    if d1 <= 0 and d2 <= 0:
+        q = a
+    else:
+        bp = sub(p, b); d3, d4 = dot(ab, bp), dot(ac, bp)
+        cp = sub(p, c); d5, d6 = dot(ab, cp), dot(ac, cp)
+        vc, vb, va = d1 * d4 - d3 * d2, d5 * d2 - d1 * d6, d3 * d6 - d5 * d4
+        if d3 >= 0 and d4 <= d3:
+            q = b
+        elif vc <= 0 and d1 >= 0 and d3 <= 0:
+            t = d1 / (d1 - d3); q = (a[0] + ab[0] * t, a[1] + ab[1] * t, a[2] + ab[2] * t)
+        elif d6 >= 0 and d5 <= d6:
+            q = c
+        elif vb <= 0 and d2 >= 0 and d6 <= 0:
+            t = d2 / (d2 - d6); q = (a[0] + ac[0] * t, a[1] + ac[1] * t, a[2] + ac[2] * t)
+        elif va <= 0 and (d4 - d3) >= 0 and (d5 - d6) >= 0:
+            t = (d4 - d3) / ((d4 - d3) + (d5 - d6)); q = (b[0] + (c[0] - b[0]) * t, b[1] + (c[1] - b[1]) * t, b[2] + (c[2] - b[2]) * t)
+        else:
+            den = va + vb + vc
+            if abs(den) < 1e-12:
+                q = a
+            else:
+                v, w = vb / den, vc / den
+                q = (a[0] + ab[0] * v + ac[0] * w, a[1] + ab[1] * v + ac[1] * w, a[2] + ab[2] * v + ac[2] * w)
+    d = sub(p, q)
+    return math.sqrt(dot(d, d))
+
+
+def near_object(grid, p, reach=ON_OBJECT, cell=20.0):
+    """True when p (x, y, z) is within `reach` of an object's triangle (object_tri_grid)."""
+    for t in grid.get((int(math.floor(p[0] / cell)), int(math.floor(p[2] / cell))), ()):
+        if min(q[1] for q in t) - reach <= p[1] <= max(q[1] for q in t) + reach and tri_dist(p, *t) <= reach:
+            return True
+    return False
+
+
+def floor_heights(grid, x, z, cell=20.0):
+    """The heights of the floor triangles over (x, z) (object_floor_grid)."""
+    out = []
+    for a, b, c in grid.get((int(math.floor(x / cell)), int(math.floor(z / cell))), ()):
+        d = (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0])
+        if abs(d) < 1e-9:
+            continue
+        u = ((b[0] - x) * (c[2] - z) - (b[2] - z) * (c[0] - x)) / d
+        v = ((c[0] - x) * (a[2] - z) - (c[2] - z) * (a[0] - x)) / d
+        w = 1.0 - u - v
+        if u >= -1e-6 and v >= -1e-6 and w >= -1e-6:
+            out.append(u * a[1] + v * b[1] + w * c[1])
+    return out
+
+
+BRIDGE_DECK_NEAR = 6.0       # a racing line section this near a drawbridge's lowered deck in height takes its deck
+
+
+def bridge_decks(objects, links):
+    """The drawbridges (movers of kind "bridge") as the racing line drives them: [(x, y, z, fx, fz, L, half W, angle)]
+    - the middle (the lowered deck's top), its length axis (the mover's forward), each leaf's length (32 x size: hinges
+    L from the middle), half its width (16 x size) and the angle its leaves are raised to (clip "swing", stock 30;
+    0: lowered - one that starts open ("start": "open") and that no link shuts)."""
+    out = []
+    shut_ids = {str(L.get('to', '')) for L in links or () if L.get('in') == 'close'}
+    for o in objects or ():
+        if o.get('type') != 'mover' or o.get('kind') != 'bridge':
+            continue
+        try:
+            f = mover_size(o)
+            a = math.radians(float(o.get('yaw', 0.0)))
+            clip = o.get('clip') if isinstance(o.get('clip'), dict) else {}
+            ang = float(clip.get('swing', BRIDGE_RISE[2]))
+            if o.get('start') == 'open' and 'o%s' % o.get('id') not in shut_ids:
+                ang = 0.0
+            out.append((float(o['x']), float(o['y']), float(o['z']), math.sin(a), math.cos(a), 32.0 * f, 16.0 * f,
+                        math.radians(max(0.0, min(80.0, ang)))))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def bridge_deck_height(decks, x, y, z):
+    """The deck height under (x, z) of a drawbridge whose lowered deck is within BRIDGE_DECK_NEAR of y, raised as
+    bridge_decks says (each leaf up from its hinge; between the raised tips the tips' height); None: no bridge."""
+    best = None
+    for cx, cy, cz, fx, fz, L, hw, A in decks:
+        dx, dz = x - cx, z - cz
+        u, w = dx * fx + dz * fz, dx * fz - dz * fx
+        if abs(w) > hw + 2.0 or abs(u) > L or abs(y - cy) > BRIDGE_DECK_NEAR:
+            continue
+        d = min(L - abs(u), L * math.cos(A))                 # (from its leaf's hinge; the gap: the tip)
+        h = cy + d * math.tan(A)
+        best = h if best is None else max(best, h)
+    return best
+
+
+def on_bridge_deck(decks, x, y, z):
+    """(x, y, z) is on a raised drawbridge's deck (bridge_decks), over its lowered height."""
+    for cx, cy, cz, fx, fz, L, hw, A in decks:
+        dx, dz = x - cx, z - cz
+        u, w = dx * fx + dz * fz, dx * fz - dz * fx
+        if A > 0 and abs(w) <= hw + 2.0 and abs(u) <= L and cy + 1.0 < y <= cy + L * math.sin(A) + 3.0:
+            return True
+    return False
+
+
+def route_on_objects(roads, own_hs, TT, log, objects=None, links=None):
+    """A racing line drawn by hand and the splits ride the objects' floors too (2026-12-09, user: "placing them on
+    objects is hard as the racing line points can't be put on objects"): a cross-section takes the highest object floor
+    under it up to ROUTE_ABOVE over the line's own height (as drawn), when that is higher than the road / ground it lies
+    on (route_heights, split_heights; the editor's route_surface the same, with the objects' triangles as drawn).
+    A cross-section drawn on an object's surface (within ON_OBJECT of one of its triangles: a loop's walls and top -
+    the "highest surface under it" there is the loop's own bottom road, user 2026-12-09: the bots on Swamp's loop) keeps
+    the height it was drawn at. own_hs: {road index: own heights}. (race route changed, any changed): the race route
+    roads[0], any line (the racing line's file is made again then).
+    A drawbridge (objects, links: bridge_decks; 2026-12-09, user: "They get stuck on the drawbridge ... they brake at
+    the end ... the racing line is glued to the road below it"): its hull is the mover's own, not in the level's
+    collision, so a section over it takes its deck as raised (the AI read a node under a kart climbing the raised leaf
+    as behind it: throttle off, steering side to side)."""
+    grid = object_floor_grid(TT)
+    tris = object_tri_grid(TT)
+    decks = bridge_decks(objects, links)
+    if not grid and not tris and not decks:
+        return False, False
+    changed0, n, n_on, top, n_br = False, 0, 0, None, 0
+    for k, own in own_hs.items():
+        r = roads[k]
+        hs = [p[1] for p in r.c]
+        new = list(hs)
+        for i, (p, y0) in enumerate(zip(r.c, own)):
+            hb = bridge_deck_height(decks, p[0], hs[i], p[2]) if decks else None
+            if hb is not None:
+                if abs(hb - hs[i]) > 1e-4:
+                    new[i] = hb                          # (a drawbridge's deck, as raised)
+                    n_br += 1
+                    top = hb if top is None else max(top, hb)
+                continue
+            if abs(y0 - hs[i]) > 0.5 and near_object(tris, (p[0], y0, p[2])):
+                new[i] = y0                              # (on the object as drawn: a loop's wall or top)
+                n_on += 1
+                top = y0 if top is None else max(top, y0)
+                continue
+            under = [h for h in floor_heights(grid, p[0], p[2]) if h <= y0 + ROUTE_ABOVE]
+            if under and max(under) > hs[i] + 1e-4:
+                new[i] = max(under)
+                n += 1
+                top = new[i] if top is None else max(top, new[i])
+        if new != hs:
+            r.set_heights(new)
+            changed0 |= k == 0
+    if n or n_on:
+        log('the racing line rides objects: %d cross-sections on their floors, %d on their surfaces as drawn (up to %.1f)' % (n, n_on, top))
+    if n_br:
+        log('the racing line rides drawbridges: %d cross-sections on their decks (as raised)' % n_br)
+    return changed0, bool(n or n_on or n_br)
+
+
+def split_heights(project, specs, TT):
+    """The racing line's splits (split_specs): each one's heights, as a racing line drawn by hand (route_heights): the
+    highest surface up to ROUTE_ABOVE over its own height, else its own height. {spec index: [heights]}."""
+    net, tr = ground_functions(project, specs, TT)
+    ground = ground_mesh_height(tr, TT)
+    out = {}
+    for k, a in enumerate(net.all_roads):
+        if getattr(a, 'split', None) is None:
+            continue
+        hs = []
+        for c in a.c:
+            cand = [h for b, j, kind, h in net.surface(c[0], c[2], 0.0) if b is not a]
+            g = ground(c[0], c[2])
+            under = [h for h in cand + ([g] if g is not None else []) if h <= c[1] + ROUTE_ABOVE]
+            hs.append(max(under) if under else c[1])
+        out[k] = hs
+    return out
+
+
 def play_area(project, net):
     """Off-road tracks: (dist(x, z), margin): the play area (the drivable ground) is where dist, the distance past
     the nearest open road part's verge, is within the margin. None without open parts."""
@@ -4306,10 +5084,22 @@ def placed_ground(project, net, TT, log, mat_of=None):
                 m = mat_of(q) if mat_of else None
                 if m is None and gm != TT.MAT_GRASS:
                     m = gm
+                if Wd.BORDER_CUT:                                # (a cut cell, "ground_border" smooth: its cut corner left out)
+                    c = (round(min(p[0] for p in q) / C), round(min(p[2] for p in q) / C))
+                    if c in Wd.BORDER_CUT:
+                        g = Wd.BORDER_CUT[c]
+                        q = tuple(p for p in q if (abs(p[0] / C - round(p[0] / C)) < 1e-6 and abs(p[2] / C - round(p[2] / C)) < 1e-6
+                                                   and (round(p[0] / C), round(p[2] / C)) != g))
                 floors.append((q, m) if m is not None else q)
         ncell = len(floors)
+        if Wd.BORDER_CUT:
+            log('placed ground: smooth border, %d corner cells cut along their diagonal' % len(Wd.BORDER_CUT))
         mv = Wd.JOIN_MOVE
         apart = {(i - a, j - b) for i, j in mv for a in (0, 1) for b in (0, 1)} if mv else ()
+        if Wd.COARSE_MERGED:                              # (ground groups: a block drawn as one quad stays as it is)
+            apart = set(apart) | set(Wd.COARSE_MERGED)
+            log('ground groups: %d blocks one quad each (%s)' % (len(Wd.COARSE_MERGED), ', '.join(
+                '%d of %g' % (n, k * C) for k, n in sorted(__import__('collections').Counter(Wd.COARSE_MERGED.values()).items()))))
         floors, joined, rects = merge_flat(floors, C, apart=apart) if MERGE_FLAT else (floors, 0, 0)
         if mv:                                            # joined to the roads: their corners on the roads' edges
             moved = []
@@ -4327,20 +5117,23 @@ def placed_ground(project, net, TT, log, mat_of=None):
         walls, shown, outw = [], [], {}
         # the edge: along the driven ground's outline; where backdrop ground lies beyond it, a wall whatever the
         # edge style is (with "none" an invisible one: racers do not fall through ground they can see)
+        SIDES = ((0, -1), (1, 0), (0, 1), (-1, 0))           # (a cell's sides round it: from corner k to corner k + 1)
+        CRN = ((0, 0), (1, 0), (1, 1), (0, 1))
         for i, j in (sorted(driven) if style != 'none' or back_cells else ()):
-            for di, dj in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+            cut = Wd.BORDER_CUT.get((i, j))                          # (smooth border: the cut corner's two sides are one diagonal)
+            m = CRN.index((cut[0] - i, cut[1] - j)) if cut else -1
+            for s, (di, dj) in enumerate(SIDES):
                 if (i + di, j + dj) in driven:
                     continue
                 if style == 'none' and (i + di, j + dj) not in back_cells:
                     continue
-                if di == 1:
-                    a, b = ((i + 1) * C, j * C), ((i + 1) * C, (j + 1) * C)
-                elif di == -1:
-                    a, b = (i * C, (j + 1) * C), (i * C, j * C)
-                elif dj == 1:
-                    a, b = ((i + 1) * C, (j + 1) * C), (i * C, (j + 1) * C)
-                else:
-                    a, b = (i * C, j * C), ((i + 1) * C, j * C)
+                if s == m:
+                    continue                                  # (the side from the cut corner: in the diagonal)
+                a = ((i + CRN[s][0]) * C, (j + CRN[s][1]) * C)
+                e = (s + 2) % 4 if (s + 1) % 4 == m else (s + 1) % 4
+                b = ((i + CRN[e][0]) * C, (j + CRN[e][1]) * C)
+                if (s + 1) % 4 == m:
+                    di, dj = di + SIDES[m][0], dj + SIDES[m][1]
                 mx, mz = (a[0] + b[0]) / 2, (a[1] + b[1]) / 2
                 if any(net.surface(px, pz) for px, pz in ((mx, mz), a, b)):
                     continue                                  # (a road / verge / room crosses the edge here)
@@ -4349,8 +5142,10 @@ def placed_ground(project, net, TT, log, mat_of=None):
                     k = (round(p[0], 3), round(p[1], 3))
                     o = outw.get(k, (0.0, 0.0))
                     outw[k] = (o[0] + di, o[1] + dj)
-                ya = Wd.height(tr, a[0], a[1], TT.VERGE, TT.VERGE_RISE)[0]
-                yb = Wd.height(tr, b[0], b[1], TT.VERGE, TT.VERGE_RISE)[0]
+                dep = Wd.COARSE_DEP or {}                     # (ground groups: their corners' heights)
+                ka, kb = (round(a[0] / C), round(a[1] / C)), (round(b[0] / C), round(b[1] / C))
+                ya = dep[ka] if ka in dep else Wd.height(tr, a[0], a[1], TT.VERGE, TT.VERGE_RISE)[0]
+                yb = dep[kb] if kb in dep else Wd.height(tr, b[0], b[1], TT.VERGE, TT.VERGE_RISE)[0]
                 q = ((a[0], ya - 2.0, a[1]), (b[0], yb - 2.0, b[1]), (b[0], yb + EDGE_H, b[1]), (a[0], ya + EDGE_H, a[1]))
                 walls.append(TR._facing(q, ((0, 1), (1, 1), (1, 0), (0, 0)), (-float(di), 0.0, -float(dj)))[0])
         log('placed ground: %d quads driven on (%s); the edge: %s' % (len(floors), MAT_NAMES.get(gm, str(gm)),
@@ -4983,10 +5778,16 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     for hz in hazards:
         hz.off = hz.id >= 0 and hz.id in switched    # (a lever / breakable turns it on: off until then)
     zones = [TR.Zone(k, z) for k, z in enumerate(project.get('zones') or [])]
+    own_hs = {k: [p[1] for p in r.c] for k, r in enumerate(roads)   # (the lines' own heights, as drawn: route_on_objects)
+              if (k == 0 and r.free and specs[0].get('_hand')) or getattr(r, 'split', None) is not None}
     if roads[0].free:                                            # (no road loop: the race line follows the ground)
         hs = route_heights(project, specs, TT)
         roads[0].set_heights(hs)
         log('the racing line follows the ground: heights %.1f .. %.1f' % (min(hs), max(hs)))
+    if any(getattr(r, 'split', None) is not None for r in roads):   # (the racing line's splits: on the ground)
+        for k, hs in split_heights(project, specs, TT).items():
+            roads[k].set_heights(hs)
+        log('racing line splits: %d (no road: on the ground)' % sum(getattr(r, 'split', None) is not None for r in roads))
     net = _NET = TR.Network(roads, TT, rooms, hazards, zones)
     if any(r.tb for r in roads):                                 # (banked turns: the auto item rows on the tilt)
         def height_at(x, z):
@@ -5051,8 +5852,17 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     path, nsec, nbr = net.path()
     TT.path_layout = lambda fr, every=8: path
     log('racing line: %d sections, %d branches' % (nsec, nbr))
+    pcs = {sp: pc for sp, _, _, _, pc in getattr(net, 'split_links', ())}
     for ri, by_len, p in getattr(net, 'ai_odds', ()):
-        log('road %d: the AI takes it %.0f %% of the time (by its length alone %.0f %%)' % (ri + 1, p * 100, by_len * 100))
+        if p is None:                                            # (a split: the port rolls each racer's way)
+            log('racing line split %d: %.0f %% of the computer racers take it (the port picks each one\'s way; by its length '
+                'alone the game would send %s)' % (ri - SPLIT_INDEX + 1, pcs.get(ri - SPLIT_INDEX, 0),
+                                                    '%.0f %%' % (by_len * 100) if by_len is not None else 'an unknown share: it leaves or joins another split'))
+            continue
+        log('%s: the AI takes it %.0f %% of the time (by its length alone %.0f %%)' % (
+            'racing line split %d' % (ri - SPLIT_INDEX + 1) if ri >= SPLIT_INDEX else 'road %d' % (ri + 1), p * 100, by_len * 100))
+    for sp in getattr(net, 'split_missed', ()):
+        log('note: racing line split %d: %s' % (sp[0] + 1, sp[1]))
     deco_filters(TT)
     orig_podium = getattr(TT, '_snc_orig_podium', TT.podium_spot)
     TT._snc_orig_podium = orig_podium
@@ -5098,7 +5908,21 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     _PCOLS.clear()
     pc_texs = place_pieces(project.get('objects') or [], net, TT, log)
     pc_texs = set(pc_texs) | place_shapes(project.get('objects') or [], TT, log)
+    ch0, ch = route_on_objects(roads, own_hs, TT, log, project.get('objects'), project.get('links')) if own_hs else (False, False)   # (drawn by hand on objects)
+    if ch0:
+        race = roads[0]
+        pts, hs = [tuple(p) for p in race.c], [p[1] for p in race.c]
+        TT.main = lambda a: (pts, hs)
+    net.stock_loops = stock_loops_route(roads, log)              # (stock loops driven: loops.txt, the port's ailoop.c)
+    decks = bridge_decks(project.get('objects'), project.get('links'))
+    if decks:                                                    # (nodes on a drawbridge point level: trackroads.path)
+        net.on_deck = lambda p: on_bridge_deck(decks, p[0], p[1], p[2])
+    if ch or net.stock_loops:                                    # (the racing line's file again: its heights on the objects,
+        path, nsec, nbr = net.path()                             #  straight on round the stock loops)
+        TT.path_layout = lambda fr, every=8: path
+        log('racing line: %d sections, %d branches (made again: the lines on the objects)' % (nsec, nbr))
     zn_texs, uv_lines = zone_models(project, net, TT, game, log)
+    zn_texs = set(zn_texs) | pit_models(net, TT, log)
     sc_texs = set(sc_texs) | zn_texs | pc_texs | retex_texs(project.get('objects') or [], log)
     mood_vals, sky_src = mood(project, game)
     mood_bake(mood_vals, game)
@@ -5151,8 +5975,10 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
                           b'|_ENTITIES|LEVEL_LEVEL EntityLevel_Output_LevelLoaded |_ENTITIES|AnimStartFlags_AnimStartFlags '
                           b'EntityWorldAnimation_Input_Start')
     uvanim = game.get(level_paths(SUBURBS)['uvanim'])
-    if uv_lines:                                                 # (the zones' scrolling textures, after Suburbs' own)
-        uvanim = uvanim.rstrip(b'\r\n') + b'\r\n' + b''.join(l.encode('latin1') + b'\r\n' for l in uv_lines)
+    if uv_lines:                                                 # (the zones' scrolling textures, after Suburbs' own; a
+        mine = {l.split()[0].lower() for l in uv_lines if l.split()}   #  Suburbs line of a texture the zones set a speed for: theirs)
+        keep = [l for l in uvanim.split(b'\n') if not (l.split() and l.split()[0].decode('latin1').lower() in mine)]
+        uvanim = b'\n'.join(keep).rstrip(b'\r\n') + b'\r\n' + b''.join(l.encode('latin1') + b'\r\n' for l in uv_lines)
     data = {'ent': ent, 'path': b['path'], 'wcol': b['wcol'], 'uvanim': uvanim,
             'trm': bytes(trm), 'tex': b['tex']}
     if colcheck:                                                 # (the editor's collision view: the .wcol as built)
@@ -5216,9 +6042,12 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     pics = menu_pictures(out, net, fast, mi or None)
     item_odds_file(out, project, TT, TT.frames(pts, hs), placed_boxes, log)
     loops_file(out, name, log)
+    surfaces_file(out, name, log)
     gates_file(out, name, log)
+    splits_file(out, name, log)
     sizes_file(out, name, log)
-    respawn_file(out, name, project, b['w'], b.get('path'), log, colcheck)
+    respawn_file(out, name, project, b['w'], b.get('path'), log, colcheck, zones)
+    loose_file(out, name, project, b.get('path'), log)
     title = project.get('name') or name
     m = dict(format=C.FORMAT, kind='track', id=re.sub(r'[^a-z0-9_]', '_', (project.get('id') or name).lower()),
              version=str(project.get('version', '1.0')), author=project.get('author', ''), level_name=name,

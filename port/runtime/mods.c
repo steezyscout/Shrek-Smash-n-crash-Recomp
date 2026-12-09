@@ -242,6 +242,7 @@ void mods_prepare(void) {
         void aigate_load(const char*); aigate_load(dir);        /* its gates: the AI racers go round them shut (aigate.c) */
         void packsizes_load(const char*); packsizes_load(dir);  /* its sizes and walking trolls (packsizes.c) */
         void respawn_load(const char*); respawn_load(dir);      /* its respawn points and surfaces (respawn.c) */
+        void surfaces_load(const char*); surfaces_load(dir);    /* its Custom surfaces (surfaces.c) */
         free(packs[i]);
     }
     char env[1100];

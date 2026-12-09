@@ -36,9 +36,10 @@ extern "C" void ovl_event(const SDL_Event* e) {
 
 extern "C" bool ovl_open(void) { return g_open_flag; }
 extern "C" bool ovl_wants_mouse(void) { return g_open_flag && g_want_mouse; }
+extern "C" bool ovl_wants_keys(void) { return g_open_flag && g_want_kbd; }
 extern "C" const bool* snc_keys(void) {
     if (g_open_flag && g_want_kbd) return g_zero_keys;
-    return SDL_GetKeyboardState(NULL);
+    return tool_photo_game_keys(SDL_GetKeyboardState(NULL));     /* (photo mode flies the camera with W A S D ...) */
 }
 
 static void init(SDL_Window* win) {

@@ -41,6 +41,68 @@ float g_photo_zoom = 1.0f;                                          /* (not save
 bool tool_photo_active(void) { return g_tool.photo && !tool_net_on(); }
 void tool_photo_toggle(void) { g_tool.photo = !g_tool.photo; }
 
+/* KEYBOARD AND MOUSE (user 2026-12-09: "WASD to move forward and sideways ... Shift to go down and space to go up";
+   the race bindings did not fit - W is Gas = up, Space jump = tilt, Shift look back = level). While the camera has
+   the controls (photo mode on, not driving, a race that is not paused: its tick 0x803EE16C moved in the last 0.3 s,
+   as input.c race_mode) W / S fly forward / back along the view, A / D sideways, Space up, Shift down, and those
+   keys are taken out of what the game sees (snc_keys, overlay.cpp), so their race bindings do nothing too. The
+   other bound keys still reach the camera through the pad (I J K L look, T / G zoom ...). Paused, the menus get
+   W A S D back.
+   The mouse: while the left button is held the cursor is locked in the window's middle (relative mouse mode) and
+   only turns the camera - it can no longer drift onto another program or monitor; let go, it shows in the middle.
+   Tests: SNC_PHOTOKEYS=<keys held> (W A S D, " " Space, "^" Shift) in place of the keyboard. */
+static const SDL_Scancode FLY_KEYS[] = {SDL_SCANCODE_W, SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D,
+                                        SDL_SCANCODE_SPACE, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_RSHIFT};
+static SDL_Window* g_lock_win;                                     /* the cursor is locked in it (left button held) */
+static void mouse_lock(bool on) {
+    SDL_Window* w = on ? SDL_GetMouseFocus() : g_lock_win;
+    if (on && !w) w = SDL_GetKeyboardFocus();
+    if (!w) { g_lock_win = NULL; return; }
+    int ww = 0, wh = 0;
+    SDL_GetWindowSize(w, &ww, &wh);
+    if (on) SDL_WarpMouseInWindow(w, ww * 0.5f, wh * 0.5f);
+    SDL_SetWindowRelativeMouseMode(w, on);
+    if (!on) SDL_WarpMouseInWindow(w, ww * 0.5f, wh * 0.5f);
+    g_lock_win = on ? w : NULL;
+}
+static bool photo_takes_keys(void) {
+    if (!tool_photo_active() || g_tool.photo_drive || !tool_player_kart()) return false;
+    static u32 last; static u64 seen;
+    u32 t = r32(0x803EE16Cu);
+    u64 now = SDL_GetTicksNS();
+    if (t != last) { last = t; seen = now; }
+    return now - seen < 300000000ull;
+}
+/* overlay.cpp snc_keys (game thread, every read of the keyboard): the game's view of the keys */
+const bool* tool_photo_game_keys(const bool* k) {
+    if (g_lock_win && (!(SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK) || !tool_photo_active())) mouse_lock(false);
+    if (!k || !photo_takes_keys()) return k;
+    static bool cp[SDL_SCANCODE_COUNT];
+    memcpy(cp, k, sizeof cp);
+    for (size_t i = 0; i < sizeof FLY_KEYS / sizeof FLY_KEYS[0]; i++) cp[FLY_KEYS[i]] = false;
+    return cp;
+}
+/* the camera's view of the keys (none while the panel types) */
+static const bool* fly_keys(void) {
+    static bool test[SDL_SCANCODE_COUNT]; static int tn = -1;
+    if (tn < 0) {
+        const char* e = getenv("SNC_PHOTOKEYS");
+        tn = e != NULL;
+        for (; e && *e; e++) {
+            char ch = *e;
+            if (ch == 'W' || ch == 'w') test[SDL_SCANCODE_W] = true;
+            else if (ch == 'A' || ch == 'a') test[SDL_SCANCODE_A] = true;
+            else if (ch == 'S' || ch == 's') test[SDL_SCANCODE_S] = true;
+            else if (ch == 'D' || ch == 'd') test[SDL_SCANCODE_D] = true;
+            else if (ch == ' ') test[SDL_SCANCODE_SPACE] = true;
+            else if (ch == '^') test[SDL_SCANCODE_LSHIFT] = true;
+        }
+    }
+    if (tn) return test;
+    if (ovl_wants_keys()) return NULL;
+    return SDL_GetKeyboardState(NULL);
+}
+
 /* input.c input_pad, port 1 (game thread): the controls; the racer gets a neutral pad unless driving */
 void tool_photo_pad(u16* b, u8* sx, u8* sy, u8* cx, u8* cy, u8* tl, u8* tr) {
     if (!tool_photo_active() || !tool_player_kart()) return;      /* (in a race only: menus keep their input) */
@@ -153,6 +215,7 @@ void tool_photo_frame(u32 cam) {
             wf(cam + 0x70, 1.0f / P.base_win[0]); wf(cam + 0x74, 1.0f / P.base_win[1]);
         }
         P.on = false;
+        if (g_lock_win) mouse_lock(false);
         spin_cam(fr);                                               /* (dev build only) */
         return;
     }
@@ -204,6 +267,20 @@ void tool_photo_frame(u32 cam) {
     u16 b = pad ? g_pad.b : 0;
     float ix = g_tool.photo_inv_x ? -1.0f : 1.0f, iy = g_tool.photo_inv_y ? -1.0f : 1.0f;
     float mx = pad ? axis(g_pad.sx) * STRAFE_SIGN * ix : 0, my = pad ? axis(g_pad.sy) * FWD_SIGN * iy : 0;
+    float kv = 0;                                                  /* the keyboard: W A S D, Space / Shift (above) */
+    {   const bool* k = pad && photo_takes_keys() ? fly_keys() : NULL;
+        if (k) {
+            float kx = (k[SDL_SCANCODE_D] ? 1.0f : 0.0f) - (k[SDL_SCANCODE_A] ? 1.0f : 0.0f);
+            float ky = (k[SDL_SCANCODE_W] ? 1.0f : 0.0f) - (k[SDL_SCANCODE_S] ? 1.0f : 0.0f);
+            if (kx != 0 && ky != 0) { kx *= 0.7071f; ky *= 0.7071f; }   /* (diagonals no faster) */
+            mx += kx * STRAFE_SIGN;                                /* D = the stick to the right, W = forward (as the
+                                                                      stick with the default settings; the invert
+                                                                      switches are for the sticks and the mouse) */
+            my += ky;
+            kv = (k[SDL_SCANCODE_SPACE] ? 1.0f : 0.0f) - (k[SDL_SCANCODE_LSHIFT] || k[SDL_SCANCODE_RSHIFT] ? 1.0f : 0.0f);
+            mx = mx > 1 ? 1 : mx < -1 ? -1 : mx; my = my > 1 ? 1 : my < -1 ? -1 : my;
+        }
+    }
     float lx = axis(g_pad.cx) * ix, ly = axis(g_pad.cy) * PITCH_SIGN * iy;   /* (the right stick also while driving) */
     float speed = (float)g_tool.photo_speed;
     if (b & B_Y) speed *= 4.0f;
@@ -211,10 +288,14 @@ void tool_photo_frame(u32 cam) {
     float turn = (float)g_tool.photo_turn * 0.0174533f;            /* degrees a second */
     P.yaw += lx * turn * dt * P.hand * YAW_SIGN;
     P.pitch += ly * turn * dt;
-    {   /* the mouse: turn while the left button is held (not over the open panel) */
+    {   /* the mouse: turn while the left button is held (pressed outside the open panel); the cursor locked meanwhile */
         float dx = 0, dy = 0;
         SDL_MouseButtonFlags mb = SDL_GetRelativeMouseState(&dx, &dy);
-        if ((mb & SDL_BUTTON_LMASK) && !ovl_wants_mouse()) {
+        static bool turning;
+        bool held = (mb & SDL_BUTTON_LMASK) != 0;
+        if (held && !turning && !ovl_wants_mouse()) { turning = true; mouse_lock(true); dx = dy = 0; }
+        if (!held && turning) { turning = false; if (g_lock_win) mouse_lock(false); }
+        if (turning) {
             float sens = (float)g_tool.photo_turn * 0.0174533f * 0.0025f;          /* radians a pixel */
             P.yaw += dx * sens * P.hand * YAW_SIGN * ix;
             P.pitch -= dy * sens * PITCH_SIGN * iy;
@@ -241,7 +322,8 @@ void tool_photo_frame(u32 cam) {
     float right[3], up[3], at[3];
     basis(right, up, at);
     float want[3];
-    float vert = ((b & B_A) ? 1.0f : 0.0f) - ((b & B_B) ? 1.0f : 0.0f);
+    float vert = ((b & B_A) ? 1.0f : 0.0f) - ((b & B_B) ? 1.0f : 0.0f) + kv;
+    vert = vert > 1 ? 1 : vert < -1 ? -1 : vert;
     for (int k = 0; k < 3; k++) want[k] = speed * (at[k] * my + right[k] * mx + (k == 1 ? vert : 0.0f));
     float sm = (float)g_tool.photo_smooth / 100.0f;                 /* 0 = instant .. 0.95 = very soft */
     float f = sm <= 0 ? 1.0f : 1.0f - powf(sm, dt * 8.0f);
@@ -331,8 +413,9 @@ void photo_panel(bool* changed) {
     if (tool_net_on()) { ui_text_dim("Photo mode is off in online play."); return; }
     bool was = g_tool.photo;
     ui_check("Photo mode (F2)", &g_tool.photo);
-    ui_tooltip("A free camera. Left stick: fly (forward / back / sideways). Gas: up, Reverse: down.\n"
-               "Right stick, or the mouse with the left button held: look around.\n"
+    ui_tooltip("A free camera. Keyboard: W / S forward / back, A / D sideways, Space up, Shift down.\n"
+               "Mouse: hold the left button and move to look around (the cursor stays locked in the middle).\n"
+               "Controller: left stick fly, Gas up, Reverse down, right stick look around.\n"
                "L / R: tilt, Z: level it. Hold Y: fast, hold X: slow. D-pad up / down: zoom, left / right: speed.\n"
                "Your racer gets no input while you fly the camera (Start still pauses).");
     if (was && !g_tool.photo) g_photo_zoom = 1.0f;

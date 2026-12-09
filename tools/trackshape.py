@@ -34,6 +34,10 @@ def settings(o):
         s['tile'] = min(200.0, max(0.5, float(o.get('tile', 8.0))))
     except (TypeError, ValueError):
         s['tile'] = 8.0
+    try:                     # (UX 13: its size up / along z, apart from "tile" unless chained: the editor's stile_v)
+        s['tile_v'] = s['tile'] if o.get('tile_link') is not False else min(200.0, max(0.5, float(o.get('tile_v', s['tile']))))
+    except (TypeError, ValueError):
+        s['tile_v'] = s['tile']
     t = str(o.get('texture') or '')
     s['texture'] = t if ':' in t else DEFAULT_TEX
     c = o.get('color') or [255, 255, 255]
@@ -48,6 +52,7 @@ def settings(o):
 def polys(s):
     """[(points, uvs)]: the shape's faces in its own space."""
     W, H, L, T = s['width'], s['height'], s['length'], s['tile']
+    TV = s.get('tile_v', T)
     x0, x1, z0, z1 = -W / 2, W / 2, -L / 2, L / 2
     out = []
 
@@ -58,10 +63,10 @@ def polys(s):
         b = next((p for p in pts[1:] if math.hypot(p[0] - a[0], p[2] - a[2]) > 1e-6), pts[1])
         dx, dz = b[0] - a[0], b[2] - a[2]
         ln = math.hypot(dx, dz) or 1.0
-        return [((((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / ln) / T, (top - p[1]) / T) for p in pts[:n]]
+        return [((((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / ln) / T, (top - p[1]) / TV) for p in pts[:n]]
 
     def flat(pts):           # a face lying down: u along x, v along z
-        return [(p[0] / T, -p[2] / T) for p in pts]
+        return [(p[0] / T, -p[2] / TV) for p in pts]
     k = s['kind']
     if k in ('box', 'wedge'):
         yb = H if k == 'box' else 0.0        # (the wedge: rises from its front (z0) to its back (z1))

@@ -15,6 +15,8 @@ void glViewport_wrap(int w, int h);                 /* gfx_gl.c: viewport + defa
 void tool_tick(void);                               /* GL thread, every shown frame (panel open or not) */
 void tool_panel(void);                              /* GL thread, inside an ImGui frame */
 void tool_photo_toggle(void);                       /* F2: photo mode on / off (tool_photo.c) */
+const bool* tool_photo_game_keys(const bool* k);    /* the keys the game sees: photo mode's flying keys taken out */
+bool ovl_wants_keys(void);                          /* the open panel is typing: no keys for anything else */
 bool hud_wanted(void);                              /* tool_hud.c: the tool's HUD is on (ImGui frames without the panel) */
 void hud_draw(float px, float py, float pw, float ph, float w43);
 void gfx_picture_rect(int dw, int dh, float r[5]);  /* gfx_gl.c: the game picture in the window (x, y from the top, w, h, 4:3 width) */

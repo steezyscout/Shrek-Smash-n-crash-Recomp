@@ -494,8 +494,9 @@ def level_model(stock, fr, extra=(), houses=(), world=None):
                                W.join_move if getattr(W, 'JOIN_MOVE', None) else None, verges)
             fringe_slots.append(s)
         else:
-            g = _house_geometry(G, B, bk, base_mat, [((W.PAINT(q) if W.PAINT else None) or W.GRASS, q, t, None,
-                                                     'ground' if near else 'ground_far') for q, t, near in tiles[k]], s + 1, smooth,
+            g = _house_geometry(G, B, bk, base_mat, [(nm, q, W.tex_uv(nm, t), None,
+                                                     'ground' if near else 'ground_far') for q, t, near in tiles[k]
+                                                     for nm in [(W.PAINT(q) if W.PAINT else None) or W.GRASS]], s + 1, smooth,
                                 W.join_move if getattr(W, 'JOIN_MOVE', None) else None)
         gen[s] = g
     model_opts = {s: dict(flags=7, matfx=False) for s in fringe_slots}   # (see-through: TOR flags 7, as water)
@@ -579,6 +580,7 @@ def _fringe_geometry(G, B, bk, base_mat, faces, serial, lift, smooth=None, move=
     texs = sorted({f[0] for f in faces})
     pos, col, uv, lists = [], [], [], [[] for _ in texs]
     for tex, q0, t0, al, near in faces:
+        t0 = __import__('trackworld').tex_uv(tex, t0)    # (its size: trackworld.TEX_UV)
         nrm = tuple(smooth[round(p[0], 2), round(p[2], 2)] for p in q0) if smooth else B.normal(q0)
         x0, x1 = min(p[0] for p in q0), max(p[0] for p in q0)
         z0, z1 = min(p[2] for p in q0), max(p[2] for p in q0)

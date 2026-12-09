@@ -29,7 +29,7 @@ DEV = os.path.join(ROOT, 'shrek_collision_tools', 'devtools')
 
 # the scripts the track editor runs (tools/make_editor_zip.py ships the same ones)
 EDITOR_TOOLS = ('modelimport', 'trackbuild', 'trackpopulate', 'colfile', 'piecekit', 'piecesets', 'scenegroups',
-                'trackroads', 'trackshape', 'tracksign')
+                'trackroads', 'trackshape', 'tracksign', 'pitshape')
 EDITOR_DEVTOOLS = ('armaim', 'entfile', 'mongomesh', 'pathfile', 'testtrack', 'trackbake', 'trackdeco', 'trackworld',
                    'wcol')
 
