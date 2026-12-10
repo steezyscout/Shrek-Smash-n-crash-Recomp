@@ -18,6 +18,7 @@
 #include <SDL3/SDL_opengl.h>
 
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "imgui_impl_opengl3.h"
 #include "imgui_impl_sdl3.h"
 #include "track.h"
@@ -126,9 +127,10 @@ static GLuint shader(const char* vs, const char* fs) {
 static const char* VS_LINE = "#version 330\nin vec3 a_pos; in vec4 a_col; uniform mat4 u_mvp; out vec4 v_col;\n"
                              "void main(){ gl_Position = u_mvp * vec4(a_pos, 1.0); v_col = a_col; }\n";
 static const char* FS_LINE = "#version 330\nin vec4 v_col; out vec4 o; void main(){ o = v_col; }\n";
-static const char* VS_MESH = "#version 330\nin vec3 a_pos; in vec2 a_uv; in vec4 a_col; uniform mat4 u_mvp; uniform vec4 u_clip; uniform mat4 u_model; out vec2 v_uv; out vec4 v_col; out float v_d; out vec3 v_wp;\n"
-                             "void main(){ gl_Position = u_mvp * vec4(a_pos, 1.0); v_uv = a_uv; v_col = a_col; v_d = gl_Position.w; v_wp = (u_model * vec4(a_pos, 1.0)).xyz;\n"
-                             "  gl_ClipDistance[0] = dot(vec4(a_pos, 1.0), u_clip); }\n";
+static const char* VS_MESH = "#version 330\nin vec3 a_pos; in vec2 a_uv; in vec4 a_col; uniform mat4 u_mvp; uniform vec4 u_clip, u_clip2, u_clip3; uniform vec2 u_uvoff, u_uvk; uniform vec3 u_uvmv; uniform mat4 u_model; out vec2 v_uv; out vec4 v_col; out float v_d; out vec3 v_wp;\n"
+                             "void main(){ gl_Position = u_mvp * vec4(a_pos, 1.0); vec2 t = a_uv * (vec2(1.0) + u_uvk); float r = radians(u_uvmv.z); v_uv = vec2(cos(r) * t.x - sin(r) * t.y, sin(r) * t.x + cos(r) * t.y) + u_uvmv.xy + u_uvoff; v_col = a_col; v_d = gl_Position.w; v_wp = (u_model * vec4(a_pos, 1.0)).xyz;\n"
+                             "  gl_ClipDistance[0] = dot(vec4(a_pos, 1.0), u_clip); gl_ClipDistance[1] = dot(vec4(a_pos, 1.0), u_clip2);\n"
+                             "  gl_ClipDistance[2] = dot(vec4(a_pos, 1.0), u_clip3); }\n";
 // u_fog: the fog's colour and (a) on/off; u_fogr: where it starts and is full (the track's sky, light and fog)
 static const char* FS_MESH = "#version 330\nin vec2 v_uv; in vec4 v_col; in float v_d; uniform sampler2D u_tex; uniform int u_has_tex; uniform int u_va;\n"
                              "uniform vec4 u_fog; uniform vec2 u_fogr; uniform vec4 u_over; uniform vec4 u_over2; out vec4 o;\n"
@@ -199,17 +201,19 @@ static void quad_a(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, 
     for (size_t i = v.size() - 6; i < v.size(); i++) v[i].c[3] = uint8_t(rgba);
 }
 static std::vector<MVtx> g_ztris;                    // see-through zone faces (water, respawn boxes): drawn last, no depth writes
+static std::vector<LVtx> g_tlines;                   // the checkpoints' / finish line's trigger boxes: drawn whatever "Road outlines" says
+                                                     // (user 2026-12-09: "Road outlines" in View hid them)
 static std::map<std::string, std::vector<MVtx>> g_plain_tex;   // plain pieces with a game texture ("retex" top / side): png -> faces
 static const float PIECE_RETEX_TILE = 8;             // ... its size, units a repeat (trackbuild PIECE_RETEX_TILE)
 // a face lit as the houses are (trackbake's sun on its normal, either side), uv / PIECE_RETEX_TILE
-static void lit_quad(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], float sw = 1, float sl = 1) {
+static void lit_quad(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], float sw = 1, float sl = 1, const float* mv = nullptr) {
     static const float sun[3] = {0, 0.5f / 1.00349f, 0.87f / 1.00349f};
     const float u[3] = {b.x - a.x, b.y - a.y, b.z - a.z}, w[3] = {d.x - a.x, d.y - a.y, d.z - a.z};
     const float n[3] = {u[1] * w[2] - u[2] * w[1], u[2] * w[0] - u[0] * w[2], u[0] * w[1] - u[1] * w[0]};
     const float ln = sqrtf(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) + 1e-6f, ndl = fabsf((n[0] * sun[0] + n[1] * sun[1] + n[2] * sun[2]) / ln);
     const uint8_t cr = (uint8_t)std::min(255.0f, 50 + 352 * ndl * 0.5f), cg = (uint8_t)std::min(255.0f, 57 + 272 * ndl * 0.5f), cb = (uint8_t)std::min(255.0f, 85 + 204 * ndl * 0.5f);
     const V3* p[4] = {&a, &b, &c, &d}; MVtx q[4];
-    for (int i = 0; i < 4; i++) q[i] = MVtx{{p[i]->x, p[i]->y, p[i]->z}, {uv[i][0] / (PIECE_RETEX_TILE * sw), uv[i][1] / (PIECE_RETEX_TILE * sl)}, {cr, cg, cb, 255}};
+    for (int i = 0; i < 4; i++) { q[i] = MVtx{{p[i]->x, p[i]->y, p[i]->z}, {uv[i][0] / (PIECE_RETEX_TILE * sw), uv[i][1] / (PIECE_RETEX_TILE * sl)}, {cr, cg, cb, 255}}; uv_move(q[i].uv, mv); }
     v.push_back(q[0]); v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[0]); v.push_back(q[2]); v.push_back(q[3]);
 }
 
@@ -274,7 +278,7 @@ struct Mesh {                                            // .sncm: see assetcach
 static std::string g_exe_dir, g_cache, g_port, g_status = "Welcome.";
 static std::vector<Asset> g_assets;
 static std::vector<std::string> g_cats;
-static std::map<std::string, GLuint> g_thumbs, g_texcache;
+static std::map<std::string, GLuint> g_thumbs, g_thumbs_old, g_texcache;   // (g_thumbs: drawn by the editor, thumbs_gl/)
 static std::map<std::string, std::string> g_alias;      // aliases.txt
 static void load_moods();                                // (sky, light and fog: below)
 static void load_materials();                            // (the collision view's: below)
@@ -353,7 +357,7 @@ static void ground_tidy_prep(const Track& t) {
     }
     if (key == last) return;
     last = key;
-    GROUND_OWN = terrain_own_cells(t);
+    GROUND_OWN = terrain_shape_cells(t);                  // (all of them: those taken away are in ground_edits.unshape)
 }
 
 // ---------------------------------------------------------------- settings (editor.ini beside the program)
@@ -424,6 +428,8 @@ static float g_left_w = 320;                             // the left panel's wid
 static float g_icon = 66;                                // Game models: the pictures' size
 static int g_gm_filter = 0;                              // Game models: 0 all, 1 ramps and shapes, 2 items, 3 boosts, 4 creatures, 5+ the library's
 static bool g_settings_ro;                               // (tests: --shot) never write editor.ini
+static bool g_test_skip_cd = true;                       // "Skip the countdown" (editor.ini test_skip_countdown): the Test's 3-2-1 unpaced
+static bool g_test_ahead = false;                        // (off by default: user 2026-12-10, "causes lag spikes in editor")                         // "Build ahead" (editor.ini test_build_ahead): the Test's export made while editing
 static void settings_load() {
     std::string t;
     if (!read_text(g_exe_dir + "editor.ini", t)) return;
@@ -433,6 +439,8 @@ static void settings_load() {
         std::string k = ln.substr(0, e), v = ln.substr(e + 1);
         while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
         if (k == "port_folder") g_port = v;
+        if (k == "test_skip_countdown") g_test_skip_cd = v != "0";
+        if (k == "test_build_ahead2") g_test_ahead = v == "1";   // (a new key: the old default-on one is not taken over)
         if (k == "last_project") g_last_project = v;
         if (k == "right_panel") g_right_w = std::max(300.0f, (float)atof(v.c_str()));
         if (k == "left_panel") g_left_w = std::max(240.0f, (float)atof(v.c_str()));
@@ -452,7 +460,8 @@ static void settings_save() {
     write_text(g_exe_dir + "editor.ini", "# SnC Track Editor settings\nport_folder=" + g_port + "\nlast_project=" + g_last_project +
                "\nright_panel=" + w + "\nreal_models=" + (g_real ? "1" : "0") + "\nsnap_grid2=" + (g_snap_grid ? "1" : "0") +
                "\ngrid_size=" + std::to_string(g_grid_i) + "\nturn_step=" + std::to_string((int)g_turn_step) + "\nsnap_pieces=" + (g_snap_pieces ? "1" : "0") + "\nsnap_ground=" + (g_snap_ground ? "1" : "0") +
-               "\nicon_size=" + std::to_string((int)g_icon) + "\nleft_panel=" + std::to_string((int)g_left_w) + "\n");
+               "\nicon_size=" + std::to_string((int)g_icon) + "\nleft_panel=" + std::to_string((int)g_left_w) +
+               "\ntest_skip_countdown=" + (g_test_skip_cd ? "1" : "0") + "\ntest_build_ahead2=" + (g_test_ahead ? "1" : "0") + "\n");
 }
 static std::string absolute_path(const std::string& p) {    // (editor.ini keeps full paths: the editor may start elsewhere)
     if (p.size() > 1 && (p[1] == ':' || p[0] == '/' || p[0] == '\\')) return p;
@@ -642,7 +651,9 @@ static void poll_cache_build() {
     int code = 0;
     if (g_cache_job.done(&code)) {
         for (auto& kv : g_thumbs) glDeleteTextures(1, &kv.second);
-        g_thumbs.clear();
+        for (auto& kv : g_thumbs_old) glDeleteTextures(1, &kv.second);
+        g_thumbs.clear(); g_thumbs_old.clear();
+        {   std::error_code ec; std::filesystem::remove_all(g_cache + "/thumbs_gl", ec); }   // (drawn again from the new meshes)
         load_assets();
         g_groups_read = false;                               // (groups.txt read again)
         auto f = split(g_progress, '\t');
@@ -728,7 +739,18 @@ struct Editor {
     void sync_times() { while (undo_t.size() < undo.size()) undo_t.push_back(SDL_GetTicks()); undo_t.resize(undo.size()); while (redo_t.size() < redo.size()) redo_t.push_back(SDL_GetTicks()); redo_t.resize(redo.size()); }
     void changed() { dirty = true; geo_dirty = true; redo.clear(); redo_t.clear(); rev++; }
     void snapshot() { push_undo(track_to_json(trk)); }
-    void restore(const std::string& s) { std::string e; Track t; if (track_from_json(s, t, &e)) { trk = t; geo_dirty = true; dirty = true; rev++; ground_rev++; sel = -1; room = -1; haz = -1; zone = -1; obj = -1; g_multi.clear(); R(); } }
+    // (undo / redo keep what is picked while it is still there; 2026-12-09, user: "Undo and redo deselects the current
+    // selected object")
+    void restore(const std::string& s) {
+        std::string e; Track t;
+        if (!track_from_json(s, t, &e)) return;
+        trk = t; geo_dirty = true; dirty = true; rev++; ground_rev++;
+        auto keep = [](int& k, size_t n) { if (k < 0 || k >= (int)n) k = -1; };
+        keep(room, trk.rooms.size()); keep(haz, trk.hazards.size()); keep(zone, trk.zones.size()); keep(obj, trk.objects.size());
+        R(); if (sel >= (int)trk.roads[road].pts.size()) sel = -1;
+        std::vector<int> m; for (int k : g_multi) if (k >= 0 && k < (int)trk.objects.size()) m.push_back(k);
+        g_multi = m;
+    }
     void do_undo() { if (undo.empty()) return; sync_times(); redo.push_back(track_to_json(trk)); redo_t.push_back(undo_t.back()); undo_t.pop_back(); std::string s = undo.back(); undo.pop_back(); restore(s); }
     void do_redo() { if (redo.empty()) return; sync_times(); undo.push_back(track_to_json(trk)); undo_t.push_back(redo_t.back()); redo_t.pop_back(); std::string s = redo.back(); redo.pop_back(); restore(s); }
     void new_track() {
@@ -738,7 +760,14 @@ struct Editor {
     }
     size_t checked_cells = 0; int checked_ground = -1;  // (the checks also follow the placed ground: no ground under the racing line)
     unsigned long long checked_shapes = 0;              // (and the terrain shapes: they bring ground)
+    // (2026-12-09, user: "Moving and rotating triggers, zones, pits seems to be laggy. Doesn't happen with objects"):
+    // the net leaves out the zones and pits (build_net does not read them; the ground follows them by its own key,
+    // held while the mouse is down), and while the left button is down a finish line / checkpoint moved alone keeps
+    // the old net (the race line) until it is let go
+    bool net_deferred = false;
+    static bool mouse_held() { return (SDL_GetMouseState(nullptr, nullptr) & SDL_BUTTON_LMASK) != 0; }
     void update() {
+        if (net_deferred && !mouse_held()) geo_dirty = true;
         const int gs = (trk.ground_auto ? 1 : 0) + (int)trk.ground_cell * 2;
         const unsigned long long ts = terrain_hash(trk.terrain);
         if (!geo_dirty && (ground_cells_sig(trk) != checked_cells || gs != checked_ground || ts != checked_shapes)) { issues = check_track(trk, net); checked_cells = ground_cells_sig(trk); checked_ground = gs; checked_shapes = ts; }
@@ -749,11 +778,18 @@ struct Editor {
         for (const Obj& o : trk.objects) marks |= o.type == "finish" || o.type == "checkpoint";
         if (marks) nt.objects.erase(std::remove_if(nt.objects.begin(), nt.objects.end(), [](const Obj& o) { return o.type != "finish" && o.type != "checkpoint"; }), nt.objects.end());
         if (route_free(trk)) for (Obj& o : nt.objects) if (o.type == "finish" || o.type == "checkpoint") o.y = 0;   // (the race line follows the ground: their heights do not shape it)
-        nt.ground_edits = GroundEdits{};
+        nt.ground_edits = GroundEdits{}; nt.zones.clear(); nt.hazards.clear();
         std::string nk = track_to_json(nt, false);
+        net_deferred = false;
+        if (nk != net_key && marks && mouse_held()) {    // (only the finish line / checkpoints moved: later)
+            Track rt = nt; rt.objects.clear();
+            const std::string rk = track_to_json(rt, false);
+            if (rk == net_roads_key) { net_deferred = true; nk = net_key; }
+        }
         if (nk != net_key) {
             const Uint64 t0 = SDL_GetTicksNS();
             net = build_net(trk); net_key = nk;
+            { Track rt = nt; rt.objects.clear(); net_roads_key = track_to_json(rt, false); }
             lap = !net.R.empty() && net.R[0].race ? net.R[0].length : 0;
             net_rev++;
             if (getenv("SNC_EDPROF")) fprintf(stderr, "prof build_net %.1f ms\n", (SDL_GetTicksNS() - t0) / 1e6);
@@ -761,7 +797,7 @@ struct Editor {
         issues = check_track(trk, net);
         geo_dirty = false;
     }
-    std::string net_key;
+    std::string net_key, net_roads_key;
     bool has_errors() const { for (auto& i : issues) if (i.error()) return true; return false; }
 };
 static Editor E;
@@ -1179,7 +1215,7 @@ static int obj_group(const Obj& o) {                       // 0 scenery & models
     if (o.type == "piece" || o.type == "shape") return 1;
     if (o.type == "item" || o.type == "potion" || o.type == "row") return 2;
     if (o.type == "boost" || o.type == "launch" || o.type == "knight" || o.type == "creature") return 3;
-    if (o.type == "mover" || o.type == "lever" || o.type == "timer" || o.type == "counter" || o.type == "sound" || o.type == "finish" || o.type == "checkpoint") return 4;
+    if (o.type == "mover" || o.type == "lever" || o.type == "timer" || o.type == "counter" || o.type == "sound" || o.type == "effect" || o.type == "finish" || o.type == "checkpoint") return 4;
     if (o.type == "unused") return 4;                        // (their buttons: the Triggers tool)
     return 0;
 }
@@ -1187,7 +1223,6 @@ static bool g_ctx_req = false, g_ctx_open = false, g_ctx_hit = false;   // the 3
 static float g_rc_xy[2], g_rc_move = 0; static Uint64 g_rc_t = 0; static int g_ctx_obj = -1; static V3 g_ctx_pt{0, 0, 0};
 static float g_ctx_scr[2];
 static int g_ptab_want = -1;              // the Picked window's tab to open (0 Settings, 1 Place)
-static bool g_along_open = false;         // ... with Copies along the road open
 static bool g_panels_hidden = false;      // F11 / View: the side panels slid away (the 3D view the whole width)
 static float g_picked_h = 300, g_picked_used_h = 0;   // the Picked window: its content's height (last frame), the height used
 static bool g_picked_shown = false;       //   ... drawn this frame (the right panel starts below it)
@@ -1212,6 +1247,9 @@ static int obj_tool(const Obj& o) {                         // the tool an objec
     return obj_group(o) == 4 ? 7 : 3;
 }
 static bool g_box = false; static float g_box0[2], g_box1[2];   // a box being dragged (Ctrl+drag; screen)
+// (a Ctrl+press on an object / a racing-line point starts a box too: released without moving it is a Ctrl+click on
+// that one - 2026-12-09, user: "Group select often doesn't do the selection if an object was already under the cursor")
+static int g_box_obj = -1, g_box_rl = -1;
 static bool g_group_drag = false; static int g_group_k = -1;    // the group being dragged by object k
 static int g_group_ctrl_k = -1; static float g_group_ctrl_xy[2];   // Ctrl pressed on a group member: a drag moves the group,
                                                                    //  a click (no move) takes it out (user 2026-12-04)
@@ -1222,6 +1260,24 @@ static void multi_set(std::vector<int> v) {
 }
 static void multi_check() {                                 // every frame: objects added or deleted elsewhere drop the group
     if (g_multi_n != E.trk.objects.size()) { g_multi.clear(); g_multi_n = E.trk.objects.size(); g_group_drag = false; }
+    // (a linked object picked: its whole link is the group - one piece; user 2026-12-10, "Add an ability to link objects
+    //  together. When linked, it should act as one object where rotating keeps them connected as one piece")
+    if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && E.trk.objects[E.obj].link > 0) {
+        const int ln = E.trk.objects[E.obj].link; std::vector<int> v = g_multi; bool add = false;
+        if (v.empty()) v.push_back(E.obj);
+        for (int k = 0; k < (int)E.trk.objects.size(); k++) if (E.trk.objects[k].link == ln && !in_multi(k) && std::find(v.begin(), v.end(), k) == v.end()) { v.push_back(k); add = true; }
+        if (add && v.size() >= 2) multi_set(v);
+    }
+}
+static int link_new() { int m = 0; for (const Obj& o : E.trk.objects) m = std::max(m, o.link); return m + 1; }
+static void link_fresh(const std::vector<int>& ks) {        // (copies: links of their own, not their originals')
+    std::map<int, int> mp;
+    for (int k : ks) if (k >= 0 && k < (int)E.trk.objects.size() && E.trk.objects[k].link > 0) {
+        Obj& o = E.trk.objects[k]; auto it = mp.find(o.link);
+        if (it == mp.end()) { int n = link_new(); for (auto& kv : mp) n = std::max(n, kv.second + 1); it = mp.emplace(o.link, n).first; }
+        o.link = it->second;
+    }
+    for (auto& kv : mp) { int n = 0; for (const Obj& o : E.trk.objects) n += o.link == kv.second; if (n < 2) for (Obj& o : E.trk.objects) if (o.link == kv.second) o.link = 0; }
 }
 static void multi_toggle(int k, int tool) {                 // Ctrl+click: in or out (the object picked before joins first)
     std::vector<int> v = g_multi;
@@ -1267,6 +1323,7 @@ static float giz_arm(float r) { return std::max(7.0f, r * 0.6f); }   // the side
 static int g_pgiz = 0;                                     // 0 none, 2 Y, 3 along x, 4 along z (a drag)
 static float g_pgiz_p0[3], g_pgiz_m0[2], g_pgiz_dir[2] = {1, 0}, g_pgiz_ppu = 1;   // (where it was, the mouse, the arrow on screen)
 static const float PGIZ_PX = 70.0f;
+static const float OGIZ_PX = 80.0f;                         // an object's move arrows: this long on screen (giz_axis)
 // an arrow (Blender's): a thick shaft from p0 and a cone head at p1
 static void draw_arrow(ImDrawList* dl, ImVec2 p0, ImVec2 p1, ImU32 c, bool hot) {
     const float vx = p1.x - p0.x, vy = p1.y - p0.y, l = hypotf(vx, vy);
@@ -1336,15 +1393,55 @@ static void rot_snap_changed(Obj& o, const float e0[3], bool face_only) {
     if (fabsf(wrap180(o.roll - e0[2])) > 0.05f) o.roll = sn(o.roll);
 }
 // a Rotation field: dragged with the mouse it goes in whole turn steps (the drag itself runs on in raw); typed: as typed
+// n values side by side, each with a small arrow either side (user 2026-12-09: "Add a small arrow to the position and
+// rotation fields"): a click (held: again and again) steps it by `step` (Shift: a tenth of it). After it:
+// g_af_activated (a value grabbed or an arrow clicked: take the undo snapshot), g_af_hovered, g_af_dragging (a value
+// dragged with the mouse, not typed), g_af_arrow (an arrow changed it)
+static bool g_af_activated = false, g_af_hovered = false, g_af_dragging = false, g_af_arrow = false;
+static bool arrow_field(const char* id, float* w, int n, float speed, const char* fmt, float step) {
+    bool ch = false; g_af_activated = g_af_hovered = g_af_dragging = g_af_arrow = false;
+    ImGui::PushID(id);
+    const ImGuiStyle& st = ImGui::GetStyle();
+    const float aw = 12.0f, fh = ImGui::GetFrameHeight(), gap = 4.0f;
+    const float cw = (ImGui::GetContentRegionAvail().x - gap * (n - 1)) / n;
+    const float s = ImGui::GetIO().KeyShift ? step * 0.1f : step;
+    for (int q = 0; q < n; q++) {
+        ImGui::PushID(q);
+        if (q) ImGui::SameLine(0, gap);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(1, st.ItemSpacing.y));
+        ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+        if (ImGui::ArrowButtonEx("##l", ImGuiDir_Left, ImVec2(aw, fh))) { w[q] -= s; ch = g_af_arrow = true; if (ImGui::IsItemActivated()) g_af_activated = true; }
+        g_af_hovered |= ImGui::IsItemHovered();
+        ImGui::PopItemFlag();
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(std::max(20.0f, cw - 2 * (aw + 1)));
+        if (ImGui::DragFloat("##v", &w[q], speed, 0, 0, fmt)) ch = true;
+        g_af_activated |= ImGui::IsItemActivated(); g_af_hovered |= ImGui::IsItemHovered();
+        g_af_dragging |= ImGui::IsItemActive() && !ImGui::GetIO().WantTextInput;
+        ImGui::SameLine();
+        ImGui::PushItemFlag(ImGuiItemFlags_ButtonRepeat, true);
+        if (ImGui::ArrowButtonEx("##r", ImGuiDir_Right, ImVec2(aw, fh))) { w[q] += s; ch = g_af_arrow = true; if (ImGui::IsItemActivated()) g_af_activated = true; }
+        g_af_hovered |= ImGui::IsItemHovered();
+        ImGui::PopItemFlag();
+        ImGui::PopStyleVar();
+        ImGui::PopID();
+    }
+    ImGui::PopID();
+    return ch;
+}
+// (2026-12-09, user: "when you drag the rotation values with the mouse ... the value snaps to a random value and
+// continues from there": a drag went on from the last drag's raw values (any object's) when its first frame did not
+// move it - the raw values are taken from the object whenever a drag starts)
 static bool rot_field(const char* id, float* v, int n, float* raw, bool* dragging) {
     float w[3];
-    for (int q = 0; q < n; q++) w[q] = *dragging ? raw[q] : v[q];
+    if (!*dragging) for (int q = 0; q < n; q++) raw[q] = v[q];
+    for (int q = 0; q < n; q++) w[q] = raw[q];
     float pre[3] = {w[0], n > 1 ? w[1] : 0, n > 2 ? w[2] : 0};
-    const bool ch = n == 3 ? ImGui::DragFloat3(id, w, 0.5f, 0, 0, "%.1f deg") : ImGui::DragFloat(id, w, 0.5f, 0, 0, "%.1f deg");
-    const bool drag = ImGui::IsItemActive() && !ImGui::GetIO().WantTextInput;
+    const bool ch = arrow_field(id, w, n, 0.5f, "%.1f deg", 1.0f);
+    const bool drag = g_af_dragging;
     *dragging = drag;
     if (!ch) return false;
-    const bool snap = drag && g_turn_step > 0 && !snap_free();
+    const bool snap = drag && !g_af_arrow && g_turn_step > 0 && !snap_free();
     for (int q = 0; q < n; q++) {
         raw[q] = w[q];
         v[q] = snap && fabsf(w[q] - pre[q]) > 1e-4f ? wrap180(roundf(w[q] / g_turn_step) * g_turn_step) : w[q];
@@ -1377,6 +1474,50 @@ static void multi_move(float dx, float dz) {
 static void multi_turn(float a) {
     const V3 c = multi_centre(E.trk.objects, g_multi);
     for (int k : g_multi) { Obj& o = E.trk.objects[k]; obj_xform(o, c.x, c.z, a, 0, 0); obj_ground(o); }
+    E.geo_dirty = true; E.dirty = true;
+}
+// a group turned with the picked one's rings / turn handle / free turn (user 2026-12-09: "Grouped objects don't all
+// rotate together when rotating them"): the others as they were when the drag began, turned by the same turn about the
+// picked one's place - a turn about up through obj_xform (as multi_turn), any other: their places turned, and their own
+// turn too where they can tip (obj_flippable)
+static std::vector<std::pair<int, Obj>> g_grot0; static V3 g_grot_c; static Rot3 g_grot_r0;
+static void grot_begin(const Obj& o) {
+    g_grot0.clear();
+    if (!in_multi(E.obj) || g_multi.size() < 2) return;
+    g_grot_c = V3{o.x, o.y, o.z}; g_grot_r0 = obj_rot(o);
+    for (int k : g_multi) if (k != E.obj && k >= 0 && k < (int)E.trk.objects.size()) g_grot0.push_back({k, E.trk.objects[k]});
+}
+static void grot_apply(const Obj& o) {
+    if (g_grot0.empty()) return;
+    const Rot3 Rn = obj_rot(o); Rot3 T0{}, D{};
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) T0.m[i][j] = g_grot_r0.m[j][i];
+    D = rot_mul(Rn, T0);
+    const bool yaw_only = fabsf(D.m[1][1] - 1) < 1e-5f;
+    const float dyaw = atan2f(D.m[0][2], D.m[2][2]) * 57.29578f;
+    for (auto& [k, m0] : g_grot0) {
+        if (k >= (int)E.trk.objects.size()) continue;
+        Obj& m = E.trk.objects[k]; m = m0;
+        if (yaw_only) { obj_xform(m, g_grot_c.x, g_grot_c.z, dyaw, 0, 0); continue; }
+        const float p[3] = {m0.x - g_grot_c.x, m0.y - g_grot_c.y, m0.z - g_grot_c.z};
+        float r[3]; for (int i = 0; i < 3; i++) r[i] = D.m[i][0] * p[0] + D.m[i][1] * p[1] + D.m[i][2] * p[2];
+        obj_xform(m, 0, 0, 0, g_grot_c.x + r[0] - m0.x, g_grot_c.z + r[2] - m0.z);
+        m.y = g_grot_c.y + r[1]; m.autop = false;
+        if (obj_flippable(m)) obj_set_rot(m, rot_mul(D, obj_rot(m0)));
+        else obj_xform(m, m.x, m.z, dyaw, 0, 0);
+    }
+    E.geo_dirty = true; E.dirty = true;
+}
+// a group moved with the picked one's arrows (user 2026-12-10: "When doing a group selection, The xzy position and
+// rotation arrows don't show"): the others as they were when the drag began, moved as far as it moved
+static void gmove_apply(const Obj& o) {
+    if (g_grot0.empty()) return;
+    const float dx = o.x - g_grot_c.x, dy = o.y - g_grot_c.y, dz = o.z - g_grot_c.z;
+    for (auto& [k, m0] : g_grot0) {
+        if (k >= (int)E.trk.objects.size()) continue;
+        Obj& m = E.trk.objects[k]; m = m0;
+        obj_xform(m, 0, 0, 0, dx, dz);
+        if (fabsf(dy) > 1e-4f) { m.y = m0.y + dy; m.autop = false; }
+    }
     E.geo_dirty = true; E.dirty = true;
 }
 static void multi_delete() {
@@ -1423,6 +1564,7 @@ static const std::vector<NodeKind>& node_kinds() {
         {"item", {{"picked", "picked up"}}, {{"respawn", "bring back"}}},
         {"potion", {{"picked", "picked up"}}, {{"respawn", "bring back"}}},
         {"sound", {}, {{"play", "play"}, {"stop", "stop"}}},
+        {"effect", {}, {{"start", "start"}, {"stop", "stop"}}},
         {"spin", {{"hit", "spun a racer out"}}, {{"on", "turn on"}, {"off", "turn off"}}},
         {"pit", {{"fell", "a racer fell in"}}, {}},
     };
@@ -1448,6 +1590,7 @@ static std::string node_title_obj(int k) {
     if (o.type == "item") return "Item box " + n;
     if (o.type == "potion") return "Potion " + n;
     if (o.type == "sound") return "Sound " + n + " (" + o.kind + ")";
+    if (o.type == "effect") return "Effect " + n + " (" + (effect_of(o.kind) ? std::string(effect_of(o.kind)->name) : o.kind) + ")";
     return o.type + " " + n;
 }
 // the thing a ref names, for the lists: "Lever 3", "Spin patch 1", "Race"; "(gone)" when deleted
@@ -1504,7 +1647,7 @@ static void nodes_window(float x, float y, float w, float h) {
     const float side = 270;
     const ImVec2 avail = ImGui::GetContentRegionAvail();
     // each box as wide as its words; three columns (things racers do, timers and counters, what they work), 50 apart
-    auto col_of = [](const std::string& t) { return (t == "timer" || t == "counter") ? 1 : (t == "mover" || t == "launch" || t == "boost" || t == "spin" || t == "sound") ? 2 : 0; };
+    auto col_of = [](const std::string& t) { return (t == "timer" || t == "counter") ? 1 : (t == "mover" || t == "launch" || t == "boost" || t == "spin" || t == "sound" || t == "effect") ? 2 : 0; };
     float colW[3] = {0, 0, 0}, colY[3] = {10, 10, 10};
     for (LNode& n : nodes) {
         const NodeKind* nk = node_kind(n.type);
@@ -1998,10 +2141,13 @@ static bool g_hprop_has = false, g_zprop_has = false; static Hazard g_hprop; sta
 static int g_hz_handle = -1; static bool g_hz_handle_z = false; static std::string g_hz_handle_before;
 static bool g_pit_draw = false; static std::vector<std::array<float, 2>> g_pit_pts;   // a custom pit's outline being drawn (world x, z)
 static void frame_of(float yaw, float* ux, float* uz, float* vx, float* vz) { const float a = yaw * 0.01745329f; *ux = cosf(a); *uz = -sinf(a); *vx = sinf(a); *vz = cosf(a); }
+static int g_hzg = 0; static float g_hzg_p0[4], g_hzg_m0[2], g_hzg_dir[2], g_hzg_ppu = 1, g_hzg_t0; static std::string g_hzg_before;   // a zone's / hazard's arrow / ring drag
+static bool g_hz_moved = false; static float g_hz_down[2], g_hz_off[2];   // its dot / inside drag (hz_grab)
 static std::vector<V3> hz_handles(bool zone, int k) {
     std::vector<V3> out; float ux, uz, vx, vz;
     if (zone) {
         const Zone& z = E.trk.zones[k]; frame_of(z.yaw, &ux, &uz, &vx, &vz);
+        if (zone_custom(z)) { for (auto& p : z.outline) out.push_back(V3{z.x + p[0] * ux + p[1] * vx, z.y + 0.3f, z.z + p[0] * uz + p[1] * vz}); return out; }
         for (auto [u, v] : {std::pair<float, float>{z.w, 0}, {-z.w, 0}, {0, z.d}, {0, -z.d}}) out.push_back(V3{z.x + u * ux + v * vx, z.y + 0.3f, z.z + u * uz + v * vz});
         return out;
     }
@@ -2029,6 +2175,7 @@ static void paste_props(Obj& o) {                           // its settings onto
     o = n;
 }
 static void fresh_mover_ids(const std::vector<int>& added) {   // objects just added (copies, a prefab): movers get new ids
+    link_fresh(added);                                      // (and links of their own)
     std::map<int, int> nid;
     for (int k : added) { Obj& o = E.trk.objects[k]; if (!lever_works(o) || o.mid < 0) continue; const int n = next_mover_id(); nid[o.mid] = n; o.mid = n; }
     for (int k : added) { Obj& o = E.trk.objects[k]; if (o.type == "lever" || o.type == "breakable" || o.type == "timer") for (int& id : o.opens) if (nid.count(id)) id = nid[id]; }
@@ -2220,6 +2367,7 @@ static const Mesh* asset_mesh(bool by_source, const std::string& key) {
 // TEMPLATE_MODELS); "" none. real_mesh: that mesh when Real models is on and the cache has it (else its box is drawn)
 static std::string real_model_of(const Obj& o) {
     if (o.type == "breakable") return o.model;
+    if (o.type == "lever") return "AnimSwitchLever";
     if (fixed_creature(o)) return o.kind == "frog" ? "AnimGiantFrog" : "AnimKnightStatue";
     if (o.type == "item" || o.type == "row") return "PickupItem";
     if (o.type == "potion") return "PotionBlue";
@@ -2237,6 +2385,19 @@ static GLuint obj_tex(const Obj& o, const Mesh::Part& pt) {
     if (it == o.retex.end()) return pt.tex;
     const GLuint t = tex_of(look_png(it->second));
     return t ? t : pt.tex;
+}
+// its UVs' stretch for a part with its own texture (the shader's u_uvk: 1 / its "retex_size" - 1; user 2026-12-09: "Texture
+// width, height and chain are not shown on gates, trapdoors, drawbridges, levers, breakables, objects"; trackbuild.retex_size)
+static void obj_uvk(const Obj& o, const Mesh::Part& pt, float k[2]) {
+    k[0] = k[1] = 0;
+    if (o.type == "piece" || o.type == "house" || pt.key.empty() || !o.retex.count(pt.key)) return;
+    k[0] = 1.0f / std::max(0.05f, o.rt_sz[0]) - 1.0f; k[1] = 1.0f / std::max(0.05f, o.rt_sz[1]) - 1.0f;
+}
+// ... and their move / turn (the shader's u_uvmv: "retex_move", uv_move)
+static void obj_uvmv(const Obj& o, const Mesh::Part& pt, float m[3]) {
+    m[0] = m[1] = m[2] = 0;
+    if (o.type == "piece" || o.type == "house" || pt.key.empty() || !o.retex.count(pt.key)) return;
+    m[0] = o.rt_mv[0]; m[1] = o.rt_mv[1]; m[2] = o.rt_mv[2];
 }
 // a png's texture name ("<cache>/tex/<level>/<name>.png" -> name); "" none
 static std::string png_key(const std::string& png) {
@@ -2258,6 +2419,13 @@ static const Mesh* real_mesh(const Obj& o) {
     const std::string n = real_model_of(o);
     return n.empty() ? nullptr : asset_mesh(false, n);
 }
+// a stock mover's game model (Real models; the asset cache poses its parts as its clip's first frame: shut, in the
+// mover's frame - x right, y up, z forward, as mover_point), else null (its box is drawn)
+static const Mesh* mover_mesh(const Obj& o) {
+    static const char* MV[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge"};
+    if (!g_real || o.type != "mover" || !o.file.empty()) return nullptr;
+    return asset_mesh(false, MV[mover_kind_of(o.kind)]);
+}
 // the game model an object is (the Picked window: user 2026-12-08, "Tell objects model name on settings panel"); "" none
 static std::string obj_model_name(const Obj& o) {
     if (o.type == "scenery" || o.type == "plant") {
@@ -2277,9 +2445,10 @@ static bool group_model(const Obj& o, M4& model) {
     if (!m) return false;
     const float yr = o.yaw * 0.01745329f, k = o.scale, c = cosf(yr) * k, sn = sinf(yr) * k;
     model = M4{}; model.m[0] = c; model.m[2] = sn; model.m[5] = k; model.m[8] = -sn; model.m[10] = c;
+    { const float* s3_ = o.s3; for (int q_ = 0; q_ < 3; q_++) { model.m[q_] *= s3_[0]; model.m[4 + q_] *= s3_[1]; model.m[8 + q_] *= s3_[2]; } }
     model.m[12] = o.x; model.m[13] = o.y; model.m[14] = o.z; model.m[15] = 1;
     const float mx = (m->lo[0] + m->hi[0]) / 2, mz = (m->lo[2] + m->hi[2]) / 2;
-    model.m[12] -= model.m[0] * mx + model.m[8] * mz; model.m[14] -= model.m[2] * mx + model.m[10] * mz; model.m[13] -= m->lo[1] * k;
+    model.m[12] -= model.m[0] * mx + model.m[8] * mz; model.m[14] -= model.m[2] * mx + model.m[10] * mz; model.m[13] -= m->lo[1] * k * o.s3[1];
     return true;
 }
 static M4 part_model(const M4& g, const GroupPart& p) {
@@ -2402,9 +2571,29 @@ static void house_faces(const Obj& o, std::map<std::string, std::vector<MVtx>>& 
             face(door ? tex(HOUSE_DOOR) : wn, P(along - w / 2, -0.08f, yb), P(along + w / 2, -0.08f, yb), P(along + w / 2, -0.08f, yb + h), P(along - w / 2, -0.08f, yb + h), puv, false);
         }
 }
-static TexBatch g_houses, g_roads_batch, g_ground_batch, g_fringe_batch, g_paths_batch;
-struct DropDraw { const Mesh* m; M4 model; int obj; };         // (the eye dropper: each game model drawn last frame, its frame, its object or -1)
+static TexBatch g_houses, g_roads_batch, g_ground_batch, g_fringe_batch, g_paths_batch, g_zones_batch;
+struct DropDraw { const Mesh* m; M4 model; int obj; int np = 0; float pl[3][4] = {}; };   // (the eye dropper: each game model drawn last frame, its frame, its object or -1; np planes it was cut by, mesh space)
 static std::vector<DropDraw> g_drop_draws;
+// object k's triangles as its game model was drawn last frame (stock movers: each pass cut by its planes; user 2026-12-09:
+// "Drawbridges have the broken hitbox too when trying to select it with mouse")
+static void drop_tris(int k, std::vector<V3>& out) {
+    for (const DropDraw& D : g_drop_draws) {
+        if (D.obj != k || !D.m) continue;
+        const Mesh& m = *D.m; const float* X = D.model.m;
+        for (size_t i = 0; i + 2 < m.ci.size(); i += 3) {
+            const float* p[3]; bool good = true;
+            for (int q = 0; q < 3 && good; q++) { const size_t vi = m.ci[i + q]; if (vi * 3 + 2 >= m.cp.size()) good = false; else p[q] = &m.cp[vi * 3]; }
+            if (!good) continue;
+            const float c[3] = {(p[0][0] + p[1][0] + p[2][0]) / 3, (p[0][1] + p[1][1] + p[2][1]) / 3, (p[0][2] + p[1][2] + p[2][2]) / 3};
+            bool in = true;
+            for (int q = 0; q < D.np && in; q++) in = D.pl[q][0] * c[0] + D.pl[q][1] * c[1] + D.pl[q][2] * c[2] + D.pl[q][3] >= 0;
+            if (!in) continue;
+            for (int q = 0; q < 3; q++)
+                out.push_back(V3{X[0] * p[q][0] + X[4] * p[q][1] + X[8] * p[q][2] + X[12], X[1] * p[q][0] + X[5] * p[q][1] + X[9] * p[q][2] + X[13], X[2] * p[q][0] + X[6] * p[q][1] + X[10] * p[q][2] + X[14]});
+        }
+    }
+}
+static bool drop_picked(const Obj& o) { return o.type == "mover" && o.file.empty(); }   // (picked by drop_tris)
 static ImGuiID g_drop_id = 0, g_drop_for = 0;                  // (the eye dropper: the texture picker waiting for a click; the one the result is for)
 static std::string g_drop_val; static int g_drop_frame = -100;
 static std::string g_dropat_arg;                               // (tests) --dropat x,y: the eye dropper's pick there printed
@@ -2480,15 +2669,32 @@ static void poll_pieces() {                               // every frame: the mo
         return;
     }
 }
+static void roll_model(M4& M, float deg, float pdeg, const float* lo, const float* hi);
 static void piece_faces(const Obj& o, const PieceTpl& T, std::map<std::string, std::vector<MVtx>>& out) {
     const float yr = o.yaw * 0.01745329f, fx = sinf(yr), fz = cosf(yr), rx = fz, rz = -fx, L = o.pl;
+    if (obj_flippable(o) && (o.roll != 0 || o.pitch != 0)) {   // (tipped / turned over: rigid at its height, turned about its box's
+        M4 m{}; m.m[15] = 1; m.m[0] = rx; m.m[2] = rz; m.m[5] = 1; m.m[8] = fx; m.m[10] = fz;   //  middle as obj_box; trackbuild the same)
+        m.m[12] = o.x; m.m[13] = o.y; m.m[14] = o.z;
+        const float lo[3] = {-o.pw / 2, 0, -L / 2}, hi[3] = {o.pw / 2, std::max(1.0f, o.ph), L / 2};
+        roll_model(m, o.roll, o.pitch, lo, hi);
+        for (auto& [tex, vs] : T.parts) {
+            auto& dst = out[obj_png(o, tex)];
+            for (MVtx v : vs) {
+                const float p[3] = {v.p[0], v.p[1] + 0.03f, v.p[2] - L / 2};
+                for (int q = 0; q < 3; q++) v.p[q] = m.m[q] * p[0] + m.m[4 + q] * p[1] + m.m[8 + q] * p[2] + m.m[12 + q];
+                dst.push_back(v);
+            }
+        }
+        return;
+    }
     std::map<std::pair<long, long>, float> gc;            // (the ground under each spot, once)
+    const float pref = o.rigid ? o.y : obj_height(o.x, o.z);   // (no lower road under its end reached: PIECE_REACH 4)
     for (auto& [tex, vs] : T.parts) {
         auto& dst = out[obj_png(o, tex)];                // (its "retex")
         for (MVtx v : vs) {
             const float wx = o.x + rx * v.p[0] + fx * (v.p[2] - L / 2), wz = o.z + rz * v.p[0] + fz * (v.p[2] - L / 2);
             const std::pair<long, long> k{lroundf(wx * 1000), lroundf(wz * 1000)};
-            auto it = gc.find(k); if (it == gc.end()) it = gc.emplace(k, o.rigid ? o.y : obj_height(wx, wz)).first;
+            auto it = gc.find(k); if (it == gc.end()) { float gy = o.rigid ? o.y : obj_height(wx, wz); if (gy < pref - 4.0f) gy = pref; it = gc.emplace(k, gy).first; }   // (trackroads.piece_ground)
             v.p[0] = wx; v.p[1] += it->second + 0.03f; v.p[2] = wz;
             dst.push_back(v);
         }
@@ -2515,6 +2721,10 @@ static std::vector<TexSlot> obj_tex_slots(const Obj& o) {
         add_mesh(asset_mesh(true, "level:" + o.level + ";atomic:" + std::to_string(o.atomic)), o.level);
         if (const auto* gp = group_parts(o)) for (int i = 0; i < (int)gp->size(); i++) if (!part_hidden(o, i)) add_mesh(part_mesh(o, (*gp)[i]), o.level);
     } else if (o.type == "breakable") add_mesh(asset_mesh(false, o.model), "");
+    else if (o.type == "mover" && o.file.empty()) {      // (the stock model's; user 2026-12-09: "Add texture support to gates,
+        static const char* MM[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge"};   // trapdoors, ...")
+        add_mesh(asset_mesh(false, MM[mover_kind_of(o.kind)]), "");
+    } else if (o.type == "lever") add_mesh(asset_mesh(false, "AnimSwitchLever"), "");
     else if (o.type == "piece") {
         if (const PieceTpl* T = piece_tpl(o)) { for (auto& pt : T->parts) add_png(pt.first); }
         else if (o.pstyle.empty()) {
@@ -3280,17 +3490,66 @@ static bool mark_verified(const std::string& pack) {
 
 // export (full) into <folder>/<id>, or the Test's quick export into test_mods/<id>
 static std::string g_build_out; static bool g_build_is_test = false;
-static std::string g_test_key, g_test_key_pending;      // (the last Test's project as built: the same again -> straight into the game)
+static std::string g_test_key_pending;                  // (the Test being built: its key, written beside the pack when it is done)
+// the Test's "nothing changed" key (2026-12-09, user: "Can the building of the level be made faster so testing is
+// faster? ... even when not changing anything, it takes a while"): the project as exported without what only the
+// editor reads (its camera, the Test's mode and character, the rule cards' places), the port folder, the times and
+// sizes of every file the project names (models, pictures, textures) and of the exporter itself; kept in the pack
+// folder as .editor_key (dot names: the port's pack hash skips them), so it lasts across editor restarts
+static uint64_t fnv64(const std::string& s) { uint64_t h = 1469598103934665603ull; for (unsigned char c : s) { h ^= c; h *= 1099511628211ull; } return h; }
+static std::string file_stamp(const std::string& p) {
+    SDL_PathInfo i; if (!SDL_GetPathInfo(p.c_str(), &i) || i.type != SDL_PATHTYPE_FILE) return "";
+    return std::to_string((long long)i.modify_time) + ":" + std::to_string((long long)i.size);
+}
+static std::string tool_stamp(const std::vector<std::string>& args) {   // the exporter: its program, or its scripts' newest
+    if (args.size() < 3) return file_stamp(args[0]);
+    const std::string d = dir_of(args[2]); Sint64 best = 0; long long n = 0;
+    for (const std::string& sub : {std::string(""), std::string("../devtools/"), std::string("../../shrek_collision_tools/devtools/")}) {
+        std::vector<std::string> names;
+        SDL_EnumerateDirectory((d + sub).c_str(), [](void* u, const char*, const char* f) -> SDL_EnumerationResult {
+            ((std::vector<std::string>*)u)->push_back(f); return SDL_ENUM_CONTINUE; }, &names);
+        for (auto& f : names) if (f.size() > 3 && f.compare(f.size() - 3, 3, ".py") == 0) { SDL_PathInfo i; if (SDL_GetPathInfo((d + sub + f).c_str(), &i)) { best = std::max(best, (Sint64)i.modify_time); n++; } }
+    }
+    return std::to_string((long long)best) + "/" + std::to_string(n);
+}
+static std::string test_key(const Track& full, const std::vector<std::string>& args) {
+    Track k = full; k.cam_on = false; k.test_mode = 0; k.test_char = 0; k.node_pos.clear();
+    const std::string j = track_to_json(k);
+    std::string s = j + "\n" + g_port + "\n" + tool_stamp(args);
+    for (size_t a = j.find('"'); a != std::string::npos; ) {   // (every quoted string that is a file: its time and size)
+        size_t b = a + 1; std::string v;
+        while (b < j.size() && j[b] != '"') { if (j[b] == '\\' && b + 1 < j.size()) b++; v += j[b]; b++; }
+        if (v.size() > 4 && v.size() < 600 && v.find('.') != std::string::npos && (v.find('/') != std::string::npos || v.find('\\') != std::string::npos))
+            if (std::string st = file_stamp(v); !st.empty()) s += "\n" + v + "=" + st;
+        a = b < j.size() ? j.find('"', b + 1) : std::string::npos;
+    }
+    char h[24]; snprintf(h, sizeof h, "%016llx", (unsigned long long)fnv64(s)); return h;
+}
+static std::string read_small(const std::string& p) {
+    std::string s; FILE* f = fopen(p.c_str(), "rb"); if (!f) return s;
+    char b[64]; size_t n = fread(b, 1, sizeof b, f); fclose(f); return std::string(b, n);
+}
 static bool g_placing_spawn = false;                     // (the next click in the 3D view puts the Test's start flag there)
 static int g_placing_target = -1;                        // (the next click in the 3D view puts this launch pad's landing spot there)
 static int g_placing_land = 0;                           //   ... which: 0 its own, -1 a new one, i + 1 lands[i]
 static int g_land_drag = 0;                              // the landing spot being dragged: 0 its own, i + 1 lands[i]
 static void start_game();
-static void start_export(const std::string& folder, bool test) {
-    if (g_build_job.running()) return;
+// Build ahead (2026-12-09, user: "speed up the testing and loading the custom track from editor"): the Test's export is
+// made in the background a second after the last change (ahead_tick; ahead = true: no game after it, nothing on the
+// status line), then the game's pack step (prep_start). Test pressed while it runs for the track as it is now takes
+// it over (the game starts when it is done); for an older state it is stopped and made again.
+static bool g_build_ahead = false;                       // the running build job is a build-ahead
+static std::string g_ahead_key;                          // the track state the last build-ahead was started for (tried once)
+static bool build_busy() { return g_build_job.running() && !g_build_ahead; }
+static void prep_start();
+static bool g_prep_running();
+static void g_prep_stop();
+static void start_export(const std::string& folder, bool test, bool ahead = false) {
+    const bool was_ahead = g_build_job.running() && g_build_ahead;
+    if (g_build_job.running() && !was_ahead) return;
     std::string ver, prob = port_problem(g_port, &ver);
-    if (!prob.empty()) { g_status = "Get game assets first: the exporter builds from your PC port's game files. " + prob; return; }
-    if (E.has_errors()) { g_status = "The track has problems to fix first (hover the Test button to see them)."; return; }
+    if (!prob.empty()) { if (!ahead) g_status = "Get game assets first: the exporter builds from your PC port's game files. " + prob; return; }
+    if (E.has_errors()) { if (!ahead) g_status = "The track has problems to fix first (hover the Test button to see them)."; return; }
     std::string proj = g_exe_dir + "test_project.json";
     Track full = E.trk;                                  // (model files: full paths, the project is written elsewhere)
     for (Obj& o : full.objects) if (o.type == "model" || (o.type == "mover" && !o.file.empty())) o.file = model_full(o.file, E.path);
@@ -3298,9 +3557,28 @@ static void start_export(const std::string& folder, bool test) {
     if (!full.menu_image.empty()) full.menu_image = model_full(full.menu_image, E.path);
     full.spawn_test = test;
     const std::string pj = track_to_json(full);
-    if (test && !g_col.checking && pj + g_port == g_test_key && dir_exists(folder + "/" + pack_folder_name())) { start_game(); return; }   // (nothing changed)
-    g_test_key_pending = test && !g_col.checking ? pj + g_port : "";
-    if (!test) g_test_key.clear();
+    auto args = python_tool("../tools/trackbuild.py", "snc_trackbuild.exe");
+    const std::string key = test && !g_col.checking ? test_key(full, args) : "", keyf = folder + "/" + pack_folder_name() + "/.editor_key";
+    if (was_ahead) {
+        const std::string now_key = test ? (key.empty() ? test_key(full, args) : key) : "";   // (a collision check too: the same build)
+        if (!now_key.empty() && now_key == g_test_key_pending) {  // (the build-ahead is of the track as it is: taken over)
+            if (!ahead) { g_build_ahead = false; g_status = "Building the track for the test ..."; }
+            if (getenv("SNC_TESTKEYLOG")) fprintf(stderr, "testkey: %s is being built ahead%s%c", now_key.c_str(), ahead ? "" : ", taken over", 10);
+            return;
+        }
+        if (getenv("SNC_TESTKEYLOG")) fprintf(stderr, "testkey: the build-ahead of %s stopped (now %s)%c", g_test_key_pending.c_str(), now_key.c_str(), 10);
+        g_build_job.kill(); g_build_ahead = false; g_test_key_pending.clear();   // (of an older state: stopped)
+    }
+    if (ahead && (key.empty() || key == g_ahead_key)) return;   // (already made, or tried and failed, for this state)
+    if (!key.empty() && dir_exists(folder + "/" + pack_folder_name()) && read_small(keyf) == key) {   // (nothing changed: straight in)
+        if (getenv("SNC_TESTKEYLOG")) fprintf(stderr, "testkey: %s same, no export%c", key.c_str(), 10);
+        if (!ahead) start_game(); else g_ahead_key = key;
+        return;
+    }
+    if (ahead) g_ahead_key = key;
+    if (getenv("SNC_TESTKEYLOG")) fprintf(stderr, "testkey: %s (was %s), exporting%c", key.c_str(), read_small(keyf).c_str(), 10);
+    g_test_key_pending = key;
+    remove(keyf.c_str());
     if (!write_text(proj, pj)) { g_status = "Could not write " + proj; return; }
     g_build_out = folder + "/" + pack_folder_name();
     if (test) {                                          // only this track in the test folder
@@ -3310,30 +3588,51 @@ static void start_export(const std::string& folder, bool test) {
             ((std::vector<std::string>*)u)->push_back(f); return SDL_ENUM_CONTINUE; }, &names);
         for (auto& n : names) if (n != ".cache" && n != pack_folder_name() && dir_exists(folder + "/" + n)) remove_tree(folder + "/" + n);
     }
-    auto args = python_tool("../tools/trackbuild.py", "snc_trackbuild.exe");
     args.push_back(proj); args.push_back(g_port + "/game"); args.push_back(g_build_out);
     if (test) args.push_back("--fast");
     remove((g_exe_dir + g_col.file).c_str());            // (the collision view: the .wcol as built, read when it is done)
     args.push_back("--colcheck"); args.push_back(g_exe_dir + g_col.file);
     remove((g_exe_dir + "budget.json").c_str());          // (the budget meter: read when it is done)
     args.push_back("--budget"); args.push_back(g_exe_dir + "budget.json");
+    if (test) { args.push_back("--memo"); args.push_back(g_exe_dir + "test_memo"); }   // (the strips of unchanged meshes kept: rwgeom.strips_keep)
     g_col_rev0 = E.rev; g_col_grev0 = E.ground_rev; g_col_path0 = E.path;
     g_build_is_test = test;
-    g_status = g_build_job.start(args, g_exe_dir + "export_log.txt") ? (g_col.checking ? "Building the track's collision ..." : test ? "Building the track for the test ..." : "Exporting to " + g_build_out + " ...")
-                                                                      : "Could not start the exporter (" + args[0] + ").";
+    if (g_prep_running()) g_prep_stop();                 // (the pack step of the last build-ahead: it reads the folder this writes)
+    const bool started = g_build_job.start(args, g_exe_dir + "export_log.txt");
+    g_build_ahead = ahead && started;
+    if (!ahead) g_status = started ? (g_col.checking ? "Building the track's collision ..." : test ? "Building the track for the test ..." : "Exporting to " + g_build_out + " ...")
+                                   : "Could not start the exporter (" + args[0] + ").";
     if (!g_build_job.running()) g_col.checking = false;
 }
 // Check collision: the quick export into check_mods/ (not the Test's folder), no game; the collision view reads it
 static void start_check() {
-    if (g_build_job.running()) return;
+    if (build_busy()) return;
     g_col.checking = true;
     start_export(g_exe_dir + "check_mods", true);
     if (!g_build_job.running()) g_col.checking = false;
 }
 static bool g_test_warned = false;                       // (the test game's log read: it could not load the track)
+// the game's pack step made ahead (after a build-ahead): the port run with SNC_PACKPREP builds test_mods/.cache as it
+// would at the start of the test, and exits (no window). The test waits for it if it is still running.
+static Job g_prep_job; static bool g_launch_after_prep = false;
+static double g_game_t0 = -100;                          // when the test game was last started (ImGui time)
+static void prep_start() {
+    std::string exe, dol;
+    if (g_game_job.running() || g_prep_job.running() || !port_exe(&exe, &dol)) return;   // (a running test reads that cache)
+    SDL_Environment* env = SDL_CreateEnvironment(true);
+    SDL_SetEnvironmentVariable(env, "SNC_MODS", (g_exe_dir + "test_mods").c_str(), true);
+    SDL_SetEnvironmentVariable(env, "SNC_PACKPREP", "1", true);
+    SDL_SetEnvironmentVariable(env, "SNC_PACKFAST", "1", true);
+    SDL_SetEnvironmentVariable(env, "SNC_MEMCARD", "none", true);
+    g_prep_job.start({exe, dol, "boot", "1"}, g_exe_dir + "test_prep_log.txt", g_port, env);
+    SDL_DestroyEnvironment(env);
+}
+static bool g_prep_running() { return g_prep_job.running(); }
+static void g_prep_stop() { g_prep_job.kill(); g_launch_after_prep = false; }   // (state.txt not written: the game makes the overlay itself)
 static void start_game() {
     std::string exe, dol;
     if (!port_exe(&exe, &dol)) { g_status = "No ShrekSnC.exe in " + g_port; return; }
+    if (g_prep_job.running()) { g_launch_after_prep = true; g_status = "Starting the test ..."; return; }   // (a second at most)
     if (g_game_job.running()) g_game_job.kill();         // (only ever the test this editor started)
     SDL_Environment* env = SDL_CreateEnvironment(true);
     std::string mods = g_exe_dir + "test_mods", qr = level_name(E.trk) + (E.trk.test_mode ? ",tt" : ",race") + ",char=" + std::to_string(E.trk.test_char);
@@ -3351,7 +3650,8 @@ static void start_game() {
     }
     SDL_SetEnvironmentVariable(env, "SNC_MODS", mods.c_str(), true);
     SDL_SetEnvironmentVariable(env, "SNC_QUICKRACE", qr.c_str(), true);
-    SDL_SetEnvironmentVariable(env, "SNC_FASTSTART", "1", true);   // (no waits while it loads, the intro skipped: quickrace.c)
+    SDL_SetEnvironmentVariable(env, "SNC_FASTSTART", g_test_skip_cd ? "2" : "1", true);   // (no waits while it loads, the intro skipped; 2: nor in the countdown: quickrace.c)
+    SDL_SetEnvironmentVariable(env, "SNC_PACKFAST", "1", true);    // (the game's pack step: light compression, packbuild.py)
     SDL_SetEnvironmentVariable(env, "SNC_MEMCARD", "none", true);
     SDL_SetEnvironmentVariable(env, "SNC_WINDOW_TITLE", ("SnC Test - " + E.trk.name).c_str(), true);
     remove((g_exe_dir + "test_report.json").c_str());   // (the checks list's test lap: the game writes it at each lap)
@@ -3359,15 +3659,18 @@ static void start_game() {
     SDL_SetEnvironmentVariable(env, "SNC_TESTREPORT", (g_exe_dir + "test_report.json").c_str(), true);
     g_test_rev0 = g_col_rev0; g_test_grev0 = g_col_grev0; g_test_path0 = g_col_path0;
     bool ok = g_game_job.start({exe, dol, "boot", "100000000000000"}, g_exe_dir + "test_game_log.txt", g_port, env);
+    g_game_t0 = ImGui::GetTime();
     SDL_DestroyEnvironment(env);
     g_status = ok ? "Test started: the game opens in its own window, straight into the race (the pad works there)." : "Could not start " + exe;
 }
 static void poll_build() {
     int code = 0;
+    if (g_prep_job.done(&code) && g_launch_after_prep) { g_launch_after_prep = false; start_game(); }
     if (g_build_job.done(&code)) {
         const bool check = g_col.checking; g_col.checking = false;
-        if (code != 0) { g_status = "Export failed: " + g_build_job.last_lines(1); g_test_key.clear(); return; }
-        if (!g_test_key_pending.empty()) { g_test_key = g_test_key_pending; g_test_key_pending.clear(); }
+        const bool ahead = g_build_ahead; g_build_ahead = false;
+        if (code != 0) { if (!ahead) g_status = "Export failed: " + g_build_job.last_lines(1); g_test_key_pending.clear(); return; }
+        if (!g_test_key_pending.empty()) { write_text(g_build_out + "/.editor_key", g_test_key_pending); g_test_key_pending.clear(); }
         bool col = col_load(g_exe_dir + g_col.file, g_col_rev0, g_col_grev0, g_col_path0);
         budget_load(g_exe_dir + "budget.json", g_col_rev0, g_col_grev0, g_col_path0);
         if (check) {
@@ -3376,7 +3679,7 @@ static void poll_build() {
                                   g_col.broken, g_col.concave, g_col.thin_pairs, g_col.thin_pairs == 1 ? "" : "s");
             g_status = t; g_col.show = true;
         }
-        else if (g_build_is_test) start_game();
+        else if (g_build_is_test) { if (ahead) prep_start(); else start_game(); }
         else {
             const std::vector<VCheck>& vc = verify_checks();
             int npass = 0; for (auto& c : vc) npass += c.state == 1;
@@ -3406,6 +3709,37 @@ static void poll_build() {
 // ---------------------------------------------------------------- road geometry for the view (as the exporter builds it)
 // Real models: the roads' looks (themes.json) textured as trackbuild.apply_looks makes them, from the asset cache
 static std::map<std::string, std::vector<MVtx>> g_road_tex;
+// water / lava drawn with their texture (user 2026-12-09: "Make it so water/lava show their selected texture. Animation
+// doesn't need to play in editor but a preview button of the animation would be useful"): by png, see-through as the
+// game's colour says; each png's flow (texture widths a second, as trackbuild.zone_models: its level's .uvanim "scroll"
+// line - the cache's uvanim.txt - times the zone's speed; a custom texture 0, 0.5) for "Preview flow"
+// (one part for each png and flow: zones with the same texture at other speeds flow at their own - the export gives
+// those a renamed copy of the texture, trackbuild.zone_models; user 2026-12-09: "preview flow only shows the normal
+// animation speed"); g_zone_scroll: each part's flow, in g_zone_tex's order
+static std::vector<std::pair<std::string, std::vector<MVtx>>> g_zone_tex;
+static std::vector<std::array<float, 2>> g_zone_scroll;
+static bool g_zone_flow = false;
+static void zone_scroll(const std::string& lvname, float speed, bool custom, float out[2]) {
+    static std::map<std::string, std::array<float, 2>> by;          // "level:name" and "name", lower case
+    static std::string from;
+    if (from != g_cache) {
+        from = g_cache; by.clear(); std::string t;
+        if (read_text(g_cache + "/uvanim.txt", t))
+            for (const std::string& ln : split(t, '\n')) {
+                const auto f = split(ln, '\t');
+                if (f.size() < 4) continue;
+                std::string a = f[0] + ":" + f[1], b = f[1];
+                for (auto* s : {&a, &b}) for (char& c : *s) c = (char)tolower((unsigned char)c);
+                const std::array<float, 2> v{(float)atof(f[2].c_str()), (float)atof(f[3].c_str())};
+                by.emplace(a, v); if (f[0] == "r04_suburbs") by[b] = v; else by.emplace(b, v);
+            }
+    }
+    std::string a = lvname, b = lvname.substr(lvname.find(':') + 1);
+    for (auto* s : {&a, &b}) for (char& c : *s) c = (char)tolower((unsigned char)c);
+    auto it = by.find(b); if (it == by.end() || by.count(a)) it = by.find(a);
+    if (it == by.end()) it = by.find(b);
+    out[0] = it != by.end() ? it->second[0] * speed : 0.0f; out[1] = it != by.end() ? it->second[1] * speed : custom ? 0.5f * speed : 0.0f;
+}
 static std::vector<V3> g_road_plain;                     // the roads' plain (untextured, solid) triangles as drawn (the Collision tint)
 static const Theme* theme_of(const std::string& key) { for (auto& t : g_themes) if (t.key == key) return &t; return nullptr; }
 static std::string look_png(const std::string& v) {      // "<level>:<name>" -> the cached png; the generated tt_* -> "gen:<name>"
@@ -3414,9 +3748,9 @@ static std::string look_png(const std::string& v) {      // "<level>:<name>" -> 
     std::string pth = g_cache + "/tex/" + v.substr(0, c) + "/" + v.substr(c + 1) + ".png";
     return file_exists(pth) ? pth : "";
 }
-static void quad_uv(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], float su, float sv) {
+static void quad_uv(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], float su, float sv, const float* mv = nullptr) {
     const V3* p[4] = {&a, &b, &c, &d}; MVtx q[4];
-    for (int i = 0; i < 4; i++) q[i] = MVtx{{p[i]->x, p[i]->y, p[i]->z}, {uv[i][0] * su, uv[i][1] * sv}, {200, 200, 200, 255}};
+    for (int i = 0; i < 4; i++) { q[i] = MVtx{{p[i]->x, p[i]->y, p[i]->z}, {uv[i][0] * su, uv[i][1] * sv}, {200, 200, 200, 255}}; uv_move(q[i].uv, mv); }
     v.push_back(q[0]); v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[0]); v.push_back(q[2]); v.push_back(q[3]);
 }
 // the generated circuit textures (devtools/testtrack.textures, the default Suburbs look: tt_road grey with white edges
@@ -3467,6 +3801,10 @@ static const std::vector<CacheTex>& cache_textures() {
 static GLuint tex_of(const std::string& png);
 // a button that shows texture `val` ("<level>:<name>"; empty: `dflt`, the look's) and opens a picker of every game
 // texture (a level, a search, pictures); returns true when it changed
+// (the picker is a window of its own - moved by its title, sized from its corner, a Size slider for the tiles, as
+//  many in a row as fit: user 2026-12-09, "The texture submenu ... is being cut off from the right side. Perhaps a size
+//  slider and make the submenu draggable so you can scale it bigger"; was a popup 6 to a row wider than its box)
+static ImGuiID g_texwin = 0; static float g_tex_ts = 80;
 static bool texture_picker(const char* id, std::string& val, const char* dflt) {
     static char search[64] = ""; static std::string level;
     bool changed = false;
@@ -3480,14 +3818,26 @@ static bool texture_picker(const char* id, std::string& val, const char* dflt) {
     const GLuint t0 = png.empty() ? 0 : tex_of(png);
     if (t0) { ImGui::Image((ImTextureID)(intptr_t)t0, ImVec2(26, 26)); ImGui::SameLine(); }
     const std::string lab = val.empty() ? std::string(dflt) : val.substr(val.find(':') + 1);
-    if (ImGui::Button((lab + "##b").c_str(), ImVec2(val.empty() ? -1 : -34, 26))) ImGui::OpenPopup("pick");
+    const ImGuiID wid = ImGui::GetID("pick");
+    static bool s_auto = getenv("SNC_TEXWIN") != nullptr;   // (tests: the first picker opened)
+    if (ImGui::Button((lab + "##b").c_str(), ImVec2(val.empty() ? -1 : -34, 26)) || (s_auto && ImGui::GetFrameCount() > 5 && !(s_auto = false))) {
+        g_texwin = g_texwin == wid ? 0 : wid;
+        if (g_texwin) {
+            const ImVec2 ds = ImGui::GetIO().DisplaySize, ws(std::min(700.0f, ds.x - 40), std::min(560.0f, ds.y - 80));
+            const ImVec2 mp = ImGui::GetIO().MousePos;
+            ImGui::SetNextWindowPos(ImVec2(std::clamp(mp.x - ws.x - 20, 10.0f, ds.x - ws.x - 10), std::clamp(mp.y - 60, 40.0f, ds.y - ws.y - 10)), ImGuiCond_Always);
+            ImGui::SetNextWindowSize(ws, ImGuiCond_FirstUseEver);
+            ImGui::SetNextWindowFocus();
+        }
+    }
     if (!val.empty()) {
         ImGui::SameLine();
         if (ImGui::Button("x", ImVec2(-1, 26))) { val.clear(); changed = true; }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Back to its look's texture");
     }
     if (g_drop_id == me) ImGui::TextColored(ImVec4(1, 0.85f, 0.3f, 1), "Eye dropper: click in the view (Esc: stop)");
-    if (ImGui::BeginPopup("pick")) {
+    bool win_open = g_texwin == wid;
+    if (win_open && ImGui::Begin("Pick a texture###texpick", &win_open, ImGuiWindowFlags_NoCollapse)) {
         const auto& all = cache_textures();
         std::vector<std::string> levels;
         for (auto& c : all) if (levels.empty() || levels.back() != c.level) levels.push_back(c.level);
@@ -3497,33 +3847,38 @@ static bool texture_picker(const char* id, std::string& val, const char* dflt) {
             for (auto& l : levels) if (ImGui::Selectable(l.c_str(), l == level)) level = l;
             ImGui::EndCombo();
         }
-        ImGui::SameLine(); ImGui::SetNextItemWidth(200); ImGui::InputTextWithHint("##s", "Search (all tracks)...", search, sizeof search);
+        ImGui::SameLine(); ImGui::SetNextItemWidth(180); ImGui::InputTextWithHint("##s", "Search (all tracks)...", search, sizeof search);
+        ImGui::SameLine(); ImGui::SetNextItemWidth(130); ImGui::SliderFloat("##ts", &g_tex_ts, 40, 200, "Size %.0f");
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("How big the textures are shown. Drag the window's corner to make it bigger.");
         ImGui::SameLine();                              // the eye dropper (user 2026-12-08): the texture of what is clicked next in the view
         if (ImGui::Button("Eye dropper", ImVec2(-1, 0))) {
-            g_drop_id = me; g_drop_for = 0; ImGui::CloseCurrentPopup();
+            g_drop_id = me; g_drop_for = 0; win_open = false;
             g_status = "Eye dropper: click a road, the ground or a model in the view to copy its texture (Esc: stop).";
         }
         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copy the texture of what you click next in the view\n(a road, the ground, a path, a model ...). Esc: stop.");
         std::string q = search; std::transform(q.begin(), q.end(), q.begin(), ::tolower);
-        ImGui::BeginChild("g", ImVec2(560, 420), ImGuiChildFlags_Borders);
-        const float TS = 80; int k = 0;
+        ImGui::BeginChild("g", ImVec2(-1, -1), ImGuiChildFlags_Borders);
+        const float TS = g_tex_ts; int k = 0;
+        const ImGuiStyle& gs = ImGui::GetStyle();
+        const int per = std::max(1, (int)((ImGui::GetContentRegionAvail().x + gs.ItemSpacing.x) / (TS + 2 * gs.FramePadding.x + gs.ItemSpacing.x)));
         for (auto& c : all) {
             if (q.empty() ? c.level != level : [&] { std::string n = c.name; std::transform(n.begin(), n.end(), n.begin(), ::tolower); return n.find(q) == std::string::npos; }()) continue;
-            if (k % 6) ImGui::SameLine();
+            if (k % per) ImGui::SameLine();
             k++;
             const std::string key = c.level + ":" + c.name;
             ImGui::PushID(key.c_str());
             const GLuint t = ImGui::IsRectVisible(ImVec2(TS, TS)) ? tex_of(g_cache + "/tex/" + c.level + "/" + c.name + ".png") : 0;
             if (key == val) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.25f, 0.45f, 0.75f, 1));
-            if (ImGui::ImageButton("t", (ImTextureID)(intptr_t)t, ImVec2(TS, TS))) { val = key; changed = true; ImGui::CloseCurrentPopup(); }
+            if (ImGui::ImageButton("t", (ImTextureID)(intptr_t)t, ImVec2(TS, TS))) { val = key; changed = true; win_open = false; }
             if (key == val) ImGui::PopStyleColor();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s\n%s", c.name.c_str(), c.level.c_str());
             ImGui::PopID();
         }
         if (!k) ImGui::TextDisabled(all.empty() ? "No game textures yet: File > Game assets." : "Nothing found.");
         ImGui::EndChild();
-        ImGui::EndPopup();
+        if (ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows) && ImGui::IsKeyPressed(ImGuiKey_Escape)) win_open = false;
     }
+    if (g_texwin == wid) { ImGui::End(); if (!win_open) g_texwin = 0; }
     ImGui::PopID();
     return changed;
 }
@@ -3554,6 +3909,32 @@ static bool tex_size_edit(const char* label, float* sz, bool* link, float lo = 0
     if (ch) { E.geo_dirty = true; E.dirty = true; E.changed(); }
     return ch;
 }
+// a texture moved and turned (uv_move; user 2026-12-09: "Moveable textures, texture rotation. Add these for everything
+// that have the ability to change textures"): Move across / along (parts of a repeat), Turn (degrees); below a size
+static bool g_tm_act = false;                            // (tex_move_edit: a value grabbed this frame)
+static bool tex_move_edit(float* mv, bool undo = true) {
+    bool ch = false;
+    float w[3] = {mv[0], mv[1], mv[2]};                  // (changed on a copy: the undo snapshot is taken before it lands)
+    ImGui::PushID(mv);
+    ImGui::TextDisabled("Move"); ImGui::SameLine(50);
+    if (arrow_field("##tmv", w, 2, 0.005f, "%.2f", 0.05f)) ch = true;
+    bool snap = g_af_activated; const bool hov = g_af_hovered;
+    if (hov) ImGui::SetTooltip("Slide the texture across / along (1 = one whole repeat). Shift on an arrow: finer.");
+    ImGui::TextDisabled("Turn"); ImGui::SameLine(50);
+    if (arrow_field("##trt", &w[2], 1, 0.5f, "%.1f deg", 15.0f)) ch = true;
+    snap |= g_af_activated;
+    if (g_af_hovered) ImGui::SetTooltip("Turn the texture (degrees). Arrows: 15 degrees, Shift: 1.5.");
+    ImGui::PopID();
+    g_tm_act = snap;
+    if (snap && undo) E.snapshot();
+    for (int i = 0; i < 3; i++) mv[i] = w[i];
+    if (ch) {
+        for (int i = 0; i < 2; i++) { mv[i] = fmodf(mv[i], 1.0f); if (fabsf(mv[i]) < 1e-5f) mv[i] = 0; }   // (a whole repeat: as none)
+        mv[2] = wrap180(mv[2]); if (fabsf(mv[2]) < 1e-4f) mv[2] = 0;
+        E.geo_dirty = true; E.dirty = true; if (undo) E.changed();
+    }
+    return ch;
+}
 // a zone's name in the lists: what it does, its look
 static std::string zone_label(int k) {
     const Zone& z = E.trk.zones[k];
@@ -3568,6 +3949,17 @@ static std::string zone_label(int k) {
 // a custom pit's outline drawn: its corners (3 or more) become its shape
 static void pit_draw_done() {
     g_pit_draw = false;
+    if ((E.haz < 0 || E.haz >= (int)E.trk.hazards.size()) && E.zone >= 0 && E.zone < (int)E.trk.zones.size()) {   // (a zone's)
+        if (g_pit_pts.size() < 3) { g_pit_pts.clear(); g_status = "A shape needs 3 corners or more: the zone keeps its own."; return; }
+        E.snapshot(); Zone& z = E.trk.zones[E.zone];
+        float cx = 0, cz = 0; for (auto& p : g_pit_pts) { cx += p[0]; cz += p[1]; } cx /= g_pit_pts.size(); cz /= g_pit_pts.size();
+        float ux, uz, vx, vz; frame_of(z.yaw, &ux, &uz, &vx, &vz);
+        z.x = cx; z.z = cz; z.custom = true; z.outline.clear();
+        for (auto& p : g_pit_pts) { const float dx = p[0] - cx, dz = p[1] - cz; z.outline.push_back({dx * ux + dz * uz, dx * vx + dz * vz}); }
+        zone_fit(z); g_pit_pts.clear(); E.changed();
+        g_status = "The zone has its new shape (" + std::to_string(z.outline.size()) + " corners). Drag its corners to change it.";
+        return;
+    }
     if (E.haz < 0 || E.haz >= (int)E.trk.hazards.size() || g_pit_pts.size() < 3) { g_pit_pts.clear(); g_status = "A shape needs 3 corners or more: the pit keeps its own."; return; }
     E.snapshot(); Hazard& h = E.trk.hazards[E.haz];
     float cx = 0, cz = 0; for (auto& p : g_pit_pts) { cx += p[0]; cz += p[1]; } cx /= g_pit_pts.size(); cz /= g_pit_pts.size();
@@ -3626,6 +4018,10 @@ static std::array<float, 2> ground_uv_size(const std::string& name) {
     auto it = E.trk.ground_tex_size.find(name);
     if (it == E.trk.ground_tex_size.end()) return {12.0f, 12.0f};
     return {12.0f * it->second[0], 12.0f * it->second[1]};
+}
+// ... and moved / turned ("ground_tex_move"; trackworld.TEX_MOVE)
+static const float* ground_uv_move(const std::string& name) {
+    auto it = E.trk.ground_tex_move.find(name); return it == E.trk.ground_tex_move.end() ? nullptr : it->second.data();
 }
 // the ground's faces: plain (no picture: flat colours) and per texture png; fringe: the soft edges (project
 // "ground_soft", trackbuild.ground_edits fringe: the same rule) - over a cell, a see-through copy of it for each
@@ -3801,11 +4197,13 @@ static void ground_geometry(std::vector<MVtx>& plain, std::map<std::string, std:
             if (G.cell_mb(a, b)) continue;                    // (a block: drawn below, as one quad)
             const std::string png = g_real && !g_surf_view && !g_grid_view ? (t.empty() ? gpng : look_png(t)) : "";
             const std::array<float, 2> gsz = ground_uv_size(t.empty() ? own : name_of(t));
+            const float* gmv = ground_uv_move(t.empty() ? own : name_of(t));
             const uint32_t base = g_grid_view ? grid_rgba(GROUND_CELL * std::max(1, G.cell_gk(a, b)), G.cell_gk(a, b) < 2) : g_surf_view ? speed_rgba(cell_speed(ge, G.i0 + a, G.j0 + b, t)) : png.empty() ? (t.empty() ? 0x5E8C3CFFu : ground_tint(t)) : 0xD0D0D0FFu;
             MVtx q[4];
             for (int k = 0; k < 4; k++)
                 q[k] = MVtx{{p[k].x, p[k].y, p[k].z}, {p[k].x / gsz[0], p[k].z / gsz[1]},
                             {(uint8_t)(((base >> 24) & 255) * shk[k]), (uint8_t)(((base >> 16) & 255) * shk[k]), (uint8_t)(((base >> 8) & 255) * shk[k]), 255}};
+            for (int k = 0; k < 4; k++) uv_move(q[k].uv, gmv);
             std::vector<MVtx>& v = png.empty() ? plain : tex[png];
             if (!G.jm.empty() && quad_split13(p)) { v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[3]); v.push_back(q[1]); v.push_back(q[3]); v.push_back(q[0]); }   // (joined, bent in)
             else { v.push_back(q[0]); v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[0]); v.push_back(q[2]); v.push_back(q[3]); }
@@ -3818,6 +4216,7 @@ static void ground_geometry(std::vector<MVtx>& plain, std::map<std::string, std:
         const std::pair<int, int> sc = bsurf[ci(a, b)];
         const std::string png = g_real && !g_surf_view && !g_grid_view ? (t.empty() ? gpng : look_png(t)) : "";
         const std::array<float, 2> gsz = ground_uv_size(t.empty() ? own : name_of(t));
+        const float* gmv = ground_uv_move(t.empty() ? own : name_of(t));
         const uint32_t base = g_grid_view ? grid_rgba(GROUND_CELL * k, true) : g_surf_view ? speed_rgba(cell_speed(ge, G.i0 + sc.first, G.j0 + sc.second, t)) : png.empty() ? (t.empty() ? 0x5E8C3CFFu : ground_tint(t)) : 0xD0D0D0FFu;
         const int cc[4][2] = {{a, b}, {a + k - 1, b}, {a + k - 1, b + k - 1}, {a, b + k - 1}};   // (each corner's cell: its shade there)
         MVtx q[4];
@@ -3825,6 +4224,7 @@ static void ground_geometry(std::vector<MVtx>& plain, std::map<std::string, std:
             const float sh = shade[ci(cc[m][0], cc[m][1]) * 4 + m];
             q[m] = MVtx{{p[m].x, p[m].y, p[m].z}, {p[m].x / gsz[0], p[m].z / gsz[1]},
                         {(uint8_t)(((base >> 24) & 255) * sh), (uint8_t)(((base >> 16) & 255) * sh), (uint8_t)(((base >> 8) & 255) * sh), 255}};
+            uv_move(q[m].uv, gmv);
         }
         std::vector<MVtx>& v = png.empty() ? plain : tex[png];
         v.push_back(q[0]); v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[0]); v.push_back(q[2]); v.push_back(q[3]);
@@ -3868,7 +4268,8 @@ static void ground_geometry(std::vector<MVtx>& plain, std::map<std::string, std:
                 const std::array<float, 2> osz = ground_uv_size(ov.first);
                 MVtx q[4];
                 for (int k = 0; k < 4; k++)
-                    q[k] = MVtx{{p[k].x, p[k].y + 0.03f, p[k].z}, {p[k].x / osz[0], p[k].z / osz[1]}, {(uint8_t)(0xD0 * sh[k]), (uint8_t)(0xD0 * sh[k]), (uint8_t)(0xD0 * sh[k]), (uint8_t)(255 * al[k])}};
+                {   q[k] = MVtx{{p[k].x, p[k].y + 0.03f, p[k].z}, {p[k].x / osz[0], p[k].z / osz[1]}, {(uint8_t)(0xD0 * sh[k]), (uint8_t)(0xD0 * sh[k]), (uint8_t)(0xD0 * sh[k]), (uint8_t)(255 * al[k])}};
+                    uv_move(q[k].uv, ground_uv_move(ov.first)); }
                 std::vector<MVtx>& v = L.second;
                 if (!G.jm.empty() && quad_split13(p)) { v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[3]); v.push_back(q[1]); v.push_back(q[3]); v.push_back(q[0]); }
                 else { v.push_back(q[0]); v.push_back(q[1]); v.push_back(q[2]); v.push_back(q[0]); v.push_back(q[2]); v.push_back(q[3]); }
@@ -4065,6 +4466,8 @@ static void roll_model(M4& M, float deg, float pdeg, const float* lo, const floa
 // (road_geometry keeps them, per object) or, drawn with a mesh in the 3D pass, a box round the mesh (obj_box)
 static std::vector<V3> g_pick_tris;
 static std::vector<std::pair<int, int>> g_pick_rng;        // per object: its triangles' range in g_pick_tris
+static std::vector<V3> g_pick_extra;                         // (an object's triangles drawn in a texture batch: picked too)
+static std::map<int, std::array<std::vector<V3>, 4>> g_pface;  // a plain piece's faces as drawn (0 top, 1 left, 2 right, 3 end): face_list
 static bool obj_floor_ok(const Obj& o) {                    // karts collide with it (its triangles are driven on / hit)
     if (obj_group(o) > 1 || o.type == "plant" || o.type == "breakable") return false;
     if (o.type == "scenery") return o.collide;
@@ -4165,12 +4568,34 @@ static V3 shape_world(const Obj& o, const V3& p) {
     const float a = o.yaw * 0.01745329f, fx = sinf(a), fz = cosf(a), rx = fz, rz = -fx;
     return V3{o.x + rx * q.x + fx * q.z, o.y + shape_lift(o) + q.y, o.z + rz * q.x + fz * q.z};
 }
+// a size of a shape changed in the panel: its base (the middle of its own bottom) kept where it was, so a tipped or
+// turned-over shape grows out of its base along its own axes instead of round its middle (user 2026-12-10: "Changing
+// the height in the settings panel misaligns the Position arrows and for some reason moves the object up")
+static void shape_keep_base(Obj& o, const Obj& before) {
+    if (before.roll == 0 && before.pitch == 0 && o.roll == 0 && o.pitch == 0) return;   // (upright: its bottom stays at y)
+    const V3 b0 = shape_world(before, V3{0, 0, 0}), b1 = shape_world(o, V3{0, 0, 0});
+    o.x += b0.x - b1.x; o.y += b0.y - b1.y; o.z += b0.z - b1.z;
+}
+// where the picked object's arrows and middle dot sit: its foot (x, y, z); a tipped or turned-over shape: the middle of
+// its drawn box (its x, y, z is the foot of its upright box, off the drawn one; the lowest point was on a size handle:
+// user 2026-12-10, "missing a scale handler on one of its sides")
+static V3 giz_foot(const Obj& o) {
+    if (o.type != "shape" || (o.roll == 0 && o.pitch == 0)) return V3{o.x, o.y, o.z};
+    const V3 m = shape_world(o, V3{0, o.ph / 2, 0});
+    return V3{m.x, m.y - 0.5f, m.z};                     // (drawn 0.5 up)
+}
 static void shape_faces(const Obj& o, std::map<std::string, std::vector<MVtx>>& out) {   // (the 3D view: its texture, lit by a sun)
-    auto& dst = out[look_png(o.stex.empty() ? std::string(SHAPE_TEX) : o.stex)];   // (not in the asset cache: "" - its colour only)
+    const std::string own = o.stex.empty() ? std::string(SHAPE_TEX) : o.stex;
     const float sl = sqrtf(0.35f * 0.35f + 0.85f * 0.85f + 0.4f * 0.4f), sun[3] = {0.35f / sl, 0.85f / sl, 0.4f / sl};
     std::vector<std::array<float, 2>> uv;
+    int fi = -1;
     for (const auto& P : shape_polys(o)) {
-        shape_uv(P, std::max(0.5f, o.stile), std::max(0.5f, o.stile_ln ? o.stile : o.stile_v), uv);
+        auto ft = o.sface.find(++fi);                   // (a face's own texture: "face_tex"; its own size and move: "face_tile", "face_move")
+        auto& dst = out[look_png(ft != o.sface.end() ? ft->second : own)];   // (not in the asset cache: "" - its colour only)
+        const auto fs = o.sftile.find(fi); const auto fm = o.sfmv.find(fi);
+        if (fs != o.sftile.end()) shape_uv(P, std::max(0.5f, fs->second[0]), std::max(0.5f, fs->second[1]), uv);
+        else shape_uv(P, std::max(0.5f, o.stile), std::max(0.5f, o.stile_ln ? o.stile : o.stile_v), uv);
+        for (auto& t : uv) uv_move(t.data(), fm != o.sfmv.end() ? fm->second.data() : o.st_mv);
         std::vector<V3> w; for (auto& q : P) w.push_back(shape_world(o, q));
         const V3 n = newell3(w);
         const float k = 0.5f + 0.5f * std::max(0.0f, n.x * sun[0] + n.y * sun[1] + n.z * sun[2]);
@@ -4180,6 +4605,304 @@ static void shape_faces(const Obj& o, std::map<std::string, std::vector<MVtx>>& 
     }
 }
 static TexBatch g_shapes;
+// an object's faces to pick one of (user 2026-12-09: "Ability to select a face of an object and change that texture
+// only"): {key, its triangles in the world} - a basic shape's each face ("#<n>"), a game model's parts by texture (the
+// game draws a model a texture at a time: its "retex" key), a themed piece's the same
+static bool g_face_on = false; static int g_face_obj = -1, g_face_for = -1; static std::string g_face_key; static bool g_face_scroll = false;
+static std::vector<std::pair<std::string, std::vector<V3>>> face_list(int k) {
+    std::vector<std::pair<std::string, std::vector<V3>>> out;
+    if (k < 0 || k >= (int)E.trk.objects.size()) return out;
+    const Obj& o = E.trk.objects[k];
+    if (o.type == "shape") {
+        int i = 0;
+        for (const auto& P : shape_polys(o)) {
+            std::vector<V3> w; for (auto& q : P) w.push_back(shape_world(o, q));
+            std::vector<V3> t; for (size_t j = 1; j + 1 < w.size(); j++) { t.push_back(w[0]); t.push_back(w[j]); t.push_back(w[j + 1]); }
+            out.push_back({"#" + std::to_string(i++), t});
+        }
+        return out;
+    }
+    if (o.type == "piece" && !piece_tpl(o)) {             // (a plain piece: its top, sides and end)
+        static const char* const NM[4] = {"#0", "#1", "#2", "#3"};
+        if (auto it = g_pface.find(k); it != g_pface.end()) for (int f = 0; f < 4; f++) if (!it->second[f].empty()) out.push_back({NM[f], it->second[f]});
+        return out;
+    }
+    if (o.type == "piece") {
+        if (const PieceTpl* T = piece_tpl(o)) {
+            Obj c = o; c.retex.clear(); std::map<std::string, std::vector<MVtx>> pf; piece_faces(c, *T, pf);
+            for (auto& [png, vs] : pf) { std::vector<V3> t; for (auto& v : vs) t.push_back(V3{v.p[0], v.p[1], v.p[2]}); out.push_back({png_key(png), t}); }
+        }
+        return out;
+    }
+    std::map<std::string, size_t> at;
+    for (const DropDraw& D : g_drop_draws) {
+        if (D.obj != k || !D.m) continue;
+        const Mesh& m = *D.m; const float* X = D.model.m;
+        for (const Mesh::Part& pt : m.parts) {
+            if (pt.key.empty()) continue;
+            auto it = at.find(pt.key); if (it == at.end()) { it = at.emplace(pt.key, out.size()).first; out.push_back({pt.key, {}}); }
+            auto& t = out[it->second].second;
+            for (uint32_t i = pt.first; i + 2 < pt.first + pt.count && i + 2 < m.ci.size(); i += 3)
+                for (int q = 0; q < 3; q++) {
+                    const size_t vi = m.ci[i + q]; if (vi * 3 + 2 >= m.cp.size()) continue;
+                    const float* p = &m.cp[vi * 3];
+                    t.push_back(V3{X[0] * p[0] + X[4] * p[1] + X[8] * p[2] + X[12], X[1] * p[0] + X[5] * p[1] + X[9] * p[2] + X[13], X[2] * p[0] + X[6] * p[1] + X[10] * p[2] + X[14]});
+                }
+        }
+    }
+    return out;
+}
+static bool face_pickable(const Obj& o) {
+    return o.type == "shape" || o.type == "scenery" || o.type == "breakable" || o.type == "lever" || (o.type == "mover" && o.file.empty()) ||
+           (o.type == "piece" && (piece_tpl(o) != nullptr || piece_kind_of(o.kind) != PIECE_LOOP));
+}
+// one face's own look (a shape's, a plain piece's): its texture, size and Move / Turn, from the whole one's until
+// changed; Copy / Paste carry a face's look to another face (user 2026-12-10, "Copy button for copying a texture to
+// another face"); "As the whole ..." drops it
+static struct FaceClip { bool on = false; std::string tex; bool tile_on = false, mv_on = false; std::array<float, 2> tile{}; std::array<float, 3> mv{}; } g_face_clip;
+static void face_look_ui(Obj& o, int fi, const char* dflt, const float dsz[2], const float* dmv, float lo, float hi, bool units, const char* whole) {
+    const char* const NAMES[4] = {"Top", "Left side", "Right side", "End"};
+    if (o.type == "piece" && fi >= 0 && fi < 4) ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "%s", NAMES[fi]);
+    else ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "Face %d", fi + 1);
+    ImGui::SameLine(); ImGui::TextDisabled("(click another face to switch)");
+    {   std::string v = o.sface.count(fi) ? o.sface[fi] : std::string();
+        if (texture_picker("shface", v, dflt)) { E.snapshot(); if (v.empty()) o.sface.erase(fi); else o.sface[fi] = v; E.changed(); } }
+    {   const auto it = o.sftile.find(fi);                    // (its own size: from the whole one's until changed)
+        float sz[2] = {it != o.sftile.end() ? it->second[0] : dsz[0], it != o.sftile.end() ? it->second[1] : dsz[1]};
+        static bool link = true; static int link_for = -1, link_obj = -1;
+        if (link_for != fi || link_obj != E.obj) { link_for = fi; link_obj = E.obj; link = sz[0] == sz[1]; }
+        if (tex_size_edit("Texture size", sz, &link, lo, hi, units)) {
+            if (link) sz[1] = sz[0];
+            o.sftile[fi] = {std::clamp(sz[0], lo, hi), std::clamp(sz[1], lo, hi)}; E.changed(); } }
+    {   static float mv[3];                                   // (its own Move / Turn: from the whole one's until changed)
+        const auto it = o.sfmv.find(fi); const float* src = it != o.sfmv.end() ? it->second.data() : dmv;
+        mv[0] = src[0]; mv[1] = src[1]; mv[2] = src[2];
+        if (tex_move_edit(mv)) { o.sfmv[fi] = {mv[0], mv[1], mv[2]}; E.changed(); } }
+    const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+    if (ImGui::Button("Copy its look", ImVec2(bw, 0))) {
+        g_face_clip.on = true; g_face_clip.tex = o.sface.count(fi) ? o.sface[fi] : std::string();
+        g_face_clip.tile_on = o.sftile.count(fi) != 0; if (g_face_clip.tile_on) g_face_clip.tile = o.sftile[fi];
+        g_face_clip.mv_on = o.sfmv.count(fi) != 0; if (g_face_clip.mv_on) g_face_clip.mv = o.sfmv[fi];
+        g_status = "Look copied: click another face and Paste it.";
+    }
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies this face's texture, size and move / turn.");
+    ImGui::SameLine(); ImGui::BeginDisabled(!g_face_clip.on);
+    if (ImGui::Button("Paste the look", ImVec2(-1, 0))) {
+        E.snapshot();
+        if (g_face_clip.tex.empty()) o.sface.erase(fi); else o.sface[fi] = g_face_clip.tex;
+        if (g_face_clip.tile_on) o.sftile[fi] = {std::clamp(g_face_clip.tile[0], lo, hi), std::clamp(g_face_clip.tile[1], lo, hi)}; else o.sftile.erase(fi);
+        if (g_face_clip.mv_on) o.sfmv[fi] = g_face_clip.mv; else o.sfmv.erase(fi);
+        E.changed(); g_status = "Look pasted.";
+    }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("This face takes the copied look (Copy its look on another face first).");
+    const bool has = o.sface.count(fi) || o.sfmv.count(fi) || o.sftile.count(fi);
+    ImGui::BeginDisabled(!has);
+    if (ImGui::Button(whole, ImVec2(-1, 0))) { E.snapshot(); o.sface.erase(fi); o.sfmv.erase(fi); o.sftile.erase(fi); E.changed(); }
+    ImGui::EndDisabled();
+    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("This face takes the whole one's texture, size and move again.");
+}
+static bool face_own(const Obj& o) { return o.type == "shape" || (o.type == "piece" && !piece_tpl(o)); }   // (faces with a look of their own)
+static void face_button(const Obj& o) {                  // "Pick a face in the view" (on until a face is picked, Esc or another object)
+    if (!face_pickable(o)) return;
+    const bool on = g_face_on && g_face_for == E.obj;
+    if (on) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.55f, 0.15f, 1));
+    if (ImGui::Button(on ? "Click a face of it in the view (Esc: stop)" : "Pick a face in the view", ImVec2(-1, 0))) { g_face_on = !on; g_face_for = E.obj; }
+    if (on) ImGui::PopStyleColor();
+    if (ImGui::IsItemHovered()) ImGui::SetTooltip(o.type == "shape" ? "Click one face of the shape to give it a texture of its own." :
+                                                  "Click a part of the model: its texture is picked below.\n(A game model is drawn a texture at a time: every face with that texture changes.)");
+}
+// a basic shape's size handles (2026-12-09, user: "Make rectangle shapes draggable from the sides to expand the height,
+// length and width. Same for other shapes"): its sides (0 +across, 1 -across, 2 +along, 3 -along) and its top (4);
+// dragged, the side follows the mouse and the far one stays. *axis: out of the shape there (world, length 1)
+static int g_shp_handle = -1; static std::string g_shp_before; static float g_shp_m0[2]; static Obj g_shp_o0;
+static int shape_handles_n(const Obj& o) { return o.roll != 0 || o.pitch != 0 ? 6 : 5; }   // (tipped / turned over: its bottom too, a side now)
+static V3 shape_handle(const Obj& o, int q, V3* axis) {
+    static const float L[6][3] = {{0.5f, 0.5f, 0}, {-0.5f, 0.5f, 0}, {0, 0.5f, 0.5f}, {0, 0.5f, -0.5f}, {0, 1, 0}, {0, 0, 0}};   // (5: its bottom, shape_handles_n)
+    const V3 w = shape_world(o, V3{L[q][0] * o.pw, L[q][1] * o.ph, L[q][2] * o.pl}), m = shape_world(o, V3{0, o.ph / 2, 0});
+    if (axis) { V3 d{w.x - m.x, w.y - m.y, w.z - m.z}; const float l = std::max(1e-4f, sqrtf(d.x * d.x + d.y * d.y + d.z * d.z)); *axis = V3{d.x / l, d.y / l, d.z / l}; }
+    return w;
+}
+// a size handle's half size on screen: smaller as the object is (far away: user 2026-12-09, "Make the scaling white box
+// visual ... appear smaller when far away. Currently they go over each other and cover the "+" icon"): a third of its
+// way to the middle dot, 2..5 pixels; one within 11 pixels of the dot is not shown or grabbed (the dot moves it)
+static float handle_px(const ImVec2& sp, const ImVec2& mid) { return std::clamp(0.3f * hypotf(sp.x - mid.x, sp.y - mid.y), 2.0f, 5.0f); }
+static bool handle_hidden(const ImVec2& sp, const ImVec2& mid) { return hypotf(sp.x - mid.x, sp.y - mid.y) < 11.0f; }
+// resize handles on the other objects (2026-12-09, user: "Add the same kind of drag resizing that zones have to ramps,
+// kickers, houses, bridges, text signs, pictures. Same for objects but they keep proportions"): on the faces of its turned
+// box - 0 +across, 1 -across, 2 +along, 3 -along, 4 top. Pieces, houses and signs change their sizes (the far side
+// stays; the top: its bottom stays); objects with a Size grow in proportion (the far side stays). The game's collision
+// is made from the same sizes.
+static bool obj_box(const Obj& o, V3 c[8]);
+static int g_rs_handle = -1; static std::string g_rs_before; static float g_rs_m0[2]; static Obj g_rs_o0; static V3 g_rs_c8[8];
+static bool rs_scale_range(const Obj& o, float* lo, float* hi) {
+    if (obj_sizable(o)) { *lo = o.type == "breakable" ? 0.1f : (o.type == "knight" || o.type == "creature") ? 0.25f : 0.2f;
+                          *hi = (o.type == "knight" || o.type == "creature") ? 4.0f : 5.0f; return true; }
+    if (o.type == "scenery") { *lo = 0.1f; *hi = 4.0f; return true; }
+    if (o.type == "plant") { *lo = 0.3f; *hi = 3.0f; return true; }
+    if (o.type == "model" || (o.type == "mover" && !o.file.empty())) { *lo = 0.05f; *hi = 20.0f; return true; }
+    return false;
+}
+static int rs_kind(const Obj& o) {                       // 1: its sizes, 2: its Size (in proportion), 0: none
+    if (o.type == "piece" || o.type == "house" || o.type == "sign") return 1;
+    float a, b; return rs_scale_range(o, &a, &b) ? 2 : 0;
+}
+static bool rs_box(const Obj& o, V3 c[8]) {
+    if (o.type == "piece" && !obj_box(o, c)) {           // (a plain piece: its sizes, turned by its facing)
+        const float yr = o.yaw * 0.01745329f, fx = sinf(yr), fz = cosf(yr), lx = fz, lz = -fx;
+        for (int k = 0; k < 8; k++) {
+            const float a = (k & 1) ? o.pw / 2 : -o.pw / 2, b = (k & 2) ? std::max(1.0f, o.ph) : 0.0f, d = (k & 4) ? o.pl / 2 : -o.pl / 2;
+            c[k] = V3{o.x + a * lx + d * fx, o.y + b, o.z + a * lz + d * fz};
+        }
+        return true;
+    }
+    return obj_box(o, c);
+}
+static const int RS_FACE[5][2] = {{0, 1}, {0, 0}, {2, 1}, {2, 0}, {1, 1}};   // (bit, set) of the corners on handle q's face
+static V3 rs_face(const V3 c[8], int q) {
+    V3 s{0, 0, 0}; const int b = 1 << RS_FACE[q][0];
+    for (int k = 0; k < 8; k++) if (((k & b) != 0) == (RS_FACE[q][1] != 0)) { s.x += c[k].x / 4; s.y += c[k].y / 4; s.z += c[k].z / 4; }
+    return s;
+}
+static V3 rs_face_opp(const V3 c[8], int q) { static const int OPP[5] = {1, 0, 3, 2, -1}; if (OPP[q] >= 0) return rs_face(c, OPP[q]);
+    V3 s{0, 0, 0}; for (int k = 0; k < 8; k++) if (!(k & 2)) { s.x += c[k].x / 4; s.y += c[k].y / 4; s.z += c[k].z / 4; } return s; }
+// a repeat's step: across / along its turned box (its size that way and the gap), the way rep_dir says
+static bool rep_ok(const Obj& o) { return o.type != "finish" && o.type != "checkpoint" && o.type != "start" && !o.rep_copy; }
+static bool rep_step_of(const Obj& o, float st[3]) {
+    V3 c8[8]; if (!rs_box(o, c8)) return false;
+    const int q = std::clamp(o.rep_dir, 0, 3);
+    const V3 f = rs_face(c8, q), b = rs_face(c8, q ^ 1);
+    V3 A{f.x - b.x, f.y - b.y, f.z - b.z}; const float ext = sqrtf(A.x * A.x + A.y * A.y + A.z * A.z);
+    if (ext < 1e-3f) return false;
+    const float l = std::max(0.05f, ext + o.rep_gap) / ext;
+    st[0] = A.x * l; st[1] = A.y * l; st[2] = A.z * l;
+    return true;
+}
+// the copies shown: made again (after every object) when an object's repeat or place changed; a copy picked means its
+// object (rep_parent)
+static std::string g_rep_sig;
+static void rep_sync() {
+    std::string sig;
+    for (Obj& o : E.trk.objects) {
+        if (o.rep_copy || !o.rep_on || !rep_ok(o)) continue;
+        float st[3]; if (rep_step_of(o, st)) for (int i = 0; i < 3; i++) o.rep_step[i] = roundf(st[i] * 1e4f) / 1e4f;
+        o.rep_at.clear();
+        if (o.rep_bend == 0 && o.rep_off[0] == 0 && o.rep_off[1] == 0) continue;
+        // (each copy: the step - shifted across / up by rep_off - turned by the bend so far, half a bend each side of
+        //  a copy: an arc; the copy itself turned by i bends; obj_xform's way of turning, so its facing follows)
+        const float sl = std::max(1e-4f, hypotf(o.rep_step[0], o.rep_step[2]));
+        const float ax = o.rep_step[2] / sl, az = -o.rep_step[0] / sl;   // (across the step, flat)
+        const float s0[3] = {o.rep_step[0] + ax * o.rep_off[0], o.rep_step[1] + o.rep_off[1], o.rep_step[2] + az * o.rep_off[0]};
+        float p[3] = {0, 0, 0};
+        for (int i = 1; i < std::clamp(o.rep_n, 1, 200); i++) {
+            Obj t; t.type = ""; t.x = s0[0]; t.z = s0[2]; obj_xform(t, 0, 0, o.rep_bend * (i - 0.5f), 0, 0);
+            p[0] += t.x; p[1] += s0[1]; p[2] += t.z;
+            Obj c = o; obj_xform(c, c.x, c.z, o.rep_bend * i, 0, 0);
+            o.rep_at.push_back({roundf(p[0] * 1e4f) / 1e4f, roundf(p[1] * 1e4f) / 1e4f, roundf(p[2] * 1e4f) / 1e4f, wrap180(c.yaw - o.yaw)});
+        }
+    }
+    {   size_t n = 0; for (const Obj& o : E.trk.objects) if (!o.rep_copy) n++;
+        Track t; t.objects.reserve(n); for (const Obj& o : E.trk.objects) if (!o.rep_copy && o.rep_on) t.objects.push_back(o);
+        sig = track_to_json(t, false) + "#" + std::to_string(n); }
+    bool have = false, want = false;
+    for (const Obj& o : E.trk.objects) { have |= o.rep_copy; want |= !o.rep_copy && o.rep_on && o.rep_n > 1 && rep_ok(o); }
+    if (sig == g_rep_sig && have == want) return;
+    g_rep_sig = sig;
+    if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && E.trk.objects[E.obj].rep_copy) E.obj = E.trk.objects[E.obj].rep_parent;
+    {   // (objects added after the copies - a new one placed - move down as the copies go: the picked one and the group
+        //  follow; user 2026-12-10, "Adding a new object from the game models list, selects the previous selected object")
+        std::vector<int> to(E.trk.objects.size(), -1); int n = 0;
+        for (int k = 0; k < (int)E.trk.objects.size(); k++) if (!E.trk.objects[k].rep_copy) to[k] = n++;
+        if (E.obj >= 0 && E.obj < (int)to.size()) E.obj = to[E.obj];
+        for (int& k : g_multi) k = k >= 0 && k < (int)to.size() ? to[k] : -1;
+        g_multi.erase(std::remove(g_multi.begin(), g_multi.end(), -1), g_multi.end());
+    }
+    E.trk.objects.erase(std::remove_if(E.trk.objects.begin(), E.trk.objects.end(), [](const Obj& o) { return o.rep_copy; }), E.trk.objects.end());
+    const int n0 = (int)E.trk.objects.size();
+    for (int k = 0; k < n0; k++) {
+        const Obj o = E.trk.objects[k];
+        if (!o.rep_on || o.rep_n <= 1 || !rep_ok(o)) continue;
+        for (int i = 1; i < o.rep_n; i++) {
+            Obj c = o; c.rep_copy = true; c.rep_parent = k; c.rep_n = 1; c.mid = -1; c.rep_at.clear();
+            const bool at = i - 1 < (int)o.rep_at.size();
+            const float dx = at ? o.rep_at[i - 1][0] : o.rep_step[0] * i, dy = at ? o.rep_at[i - 1][1] : o.rep_step[1] * i, dz = at ? o.rep_at[i - 1][2] : o.rep_step[2] * i;
+            if (at && o.rep_bend != 0) obj_xform(c, c.x, c.z, o.rep_bend * i, 0, 0);   // (its turn, about its own place)
+            c.x += dx; c.y += dy; c.z += dz;
+            if (c.type == "launch" || c.type == "sound") { c.tx += dx; c.tz += dz; }
+            for (auto& L : c.lands) { L[0] += dx; L[2] += dz; }
+            for (auto& pt : c.path) { pt.first += dx; pt.second += dz; }
+            E.trk.objects.push_back(c);
+        }
+    }
+    g_multi.erase(std::remove_if(g_multi.begin(), g_multi.end(), [&](int k) { return k >= n0; }), g_multi.end());
+    E.geo_dirty = true;
+}
+static bool rs_handles_on(int tool) {
+    if (!obj_tool(tool) || E.obj < 0 || E.obj >= (int)E.trk.objects.size() || g_multi.size() >= 2 || !E.placing_obj.empty()) return false;
+    const Obj& o = E.trk.objects[E.obj]; return o.rep_on ? rep_ok(o) : o.type != "shape" && rs_kind(o) != 0;
+}
+// the handle dragged t units out (along its face's way at the start): the object's new sizes and place
+static void rs_apply(Obj& o, float t) {
+    const Obj& o0 = g_rs_o0; const int q = g_rs_handle;
+    if (o0.rep_on) {                                     // (repeat mode: a side handle adds or takes copies the way it is
+        if (q >= 4) return;                              //  dragged; the copies show at once: user 2026-12-09)
+        Obj t1 = o0; t1.rep_dir = q; float st[3];
+        if (!rep_step_of(t1, st)) return;
+        const float sl = std::max(0.05f, sqrtf(st[0] * st[0] + st[1] * st[1] + st[2] * st[2]));
+        const int had = o0.rep_n - 1, same = o0.rep_dir == q ? had : o0.rep_dir == (q ^ 1) ? -had : 0;   // (copies that way now)
+        const int want = std::clamp(same + (int)lroundf(t / sl), -199, 199);
+        o = o0;
+        if (want > 0) { o.rep_dir = q; o.rep_n = 1 + want; }
+        else if (want < 0) { o.rep_dir = q ^ 1; o.rep_n = 1 - want; }
+        else o.rep_n = 1;                                // (none: repeat mode stays on)
+        return;
+    }
+    const V3 f = rs_face(g_rs_c8, q), b = rs_face_opp(g_rs_c8, q);
+    V3 A{f.x - b.x, f.y - b.y, f.z - b.z}; const float ext = std::max(0.01f, sqrtf(A.x * A.x + A.y * A.y + A.z * A.z));
+    A = V3{A.x / ext, A.y / ext, A.z / ext};
+    const float gs = g_snap_grid && !snap_free() ? GRID_SIZES[g_grid_i] : 0.0f;   // (Snap on: grid steps; Shift: free)
+    if (gs > 0) t = std::round(t / gs) * gs;
+    o = o0;
+    float dt = t;
+    if (rs_kind(o0) == 2 && (o0.type == "scenery" || o0.type == "model") && snap_free()) {   // (Shift: that way only; the key as SDL
+        // has it - ImGui's KeyShift missed it while the 3D view held the mouse: user 2026-12-10, "Shift dragging isn't stretching objects")
+        const int ax = q < 2 ? 0 : q < 4 ? 2 : 1;
+        o.s3[ax] = std::clamp(o0.s3[ax] * (ext + t) / ext, 0.05f, 20.0f);
+        dt = ext * (o.s3[ax] / std::max(1e-4f, o0.s3[ax]) - 1);
+        if (q < 4) { o.x += A.x * dt / 2; o.z += A.z * dt / 2; o.y += A.y * dt / 2; }
+        return;
+    }
+    if (rs_kind(o0) == 2) {                              // (in proportion: the far side stays)
+        float lo, hi; rs_scale_range(o0, &lo, &hi);
+        o.scale = std::clamp(o0.scale * (ext + t) / ext, lo, hi);
+        const float k = o.scale / std::max(1e-4f, o0.scale);
+        V3 m0{0, 0, 0}; for (auto& p : g_rs_c8) { m0.x += p.x / 8; m0.y += p.y / 8; m0.z += p.z / 8; }
+        dt = ext * (k - 1);
+        const V3 d0{m0.x - o0.x, m0.y - o0.y, m0.z - o0.z};
+        o.x = m0.x + A.x * dt / 2 - d0.x * k; o.z = m0.z + A.z * dt / 2 - d0.z * k;   // (its bottom stays where it was)
+        return;
+    }
+    const int ax = q < 2 ? 0 : q < 4 ? 2 : 1;            // (its across, along or up size)
+    if (o.type == "piece") {
+        const int pk = piece_kind_of(o.kind); const int li = ax == 0 ? 0 : ax == 2 ? 1 : 2;
+        float* v = ax == 0 ? &o.pw : ax == 2 ? &o.pl : &o.ph; const float was = *v;
+        *v = std::clamp(was + t, piece_limit(pk, li)[0], piece_limit(pk, li)[1]);
+        if (pk == PIECE_LOOP) { if (ax == 1) o.pl = o.ph; else if (ax == 2) o.ph = o.pl; }
+        dt = *v - was;
+    } else if (o.type == "house") {
+        if (ax == 0) { const float w = std::max(6.0f, o0.hw); o.hw = std::clamp(w + t, 6.0f, 80.0f); dt = o.hw - w; }
+        else if (ax == 2) { const float d = std::max(6.0f, o0.hd); o.hd = std::clamp(d + t, 6.0f, 80.0f); dt = o.hd - d; }
+        else { const int f0 = std::clamp(o0.floors, 1, 6); o.floors = std::clamp((int)lroundf(f0 + t / 7.0f), 1, 6); dt = (o.floors - f0) * 7.0f; }
+    } else if (o.type == "sign") {
+        if (ax == 0) { o.sgw = std::clamp(o0.sgw + t, 0.5f, 400.0f); dt = o.sgw - o0.sgw; }
+        else if (ax == 1) { o.sgh = std::clamp(o0.sgh + t, 0.5f, 400.0f); dt = o.sgh - o0.sgh; }
+        else dt = 0;
+    }
+    if (q < 4) { o.x += A.x * dt / 2; o.z += A.z * dt / 2; o.y += A.y * dt / 2; }   // (a side: its middle half way; the top: its bottom stays)
+}
+static bool shape_handles_on(int tool) {
+    return obj_tool(tool) && E.obj >= 0 && E.obj < (int)E.trk.objects.size() && E.trk.objects[E.obj].type == "shape" && !E.trk.objects[E.obj].rep_on && g_multi.size() < 2 && E.placing_obj.empty();
+}
 // the triangles, as drawn, of the objects karts collide with (obj_floor_ok): the simple ones' (g_pick_tris), pieces',
 // houses' and shapes' batches, and the game models drawn last frame (g_drop_draws: scenery such as a whole stock loop,
 // custom models; user 2026-12-09: "I still can't click on the loop ... It goes through it"). Made again when the geometry
@@ -4241,15 +4964,17 @@ static bool obj_box(const Obj& o, V3 c[8]) {
         from(me);
         const float k = o.scale, c = cs * k, s2 = sn * k;
         m.m[0] = c; m.m[2] = scen ? s2 : -s2; m.m[5] = k; m.m[8] = scen ? -s2 : s2; m.m[10] = c;
+        if (scen) { M4& model = m; { const float* s3_ = o.s3; for (int q_ = 0; q_ < 3; q_++) { model.m[q_] *= s3_[0]; model.m[4 + q_] *= s3_[1]; model.m[8 + q_] *= s3_[2]; } } }
         if (scen) {
             const float mx = (lo[0] + hi[0]) / 2, mz = (lo[2] + hi[2]) / 2;
-            m.m[12] -= m.m[0] * mx + m.m[8] * mz; m.m[14] -= m.m[2] * mx + m.m[10] * mz; m.m[13] -= lo[1] * k;
+            m.m[12] -= m.m[0] * mx + m.m[8] * mz; m.m[14] -= m.m[2] * mx + m.m[10] * mz; m.m[13] -= lo[1] * k * o.s3[1];
         }
     } else if (o.type == "model" || o.type == "sign" || (o.type == "mover" && !o.file.empty())) {
         const ModelView* mv = obj_view(o);
         if (!mv || !mv->loaded) return false;
         from(&mv->mesh);
         m.m[0] = -cs * o.scale; m.m[2] = sn * o.scale; m.m[5] = o.scale; m.m[8] = sn * o.scale; m.m[10] = cs * o.scale;
+        if (o.type == "model") { M4& model = m; { const float* s3_ = o.s3; for (int q_ = 0; q_ < 3; q_++) { model.m[q_] *= s3_[0]; model.m[4 + q_] *= s3_[1]; model.m[8 + q_] *= s3_[2]; } } }
         if (o.type == "mover") m.m[13] -= lo[1] * o.scale;
     } else if (o.type == "house" && g_real) {
         house_bounds(o, lo, hi); axes();
@@ -4270,9 +4995,10 @@ static bool obj_box(const Obj& o, V3 c[8]) {
     } else if (const Mesh* me = real_mesh(o)) {           // (Full Models: the game model as the 3D pass draws it - the item barrel
         from(me);                                         //  3 up, a row across; user 2026-12-04: it was picked by an unseen box under it)
         const bool fc = fixed_creature(o), pick = o.type == "item" || o.type == "potion" || o.type == "row";
-        const float k = fc ? (o.kind == "frog" ? 20.0f : 1.0f) : o.scale;
-        m.m[0] = cs * k; m.m[2] = -sn * k; m.m[5] = k; m.m[8] = sn * k; m.m[10] = cs * k;
-        m.m[13] += (pick ? 3 * o.scale : 0.0f) - (fc && o.kind == "frog" ? 5.0f : 0.0f);
+        const float k = fc ? (o.kind == "frog" ? 8.0f * o.scale : 1.0f) : o.scale;   // (the frog: its bones are 8 x its body's mesh;
+        m.m[0] = cs * k;                                  //  the game draws it by its bones, not its Transform's 20 - user 2026-12-10,
+                                                          //  "Frogs are the wrong size in the race than in the editor") m.m[2] = -sn * k; m.m[5] = k; m.m[8] = sn * k; m.m[10] = cs * k;
+        m.m[13] += (pick ? 3 * o.scale : 0.0f) - (fc && o.kind == "frog" ? 5.0f * o.scale : 0.0f);
         if (o.type == "row") { const float w = (std::clamp(o.count, 2, 6) - 1) / 2.0f * o.spacing / std::max(0.01f, k); lo[0] -= w; hi[0] += w; }
     } else return false;
     if (obj_flippable(o) && o.type != "shape" && (o.roll != 0 || o.pitch != 0)) roll_model(m, o.roll, o.pitch, lo, hi);   // (as drawn)
@@ -4287,6 +5013,131 @@ static const int BOX_FACES[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2
 // a racing-line split as the game drives it: its points through the exporter's curve (trackroads catmull_open +
 // resample_open, every 6 units; user 2026-12-08: "the branch point lines are very angular, does this affect the AI pathing?")
 static std::vector<V3> split_curve(const std::vector<V3>& P) { return P.size() < 2 ? P : resample_open(catmull(P, false), 6.0f); }
+// the splits' ends follow the line they sit on when it moves (user 2026-12-09: "when moving racing lines, the split
+// lines points don't update their position until you manually move the split point, then it snaps onto it's place"):
+// each end's place on its line's curve (catmull of the hand racing line's points, closed, or of another split's, open;
+// 24 samples a piece: a sample piece and how far along it, its height over it) is kept while nothing moves; when that
+// line's points change (and the split's own did not: a drag of its end, an undo), the end moves as its place on the
+// line's curve moved. Lines whose ends so moved carry splits on them too (a few rounds). A hand racing line only.
+struct SpAtt { int line = -2, seg = 0, npts = 0; float u = 0, at[3] = {0, 0, 0}; };   // (at: its place on the curve then)   // line: -1 the racing line, k split k, -2 none
+static std::vector<std::array<SpAtt, 2>> g_sp_att;
+static std::vector<std::vector<V3>> g_sp_prev;                  // the lines' points when they were last seen ([0] the racing line)
+// a road's points with their own direction (Pt tan_on: added between two others) follow the road being reshaped round
+// them: when points move (their number and directions as they were), each such point's direction changes by as much
+// as the usual one there would (road_vel without its own) - the road answers a drag as before, without a jump. Undo /
+// load (directions changed too) only remember the new state.
+static void road_tans_follow() {
+    static std::vector<std::vector<Pt>> was;
+    auto& R = E.trk.roads;
+    if (was.size() != R.size()) { was.clear(); for (auto& r : R) was.push_back(r.pts); return; }
+    for (size_t r = 0; r < R.size(); r++) {
+        auto& P = R[r].pts; auto& W = was[r];
+        if (W.size() != P.size()) { W = P; continue; }
+        bool same = true, moved = false;
+        for (size_t i = 0; i < P.size(); i++) {
+            same = same && P[i].tan_on == W[i].tan_on && P[i].dur == W[i].dur && P[i].tan.x == W[i].tan.x && P[i].tan.y == W[i].tan.y && P[i].tan.z == W[i].tan.z;
+            moved = moved || P[i].x != W[i].x || P[i].y != W[i].y || P[i].z != W[i].z;
+        }
+        if (same && moved && road_hermite(P)) {
+            const bool closed = R[r].closed && P.size() >= 3;
+            for (int k = 0; k < (int)P.size(); k++) {
+                if (!P[k].tan_on) continue;
+                const V3 a = road_vel(P, closed, k, false), b = road_vel(W, closed, k, false);
+                P[k].tan.x += a.x - b.x; P[k].tan.y += a.y - b.y; P[k].tan.z += a.z - b.z;
+            }
+            E.geo_dirty = true;
+        }
+        W = P;
+    }
+}
+// the Road tool's "Split the road here" (user 2026-12-09: "split the road into 2 sections ... where the point detaches from
+// the next point"): road r no longer runs from point k to the next. An open road becomes two (points 1..k stay, k+1..
+// the end become a new road at the end of the list with the same settings; each needs 2 points); a loop opens there
+// (it starts at k+1 and ends at k). Their ends are plain road ends (no jump / tunnel to a next point). True when done.
+static bool road_split_ok(const Road& A, int k) {
+    const int m = (int)A.pts.size();
+    if (k < 0 || k >= m) return false;
+    return (A.closed && m >= 3) || (!A.closed && k >= 1 && k + 2 < m);
+}
+static bool road_split(int r, int k) {
+    if (r < 0 || r >= (int)E.trk.roads.size() || !road_split_ok(E.trk.roads[r], k)) return false;
+    Road& A = E.trk.roads[r];
+    if (A.closed) {
+        std::rotate(A.pts.begin(), A.pts.begin() + (k + 1) % (int)A.pts.size(), A.pts.end());
+        A.closed = false;
+        Pt& e = A.pts.back(); e.jump = 0; e.tunnel = false; e.dur = 1;
+        return true;
+    }
+    Road B = A;
+    B.race = false;
+    B.pts.assign(A.pts.begin() + k + 1, A.pts.end());
+    A.pts.resize(k + 1);
+    Pt& e = A.pts.back(); e.jump = 0; e.tunnel = false; e.dur = 1;
+    E.trk.roads.push_back(B);
+    return true;
+}
+static void splits_follow() {
+    Track& T = E.trk;
+    const int ns = (int)T.racing_splits.size();
+    if (!hand_line_used(T)) { g_sp_att.clear(); g_sp_prev.clear(); return; }
+    auto pts = [&](int line) -> const std::vector<V3>& { return line < 0 ? T.racing_line : T.racing_splits[line].pts; };
+    auto curve = [&](int line) { return catmull(pts(line), line < 0); };
+    auto same = [](const std::vector<V3>& a, const std::vector<V3>& b) {
+        if (a.size() != b.size()) return false;
+        for (size_t i = 0; i < a.size(); i++) if (a[i].x != b[i].x || a[i].y != b[i].y || a[i].z != b[i].z) return false;
+        return true;
+    };
+    if ((int)g_sp_att.size() == ns && (int)g_sp_prev.size() == ns + 1) {
+        std::vector<char> changed(ns + 1, 0), self(ns + 1, 0);     // ([0] the racing line, [k + 1] split k)
+        for (int l = -1; l < ns; l++) changed[l + 1] = self[l + 1] = !same(pts(l), g_sp_prev[l + 1]);
+        for (int round = 0; round < 4; round++) {
+            std::vector<char> next(ns + 1, 0); bool any = false;
+            for (int k = 0; k < ns; k++) {
+                if (self[k + 1]) continue;                         // (its own points changed: left as they are)
+                std::vector<V3>& P = T.racing_splits[k].pts;
+                for (int e = 0; e < 2 && P.size() >= 2; e++) {
+                    const SpAtt& a = g_sp_att[k][e];
+                    if (a.line < -1 || a.line >= ns || a.line == k || !changed[a.line + 1] || (int)pts(a.line).size() != a.npts) continue;
+                    const std::vector<V3> C = curve(a.line);
+                    if (C.size() < 2 || a.seg < 0 || a.seg >= (int)C.size()) continue;
+                    const V3 p = C[a.seg], q = C[(a.seg + 1) % C.size()];
+                    V3& end = e ? P.back() : P.front();
+                    const V3 n{end.x + p.x + (q.x - p.x) * a.u - a.at[0], end.y + p.y + (q.y - p.y) * a.u - a.at[1], end.z + p.z + (q.z - p.z) * a.u - a.at[2]};   // (moved as its place)
+                    if (getenv("SNC_SPDEBUG")) fprintf(stderr, "spfollow: split %d end %d on line %d seg %d u %.3f: (%.2f, %.2f) -> (%.2f, %.2f)%c", k, e, a.line, a.seg, a.u, end.x, end.z, n.x, n.z, 10);
+                    if (fabsf(n.x - end.x) + fabsf(n.y - end.y) + fabsf(n.z - end.z) > 1e-4f) { end = n; next[k + 1] = 1; any = true; }
+                }
+            }
+            if (!any) break;
+            changed = next;
+            E.changed();
+        }
+    }
+    g_sp_att.assign(ns, {});                                       // where each end is now
+    std::vector<std::vector<V3>> curves(ns + 1);
+    for (int l = -1; l < ns; l++) curves[l + 1] = curve(l);
+    for (int k = 0; k < ns; k++) {
+        const std::vector<V3>& P = T.racing_splits[k].pts;
+        for (int e = 0; e < 2 && P.size() >= 2; e++) {
+            const V3 end = e ? P.back() : P.front();
+            SpAtt best; float bd = 1.5f;                           // (on a line: within 1.5 units of its curve)
+            for (int l = -1; l < ns; l++) {
+                if (l == k) continue;
+                const std::vector<V3>& C = curves[l + 1];
+                const int m = (int)C.size(), segs = l < 0 ? m : m - 1;
+                for (int i = 0; i < segs && m >= 2; i++) {
+                    const V3 p = C[i], q = C[(i + 1) % m];
+                    const float vx = q.x - p.x, vz = q.z - p.z, l2 = vx * vx + vz * vz;
+                    const float u = l2 > 1e-9f ? std::clamp(((end.x - p.x) * vx + (end.z - p.z) * vz) / l2, 0.0f, 1.0f) : 0.0f;
+                    const float d = hypotf(p.x + vx * u - end.x, p.z + vz * u - end.z);
+                    if (d < bd) { bd = d; best.line = l; best.seg = i; best.u = u; best.npts = (int)pts(l).size(); best.at[0] = p.x + vx * u; best.at[1] = p.y + (q.y - p.y) * u; best.at[2] = p.z + vz * u; }
+                }
+            }
+            g_sp_att[k][e] = best;
+        }
+    }
+    g_sp_prev.assign(ns + 1, {});
+    for (int l = -1; l < ns; l++) g_sp_prev[l + 1] = pts(l);
+}
 // the looseness kept beside a line's points (Track.racing_loose, RaceSplit.loose): n the points before a new one at `at`
 // (it takes the mean of its neighbours'), or before point `at` goes
 static void loose_add(std::vector<float>& L, size_t n, int at, bool closed) {
@@ -4401,7 +5252,7 @@ static void pit_cut_view(std::vector<MVtx>& v, const std::vector<Hazard>& hz) {
 }
 static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
     const Net& N = E.net;
-    g_road_tex.clear(); g_ztris.clear(); g_plain_tex.clear();
+    g_road_tex.clear(); g_ztris.clear(); g_tlines.clear(); g_plain_tex.clear(); g_zone_tex.clear(); g_zone_scroll.clear();
     if (g_ai_view && !N.R.empty() && (N.R[0].race || N.R[0].hidden)) {   // the AI tool: the racing line, its branches
         auto draw = [&](const RoadN& A, bool race) {
             for (int i = 0; i < A.segs; i++) {
@@ -4464,6 +5315,8 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             for (int q = 0; q < 2; q++) { tuv[q][0] /= src.tsize[q][0]; tuv[q][1] /= src.tsize[q][1]; }
             wuv[0] /= src.tsize[2][0]; wuv[1] /= src.tsize[2][1];
         }
+        const float* rmv[3] = {nullptr, nullptr, nullptr};   // (its textures moved / turned: "tex_move")
+        if (A.index >= 0 && A.index < (int)E.trk.roads.size()) for (int q = 0; q < 3; q++) rmv[q] = E.trk.roads[A.index].tmove[q];
         auto edge = [&](int k, int s) { return N.snap(a, k, A.at(k, s, A.rd[k][s]), false, true); };
         auto outer = [&](int k, int s) { return N.snap(a, k, A.at(k, s, A.vg[k][s], A.rise[k][s] * VERGE_RISE), true, true); };
         auto wfoot = [&](int k, int s) {                 // the walls' foot: moved in (Road.wall_in) onto the edge's or the road's surface
@@ -4485,8 +5338,8 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                 const float wl0 = tsq ? std::max(0.0f, A.vg[i][0] - A.rd[i][0]) / 12.0f : 1, wl1 = tsq ? std::max(0.0f, A.vg[j][0] - A.rd[j][0]) / 12.0f : 1;
                 const float wr0 = tsq ? std::max(0.0f, A.vg[i][1] - A.rd[i][1]) / 12.0f : 1, wr1 = tsq ? std::max(0.0f, A.vg[j][1] - A.rd[j][1]) / 12.0f : 1;
                 const float ru[4][2] = {{ur0, va}, {ur1, vb}, {ul1, vb}, {ul0, va}}, gl[4][2] = {{0, va * 3}, {0, vb * 3}, {wl1, vb * 3}, {wl0, va * 3}}, gr[4][2] = {{wr0, va * 3}, {wr1, vb * 3}, {0, vb * 3}, {0, va * 3}};
-                if (!tp[0].empty()) quad_uv(g_road_tex[tp[0]], Ri, Rj, Lj, Li, ru, tuv[0][0], tuv[0][1]); else quad(tris, Ri, Rj, Lj, Li, trail ? 0x8E7454FFu : 0x6A6A72FFu);
-                if (!tp[1].empty()) { quad_uv(g_road_tex[tp[1]], Li, Lj, lvj, lvi, gl, tuv[1][0], tuv[1][1]); quad_uv(g_road_tex[tp[1]], rvi, rvj, Rj, Ri, gr, tuv[1][0], tuv[1][1]); }
+                if (!tp[0].empty()) quad_uv(g_road_tex[tp[0]], Ri, Rj, Lj, Li, ru, tuv[0][0], tuv[0][1], rmv[0]); else quad(tris, Ri, Rj, Lj, Li, trail ? 0x8E7454FFu : 0x6A6A72FFu);
+                if (!tp[1].empty()) { quad_uv(g_road_tex[tp[1]], Li, Lj, lvj, lvi, gl, tuv[1][0], tuv[1][1], rmv[1]); quad_uv(g_road_tex[tp[1]], rvi, rvj, Rj, Ri, gr, tuv[1][0], tuv[1][1], rmv[1]); }
                 else { quad(tris, Li, Lj, lvj, lvi, 0x5C8C40FFu); quad(tris, rvi, rvj, Rj, Ri, 0x5C8C40FFu); }
             }
             // walls (cut where another road joins); a side shared with another part close by is stone grey
@@ -4508,7 +5361,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                     if (!tp[2].empty() && !A.tunnel[i]) {
                         const float w0 = (va + (vb - va) * t0) * 3.6f, w1 = (va + (vb - va) * t1) * 3.6f;
                         const float wu[4][2] = {{w0, 1}, {w1, 1}, {w1, 0}, {w0, 0}};
-                        quad_uv(g_road_tex[tp[2]], p0, p1, u1, u0, wu, wuv[0], wuv[1]);
+                        quad_uv(g_road_tex[tp[2]], p0, p1, u1, u0, wu, wuv[0], wuv[1], rmv[2]);
                     } else quad(tris, p0, p1, u1, u0, A.tunnel[i] ? 0x8A8A94FFu : wc);
                 }
             }
@@ -4517,7 +5370,8 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                 V3 l0 = A.at(i, 0, A.vg[i][0], TUNNEL_H), l1 = A.at(j, 0, A.vg[j][0], TUNNEL_H), r0 = A.at(i, 1, A.vg[i][1], TUNNEL_H), r1 = A.at(j, 1, A.vg[j][1], TUNNEL_H);
                 line(lines, l0.x, l0.y, l0.z, l1.x, l1.y, l1.z, 0xC8C8D0FFu); line(lines, r0.x, r0.y, r0.z, r1.x, r1.y, r1.z, 0xC8C8D0FFu);
             }
-            if (A.raised[i]) {                           // a raised part's deck (trackroads decks): bottom and sides
+            if (false && A.raised[i]) {                  // a raised part's deck: no longer made (user 2026-12-10, "Roads have an odd
+                                                         //  grey side wall that goes down from the road's edge" - "Remove it")
                 const bool op = !A.open.empty() && A.open[i];   // (no walls: the sides only up to the road, user 2026-12-04
                 const float d = -DECK, o = 0.3f, top = op ? 0.0f : VERGE_RISE + WALL_H;   //  "No walls" roads got grey walls)
                 quad(tris, A.at(i, 1, A.vg[i][1] + o, d), A.at(j, 1, A.vg[j][1] + o, d), A.at(j, 0, A.vg[j][0] + o, d), A.at(i, 0, A.vg[i][0] + o, d), 0x6E6E76FFu);
@@ -4586,7 +5440,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                         auto& dst = g_road_tex[wp];
                         const float uv[4][2] = {{run, d0}, {run + L, d0}, {run + L, d1}, {run, d1}};
                         MVtx m[4];
-                        for (int i = 0; i < 4; i++) { const uint8_t g = uint8_t(200 * fd[i]); m[i] = MVtx{{c[i].x, c[i].y, c[i].z}, {uv[i][0] / (10 * h.wall_sz[0]), uv[i][1] / (10 * h.wall_sz[1])}, {g, g, g, 255}}; }
+                        for (int i = 0; i < 4; i++) { const uint8_t g = uint8_t(200 * fd[i]); m[i] = MVtx{{c[i].x, c[i].y, c[i].z}, {uv[i][0] / (10 * h.wall_sz[0]), uv[i][1] / (10 * h.wall_sz[1])}, {g, g, g, 255}}; uv_move(m[i].uv, h.wall_mv); }
                         for (int i : {0, 1, 2, 0, 2, 3}) dst.push_back(m[i]);
                     } else {
                         const float f = fog_at((d0 + d1) / 2);
@@ -4604,7 +5458,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                 for (auto& t : T) {
                     if (!bp.empty()) {
                         auto& dst = g_road_tex[bp];
-                        for (int i : {0, 2, 1}) dst.push_back(MVtx{{P[t[i]][0], by, P[t[i]][1]}, {P[t[i]][0] / (10 * h.bottom_sz[0]), P[t[i]][1] / (10 * h.bottom_sz[1])}, {g, g, g, 255}});
+                        for (int i : {0, 2, 1}) { dst.push_back(MVtx{{P[t[i]][0], by, P[t[i]][1]}, {P[t[i]][0] / (10 * h.bottom_sz[0]), P[t[i]][1] / (10 * h.bottom_sz[1])}, {g, g, g, 255}}); uv_move(dst.back().uv, h.bottom_mv); }
                     } else {
                         const V3 A{P[t[0]][0], by, P[t[0]][1]}, B{P[t[1]][0], by, P[t[1]][1]}, C{P[t[2]][0], by, P[t[2]][1]};
                         const uint32_t bc = h.bottom ? ((uint32_t(0x50 * g / 200) << 24) | (uint32_t(0x48 * g / 200) << 16) | (uint32_t(0x40 * g / 200) << 8) | 0xFF) : 0x101014FFu;
@@ -4622,7 +5476,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
         } else if (g_real && !h.tex.empty() && !look_png(h.tex).empty()) {   // a spin patch with a texture of its own
             auto& dst = g_road_tex[look_png(h.tex)]; const float y = h.y + 0.1f;
             const float c[4][2] = {{h.x - r, h.z - r}, {h.x + r, h.z - r}, {h.x + r, h.z + r}, {h.x - r, h.z + r}};
-            for (int i : {0, 2, 1, 0, 3, 2}) dst.push_back(MVtx{{c[i][0], y, c[i][1]}, {c[i][0] / (8 * h.tex_sz[0]), c[i][1] / (8 * h.tex_sz[1])}, {200, 200, 200, 255}});
+            for (int i : {0, 2, 1, 0, 3, 2}) { dst.push_back(MVtx{{c[i][0], y, c[i][1]}, {c[i][0] / (8 * h.tex_sz[0]), c[i][1] / (8 * h.tex_sz[1])}, {200, 200, 200, 255}}); uv_move(dst.back().uv, h.tex_mv); }
         } else if (!worked_by(h.mid).empty()) {          // off until a lever / breakable turns it on: no stripes in the game
             const float y = h.y + 0.15f;
             for (int q = 0; q < 4; q++) {
@@ -4650,13 +5504,14 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
         line(lines, s[0] + fx * 12, s[1] + 0.4f, s[2] + fz * 12, s[0] + fx * 9 + fz * 2, s[1] + 0.4f, s[2] + fz * 9 - fx * 2, 0x30D050FFu);
         line(lines, s[0] + fx * 12, s[1] + 0.4f, s[2] + fz * 12, s[0] + fx * 9 - fz * 2, s[1] + 0.4f, s[2] + fz * 9 + fx * 2, 0x30D050FFu);
     }
-    g_pick_tris.clear(); g_pick_rng.assign(E.trk.objects.size(), {0, 0});
+    g_pick_tris.clear(); g_pick_rng.assign(E.trk.objects.size(), {0, 0}); g_pface.clear();
     for (const Obj& o : E.trk.objects) {                   // placed objects (as the exporter places them)
         if (!view_shows(o)) continue;                      // (View menu)
         struct PickKeep {                                  // (its triangles kept for picking, whichever way it ends)
             const std::vector<MVtx>& t; size_t b; int k;
             ~PickKeep() { const int s0 = (int)g_pick_tris.size();
                           for (size_t i = b; i < t.size(); i++) g_pick_tris.push_back(V3{t[i].p[0], t[i].p[1], t[i].p[2]});
+                          g_pick_tris.insert(g_pick_tris.end(), g_pick_extra.begin(), g_pick_extra.end()); g_pick_extra.clear();
                           g_pick_rng[k] = {s0, (int)g_pick_tris.size()}; }
         } pick_keep{tris, tris.size(), (int)(&o - &E.trk.objects[0])};
         auto cube = [&](V3 c, float hx, float hy, float hz2, uint32_t col) {
@@ -4675,7 +5530,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                     c[q] = V3{o.x + lx * a + fx * b, yy, o.z + lz * a + fz * b};
                 }
                 const int ed[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
-                for (auto& e2 : ed) line(lines, c[e2[0]].x, c[e2[0]].y, c[e2[0]].z, c[e2[1]].x, c[e2[1]].y, c[e2[1]].z, fin ? 0xFFE060FFu : 0x60A0FFFFu);
+                for (auto& e2 : ed) line(g_tlines, c[e2[0]].x, c[e2[0]].y, c[e2[0]].z, c[e2[1]].x, c[e2[1]].y, c[e2[1]].z, fin ? 0xFFE060FFu : 0x60A0FFFFu);
             }
             const uint32_t pc = fin ? 0xE8E8E8FFu : 0x3070E0FFu;
             cube(V3{o.x + lx * hw, o.y + H / 2, o.z + lz * hw}, 0.5f, H / 2, 0.5f, pc);
@@ -4698,11 +5553,22 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             // its "retex" top / side (a game texture; trackbuild place_pieces: uvs as trackroads', a repeat PIECE_RETEX_TILE)
             auto rpng = [&](const char* k) { auto it = o.retex.find(k); return it == o.retex.end() ? std::string() : look_png(it->second); };
             const std::string ptop = rpng("top"), pside = rpng("side");
-            auto pq = [&](const std::string& png, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], uint32_t col) {
-                if (png.empty()) quad(tris, a, b, c, d, col); else lit_quad(g_plain_tex[png], a, b, c, d, uv, o.rt_sz[0], o.rt_sz[1]);
+            // (a face with a look of its own - 0 top, 1 left side, 2 right side, 3 its end; -1 none: sface / sftile / sfmv,
+            //  user 2026-12-10: "Ramps don't have the same feature to change the texture of each side")
+            int pface = -1;
+            auto pq = [&](const std::string& png0, const V3& a, const V3& b, const V3& c, const V3& d, const float uv[4][2], uint32_t col) {
+                std::string png = png0; const float* sz = o.rt_sz; const float* mv = o.rt_mv;
+                if (pface >= 0) { auto& ft = g_pface[(int)(&o - &E.trk.objects[0])][pface]; for (const V3* q : {&a, &b, &c, &a, &c, &d}) ft.push_back(*q); }
+                if (pface >= 0) {
+                    if (auto it = o.sface.find(pface); it != o.sface.end()) png = look_png(it->second);
+                    if (auto it = o.sftile.find(pface); it != o.sftile.end()) sz = it->second.data();
+                    if (auto it = o.sfmv.find(pface); it != o.sfmv.end()) mv = it->second.data();
+                }
+                if (png.empty()) quad(tris, a, b, c, d, col);
+                else { lit_quad(g_plain_tex[png], a, b, c, d, uv, sz[0], sz[1], mv); for (const V3* q : {&a, &b, &c, &a, &c, &d}) g_pick_extra.push_back(*q); }   // (clickable too: user 2026-12-09, a loop "extremely hard to select")
             };
             if (kd == PIECE_LOOP) {                      // a loop (trackroads.loop_quads): the road round, its rails, the divider
-                const float R = H / 2, D = W + LOOP_GAP, y0 = obj_height(o.x, o.z) + 0.03f;
+                const float R = H / 2, D = W + LOOP_GAP, y0 = (o.rigid ? o.y : obj_height(o.x, o.z)) + 0.03f;   // (rigid: at its own height, trackroads.loop_frame)
                 auto P = [&](float th, float w, float up) {
                     const float s = (R - up) * sinf(th), y = R * (1 - cosf(th)) + cosf(th) * up, lat = D * th / 6.2831853f + w;
                     return V3{o.x + fx * s + lx * lat, y0 + y, o.z + fz * s + lz * lat};
@@ -4729,10 +5595,11 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             }
             const int ns = std::max(4, (int)ceilf(L / 1.5f)), nw = std::max(1, (int)ceilf(W / 6.0f));
             std::vector<V3> bs((ns + 1) * (nw + 1)), ts(bs.size());
+            const float pref = o.rigid ? o.y : obj_height(o.x, o.z);   // (trackroads.piece_ground: no surface more than PIECE_REACH 4 under it)
             for (int i = 0; i <= ns; i++) {
                 const float sv = L * i / ns - L / 2, h = piece_profile(kd, (float)i / ns, H) + 0.03f;
                 for (int j = 0; j <= nw; j++) {
-                    const float w = -W / 2 + W * j / nw, px = o.x + fx * sv + lx * w, pz = o.z + fz * sv + lz * w, g = obj_height(px, pz);
+                    const float w = -W / 2 + W * j / nw, px = o.x + fx * sv + lx * w, pz = o.z + fz * sv + lz * w, g0 = obj_height(px, pz), g = g0 < pref - 4.0f ? pref : g0;
                     if (o.rigid) { bs[i * (nw + 1) + j] = V3{px, std::min(g, o.y), pz}; ts[i * (nw + 1) + j] = V3{px, o.y + h, pz}; }   // (its own shape)
                     else { bs[i * (nw + 1) + j] = V3{px, g, pz}; ts[i * (nw + 1) + j] = V3{px, g + h, pz}; }
                 }
@@ -4740,23 +5607,34 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             auto T = [&](int i, int j) { return ts[i * (nw + 1) + j]; };
             auto Bd = [&](int i, int j) { V3 p = bs[i * (nw + 1) + j]; p.y -= 0.5f; return p; };
             const bool modelled = piece_tpl(o) != nullptr;   // (its model drawn instead: g_pieces)
+            if (modelled) {                                // (its model's triangles picked, not a box round it: user 2026-12-09,
+                std::map<std::string, std::vector<MVtx>> pf; //  a ramp's "very bad hitbox ... not accurate to the size")
+                piece_faces(o, *piece_tpl(o), pf);
+                for (auto& kv : pf) for (const MVtx& q : kv.second) g_pick_extra.push_back(V3{q.p[0], q.p[1], q.p[2]});
+            }
             auto Sv = [&](int i) { return L * i / ns; };                 // (trackroads.piece_quads' uvs: along, across, down)
             auto Wv = [&](int j) { return -W / 2 + W * j / nw; };
-            auto Hv = [&](int i, int j) { return T(i, j).y - Bd(i, j).y; };
+            // (its sides' and end's v: down from its highest point, flat on the wall - the picture upright, not leaning with
+            //  the slope; user 2026-12-10, "Ramp side texture messed up and doesn't look like the texture that was selected")
+            float ymax = -1e30f; for (const V3& p : ts) ymax = std::max(ymax, p.y);
+            auto Vy = [&](const V3& p) { return ymax - p.y; };
             for (int i = 0; i < ns && !modelled; i++) {
+                pface = 0;
                 for (int j = 0; j < nw; j++) {
                     const float tuv[4][2] = {{Wv(j), Sv(i)}, {Wv(j + 1), Sv(i)}, {Wv(j + 1), Sv(i + 1)}, {Wv(j), Sv(i + 1)}};
                     pq(ptop, T(i, j), T(i, j + 1), T(i + 1, j + 1), T(i + 1, j), tuv, (i & 1) ? 0xA27A4CFFu : 0x96703FFFu);
                 }
-                const float suv0[4][2] = {{Sv(i + 1), Hv(i + 1, 0)}, {Sv(i), Hv(i, 0)}, {Sv(i), 0}, {Sv(i + 1), 0}};
-                const float suv1[4][2] = {{Sv(i), Hv(i, nw)}, {Sv(i + 1), Hv(i + 1, nw)}, {Sv(i + 1), 0}, {Sv(i), 0}};
-                pq(pside, Bd(i + 1, 0), Bd(i, 0), T(i, 0), T(i + 1, 0), suv0, 0x6A4A2EFFu);
-                pq(pside, Bd(i, nw), Bd(i + 1, nw), T(i + 1, nw), T(i, nw), suv1, 0x6A4A2EFFu);
+                const float suv0[4][2] = {{Sv(i + 1), Vy(Bd(i + 1, 0))}, {Sv(i), Vy(Bd(i, 0))}, {Sv(i), Vy(T(i, 0))}, {Sv(i + 1), Vy(T(i + 1, 0))}};
+                const float suv1[4][2] = {{Sv(i), Vy(Bd(i, nw))}, {Sv(i + 1), Vy(Bd(i + 1, nw))}, {Sv(i + 1), Vy(T(i + 1, nw))}, {Sv(i), Vy(T(i, nw))}};
+                pface = 1; pq(pside, Bd(i + 1, 0), Bd(i, 0), T(i, 0), T(i + 1, 0), suv0, 0x6A4A2EFFu);
+                pface = 2; pq(pside, Bd(i, nw), Bd(i + 1, nw), T(i + 1, nw), T(i, nw), suv1, 0x6A4A2EFFu);
             }
+            pface = 3;
             if (kd <= 1 && !modelled) for (int j = 0; j < nw; j++) {   // the drop
-                const float duv[4][2] = {{Wv(j + 1), H + 0.5f}, {Wv(j), H + 0.5f}, {Wv(j), 0}, {Wv(j + 1), 0}};
+                const float duv[4][2] = {{Wv(j + 1), Vy(Bd(ns, j + 1))}, {Wv(j), Vy(Bd(ns, j))}, {Wv(j), Vy(T(ns, j))}, {Wv(j + 1), Vy(T(ns, j + 1))}};
                 pq(pside, Bd(ns, j + 1), Bd(ns, j), T(ns, j), T(ns, j + 1), duv, 0x5A3E26FFu);
             }
+            pface = -1;
             line(lines, o.x - fx * L / 2, obj_height(o.x - fx * L / 2, o.z - fz * L / 2) + 0.3f, o.z - fz * L / 2,
                  o.x + fx * (L / 2 + 4), obj_height(o.x + fx * (L / 2 + 4), o.z + fz * (L / 2 + 4)) + H + 0.5f, o.z + fz * (L / 2 + 4), 0xFFE070FFu);   // the way up
         } else if (o.type == "item" || o.type == "potion") { const float k = o.scale * 1.3f;
@@ -4799,6 +5677,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             const bool trap = o.kind != "floodgate", bridge = o.kind == "bridge";   // (two leaves: the trapdoor, the drawbridge)
             const Mesh* own = nullptr;                   // a model of its own (drawn in the mesh pass): the gate's bounds stand for the box
             if (!o.file.empty()) { auto it = g_models.find(model_full(o.file, E.path)); if (it != g_models.end() && it->second.loaded) own = &it->second.mesh; }
+            const bool stock = o.file.empty() && mover_mesh(o) != nullptr;   // (Real models: the game's model drawn in the mesh pass)
             const float hw = own && !trap ? (own->hi[0] - own->lo[0]) * o.scale / 2 : mk.w / 2, hd = own && !trap ? (own->hi[2] - own->lo[2]) * o.scale / 2 : mk.d / 2;
             auto at = [&](int part, float f, float px, float py, float pz) {   // a point of the mover's frame -> world
                 const float in[3] = {px, py, pz}; float r[3]; mover_point(o, part, f, in, r);
@@ -4813,8 +5692,8 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                 V3 p[8];
                 for (int q = 0; q < 8; q++) p[q] = corner(q, fnow);
                 const uint32_t col = bridge ? 0x7A5A3AFFu : trap ? 0x6E5434FFu : 0x8A6A40FFu;
-                if (!own) for (auto& q : f6) { quad(tris, p[q[0]], p[q[1]], p[q[2]], p[q[3]], col); quad(tris, p[q[3]], p[q[2]], p[q[1]], p[q[0]], col); }
-                if (!trap && !own) for (int q = 1; q < 5; q++) {    // its planks
+                if (!own && !stock) for (auto& q : f6) { quad(tris, p[q[0]], p[q[1]], p[q[2]], p[q[3]], col); quad(tris, p[q[3]], p[q[2]], p[q[1]], p[q[0]], col); }
+                if (!trap && !own && !stock) for (int q = 1; q < 5; q++) {    // its planks
                     const V3 a = at(0, fnow, -hw, mk.h * q / 5, -hd - 0.05f), b = at(0, fnow, hw, mk.h * q / 5, -hd - 0.05f);
                     line(lines, a.x, a.y, a.z, b.x, b.y, b.z, 0x4A3420FFu);
                 }
@@ -4834,9 +5713,8 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                                                       o.hull_at[2] + ((q & 4) ? o.hull_d : -o.hull_d) / 2);
                 for (auto& e : e12) line(lines, p[e[0]].x, p[e[0]].y, p[e[0]].z, p[e[1]].x, p[e[1]].y, p[e[1]].z, 0xFFE040FFu);
             }
-        } else if (o.type == "lever") {                  // a lever: its post, its zone, lines to what it opens
-            cube(V3{o.x, o.y + 2, o.z}, 0.35f, 2, 0.35f, 0x9A7448FFu);
-            cube(V3{o.x, o.y + 4.3f, o.z}, 0.7f, 0.7f, 0.7f, 0xD04030FFu);
+        } else if (o.type == "lever") {                  // a lever: its post (Real models: the game's), its zone, lines to what it opens
+            if (!real_mesh(o)) { cube(V3{o.x, o.y + 2, o.z}, 0.35f, 2, 0.35f, 0x9A7448FFu); cube(V3{o.x, o.y + 4.3f, o.z}, 0.7f, 0.7f, 0.7f, 0xD04030FFu); }
             V3 c[4];
             for (int q = 0; q < 4; q++) { const float su = (q == 1 || q == 2) ? 1.0f : -1.0f, sv = q >= 2 ? 1.0f : -1.0f;
                                           c[q] = V3{o.x + lx * o.aw * su + fx * o.ad * sv, o.y + 0.5f, o.z + lz * o.aw * su + fz * o.ad * sv}; }
@@ -4869,10 +5747,10 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             line(lines, o.x, o.y + 5.5f, o.z, o.x + 0.8f, o.y + 5.5f, o.z, 0xF0E070FFu);
         } else if (fixed_creature(o)) {                 // the giant frog / hammer knight: a box of its size, its reach (picked)
             const bool frog = o.kind == "frog";
-            const float hw = frog ? 49 : 5, hh = frog ? 55 : 10.2f;
-            if (!real_mesh(o)) cube(V3{o.x, o.y + hh / 2 - (frog ? 5 : 0), o.z}, hw, hh / 2, frog ? 50.0f : 3.0f, frog ? 0x50A040FFu : 0x8090A0FFu);
+            const float fs = frog ? o.scale : 1.0f, hw = (frog ? 19.6f : 5) * fs, hh = (frog ? 22.2f : 10.2f) * fs;   // (the frog: its size - 8 x its mesh)
+            if (!real_mesh(o)) cube(V3{o.x, o.y + hh / 2 - (frog ? 5 * fs : 0), o.z}, hw, hh / 2, frog ? 20.0f * fs : 3.0f, frog ? 0x50A040FFu : 0x8090A0FFu);
             for (int q = 0; q < 32 && (&o - &E.trk.objects[0]) == E.obj; q++) {
-                const float r = frog ? 40.0f : 8.0f, a0 = 6.2831853f * q / 32, a1 = 6.2831853f * (q + 1) / 32;
+                const float r = frog ? 16.0f * fs : 8.0f, a0 = 6.2831853f * q / 32, a1 = 6.2831853f * (q + 1) / 32;
                 if (q & 1) line(lines, o.x + r * cosf(a0), o.y + 0.3f, o.z + r * sinf(a0), o.x + r * cosf(a1), o.y + 0.3f, o.z + r * sinf(a1), 0xE06040FFu);
             }
         } else if ((o.type == "knight" || o.type == "creature")) {                 // a knight: its body, its patrol loop, its chase range (40)
@@ -4904,6 +5782,21 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                     float t0 = q / 16.0f, t1 = (q + 1) / 16.0f;
                     line(lines, o.x + (o.tx - o.x) * t0, o.y + 4 + (o.ty - o.y - 3) * t0, o.z + (o.tz - o.z) * t0,
                          o.x + (o.tx - o.x) * t1, o.y + 4 + (o.ty - o.y - 3) * t1, o.z + (o.tz - o.z) * t1, 0xF0A030C0u);
+                }
+            }
+        } else if (o.type == "effect") {                // a particle effect: a dot in its colour and its plume (its up, turned)
+            const EffectKind* ef = effect_of(o.kind); const uint32_t col = ef ? ef->col : 0xFFFFFFFFu; const float h = ef ? ef->h : 6;
+            const Rot3 R = obj_rot(o); const V3 up{R.m[0][1], R.m[1][1], R.m[2][1]}, sd{R.m[0][0], R.m[1][0], R.m[2][0]}, fw{R.m[0][2], R.m[1][2], R.m[2][2]};
+            const V3 b{o.x, o.y + 0.6f, o.z};
+            cube(b, 0.6f, 0.6f, 0.6f, col);
+            const uint32_t dim = (col & 0xFFFFFF00u) | 0xA0u;
+            for (int s = 0; s < 4; s++) {                // (four dashed lines spreading up from it)
+                const float a = s * 1.5707963f, ox = cosf(a) * 0.35f, oz = sinf(a) * 0.35f;
+                for (int q = 0; q < 8; q += 2) {
+                    const float t0 = q / 8.0f, t1 = (q + 1) / 8.0f;
+                    auto P = [&](float t) { const float u = h * t, w = h * t; return V3{b.x + up.x * u + (sd.x * ox + fw.x * oz) * w, b.y + up.y * u + (sd.y * ox + fw.y * oz) * w, b.z + up.z * u + (sd.z * ox + fw.z * oz) * w}; };
+                    const V3 p0 = P(t0), p1 = P(t1);
+                    line(lines, p0.x, p0.y, p0.z, p1.x, p1.y, p1.z, dim);
                 }
             }
         } else if (g_real && (o.type == "house" || (o.type == "breakable" && asset_mesh(false, o.model)) ||
@@ -4980,8 +5873,12 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
         const bool sel = k == E.zone;
         const int n = 48;
         std::vector<V3> edge;                             // (its outline, as trackroads.Zone.outline)
-        if (g.round) for (int q = 0; q < n; q++) edge.push_back(zone_world(g, g.w * cosf(6.2831853f * q / n), g.d * sinf(6.2831853f * q / n), z.y));
-        else { const float c4[4][2] = {{-1, -1}, {1, -1}, {1, 1}, {-1, 1}}; for (auto& c : c4) edge.push_back(zone_world(g, c[0] * g.w, c[1] * g.d, z.y)); }
+        for (auto& p : zone_local_outline(z, n)) edge.push_back(zone_world(g, p[0], p[1], z.y));
+        std::vector<std::array<V3, 3>> cover;             // (triangles over it, in the outline's turn: a custom one's convex parts)
+        {   std::vector<std::array<float, 2>> P; for (auto& e : edge) P.push_back({e.x, e.z});
+            for (auto& pt : pit_parts(P)) for (size_t q = 1; q + 1 < pt.size(); q++)
+                cover.push_back({V3{pt[0][0], z.y, pt[0][1]}, V3{pt[q][0], z.y, pt[q][1]}, V3{pt[q + 1][0], z.y, pt[q + 1][1]}}); }
+        auto at_y = [](V3 p, float y) { p.y = y; return p; };
         if (z.kind == 0) {                                // respawn: a see-through red box from its top down `depth`
             const float lo = z.y - std::max(0.5f, z.depth);
             for (size_t q = 0; q < edge.size(); q++) {
@@ -4990,14 +5887,23 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                 line(lines, a.x, a.y, a.z, b.x, b.y, b.z, sel ? 0x80C0FFFFu : 0xFF5040FFu);
                 line(lines, a2.x, a2.y, a2.z, b2.x, b2.y, b2.z, 0xFF504080u);
             }
-            if (!g.round) quad_a(g_ztris, edge[0], edge[1], edge[2], edge[3], sel ? 0xFF606050u : 0xE0303038u);
+            {   // its top and bottom, see-through (user 2026-12-09: "Hazard zones with "None (not seen)" look don't show their
+                // top or bottom in editor. It only shows the red edges of the zone")
+                const uint32_t tc = sel ? 0xFF606060u : 0xE0303048u, bc = sel ? 0xFF606040u : 0xE0303030u;
+                for (auto& t : cover) {
+                    quad_a(g_ztris, t[0], t[1], t[2], t[2], tc);
+                    quad_a(g_ztris, at_y(t[0], lo), at_y(t[1], lo), at_y(t[2], lo), at_y(t[2], lo), bc);
+                }
+            }
             continue;
         }
-        if (z.show == 0) {                                // water shown as nothing: its outline only
+        if (z.show == 0) {                                // water shown as nothing: its outline and a faint surface
             for (size_t q = 0; q < edge.size(); q++) {
                 const V3 a = edge[q], b = edge[(q + 1) % edge.size()];
                 line(lines, a.x, z.y + 0.1f, a.z, b.x, z.y + 0.1f, b.z, sel ? 0x80C0FFFFu : 0xC0E0FFFFu);
             }
+            const float yy = z.y + 0.1f;
+            for (auto& t : cover) quad_a(g_ztris, at_y(t[0], yy), at_y(t[1], yy), at_y(t[2], yy), at_y(t[2], yy), sel ? 0x80C0FF50u : 0xC0E0FF30u);
             continue;
         }
         const bool lav = z.show == 2, see = z.show == 1 || (z.show == 3 && z.kind == 2);
@@ -5013,15 +5919,27 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             continue;
         }
         const float y = z.y + 0.05f, low = z.y - (z.kind == 2 && !z.deep ? std::max(0.5f, z.depth) : 8.0f);
-        V3 c{z.x, y, z.z};
         std::vector<MVtx>& top = see ? g_ztris : tris;   // (water's surface is see-through)
-        const std::string zp = z.show == 3 && g_real ? look_png(z.tex) : "";
-        if (!zp.empty()) {                                // its own texture (world x, z / 40 or 30, its size: trackbuild.zone_models)
-            auto& dst = g_road_tex[zp]; const float bu = (z.kind == 2 ? 40.0f : 30.0f) * z.tex_sz[0], bv = (z.kind == 2 ? 40.0f : 30.0f) * z.tex_sz[1];
-            for (size_t q = 1; q + 1 < edge.size(); q++)
-                for (const V3* p : {&edge[0], &edge[q + 1], &edge[q]}) dst.push_back(MVtx{{p->x, y, p->z}, {p->x / bu, p->z / bv}, {200, 200, 200, 255}});
-        } else if (g.round) for (int q = 0; q < n; q++) quad_a(top, c, V3{edge[q].x, y, edge[q].z}, V3{edge[(q + 1) % n].x, y, edge[(q + 1) % n].z}, V3{edge[(q + 1) % n].x, y, edge[(q + 1) % n].z}, col);
-        else quad_a(top, V3{edge[0].x, y, edge[0].z}, V3{edge[1].x, y, edge[1].z}, V3{edge[2].x, y, edge[2].z}, V3{edge[3].x, y, edge[3].z}, col);
+        std::string zp = z.show == 3 && g_real ? look_png(z.tex) : "", ztex = z.show == 3 ? z.tex : "";
+        uint32_t tcol = z.kind == 2 ? 0xFFFFFFAAu : 0xFFFFFFFFu;            // (trackbuild.zone_models: a custom texture's colour)
+        if (zp.empty() && g_real && (z.show == 1 || z.show == 2)) {          // the theme's water / lava (themes.json "liquids";
+            const std::string key = z.look.empty() ? E.trk.look : z.look;    //  none: WATER_LOOK / LAVA_LOOK)
+            std::string liq; uint32_t lc = 0;
+            for (auto& th : g_themes) if (th.key == key && !th.liquid[lav].empty()) { liq = th.liquid[lav]; lc = th.liquid_rgba[lav]; }
+            if (liq.empty()) { liq = lav ? "r09_dragonslair:dl_lava" : "r04_suburbs:sub_water"; lc = lav ? 0xFFE882FFu : 0x788CEC78u; }
+            zp = look_png(liq); ztex = liq; if (lc) tcol = lc;
+            if (!lav) tcol = (tcol & 0xFFFFFF00u) | std::max<uint32_t>(0x60u, tcol & 0xFFu);
+        }
+        if (!zp.empty()) {                                // its texture (world x, z / 40 or 30, its size: trackbuild.zone_models)
+            float sc[2]; zone_scroll(ztex, z.speed, z.show == 3, sc);
+            size_t zi = 0;
+            while (zi < g_zone_tex.size() && !(g_zone_tex[zi].first == zp && g_zone_scroll[zi][0] == sc[0] && g_zone_scroll[zi][1] == sc[1])) zi++;
+            if (zi == g_zone_tex.size()) { g_zone_tex.push_back({zp, {}}); g_zone_scroll.push_back({sc[0], sc[1]}); }
+            auto& dst = g_zone_tex[zi].second; const float bu = (z.kind == 2 ? 40.0f : 30.0f) * z.tex_sz[0], bv = (z.kind == 2 ? 40.0f : 30.0f) * z.tex_sz[1];
+            const uint8_t c4[4] = {uint8_t(tcol >> 24), uint8_t(tcol >> 16), uint8_t(tcol >> 8), uint8_t(tcol)};
+            for (auto& t : cover)
+                for (const V3* p : {&t[0], &t[2], &t[1]}) { dst.push_back(MVtx{{p->x, y, p->z}, {p->x / bu, p->z / bv}, {c4[0], c4[1], c4[2], c4[3]}}); uv_move(dst.back().uv, z.tex_mv); }
+        } else for (auto& t : cover) quad_a(top, at_y(t[0], y), at_y(t[1], y), at_y(t[2], y), at_y(t[2], y), col);
         const uint32_t side = lav ? 0xA04010FFu : 0x7A7064FFu;
         for (size_t q = 0; q < edge.size(); q++) {
             V3 a = edge[q], b = edge[(q + 1) % edge.size()], a2 = a, b2 = b; a2.y = b2.y = low;
@@ -5029,8 +5947,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             line(lines, a.x, y + 0.05f, a.z, b.x, y + 0.05f, b.z, sel ? 0x80C0FFFFu : z.kind == 1 ? 0xFFC060FFu : 0xC0E0FFFFu);
         }
         if (z.kind == 2 && !z.deep) {                     // a shallow pool's floor
-            if (g.round) for (int q = 0; q < n; q++) quad(tris, V3{z.x, low, z.z}, V3{edge[q].x, low, edge[q].z}, V3{edge[(q + 1) % n].x, low, edge[(q + 1) % n].z}, V3{edge[(q + 1) % n].x, low, edge[(q + 1) % n].z}, 0x6A6458FFu);
-            else quad(tris, V3{edge[0].x, low, edge[0].z}, V3{edge[1].x, low, edge[1].z}, V3{edge[2].x, low, edge[2].z}, V3{edge[3].x, low, edge[3].z}, 0x6A6458FFu);
+            for (auto& t : cover) quad(tris, at_y(t[0], low), at_y(t[1], low), at_y(t[2], low), at_y(t[2], low), 0x6A6458FFu);
         }
     }
     if (!N.R.empty() && N.R[0].race) {                  // the start line (trackbuild.gate_fractions: start)
@@ -5050,7 +5967,7 @@ static int g_road0;
 // an object's name (the object list, the Picked window)
 static std::string obj_name(int k) {
     const Obj& o = E.trk.objects[k];
-    return o.type == "unused" ? std::string("Unused: ") + UNUSED_KINDS[unused_kind_of(o.kind)].name : o.type == "finish" ? std::string("Finish line") : o.type == "checkpoint" ? "Checkpoint " + std::to_string(cp_number(k)) : o.type == "shape" ? std::string(shape_name(o.kind)) : o.type == "piece" ? std::string(PIECE_KINDS[piece_kind_of(o.kind)].name) + (o.pstyle.empty() ? "" : std::string(" (") + PIECE_STYLES[piece_style_of(o.pstyle)].name + ")") : o.type == "breakable" ? o.model : o.type == "row" ? "Row of " + std::to_string(o.count) : o.type == "item" ? "Item box" : o.type == "potion" ? "Potion" : o.type == "boost" ? "Speed pad" : o.type == "creature" ? (o.kind == "troll" ? "Troll" : o.kind == "frog" ? "Giant frog" : o.kind == "hammer" ? "Hammer knight" : "Peasant") : o.type == "knight" ? "Knight" : o.type == "scenery" ? o.level.substr(0, 3) + (o.atomic >= 10000 ? " whole piece " : " piece ") + std::to_string(o.atomic) : o.type == "model" ? o.file.substr(o.file.find_last_of("/\\") + 1) : o.type == "sign" ? (o.kind == "picture" ? "Picture: " : "Sign: ") + (o.text.empty() && !o.picture.empty() ? o.picture.substr(o.picture.find_last_of("/\\") + 1) : o.kind == "picture" ? std::string("(none)") : o.text.substr(0, std::min(o.text.find('\n'), (size_t)24))) : o.type == "house" ? std::string("House") : o.type == "plant" ? "Plant (" + (o.kind.empty() ? std::string("?") : o.kind) + ")" : o.type == "sound" ? std::string("Sound: ") + (ambient_of(o.kind) ? ambient_of(o.kind)->name : o.kind.c_str()) : o.type == "mover" ? std::string(MOVER_KINDS[mover_kind_of(o.kind)].name) + " " + std::to_string(o.mid) : o.type == "lever" ? std::string("Lever") : o.type == "timer" ? std::string("Timer") : o.type == "counter" ? std::string("Counter") : "Launch pad";
+    return o.type == "unused" ? std::string("Unused: ") + UNUSED_KINDS[unused_kind_of(o.kind)].name : o.type == "finish" ? std::string("Finish line") : o.type == "checkpoint" ? "Checkpoint " + std::to_string(cp_number(k)) : o.type == "shape" ? std::string(shape_name(o.kind)) : o.type == "piece" ? std::string(PIECE_KINDS[piece_kind_of(o.kind)].name) + (o.pstyle.empty() ? "" : std::string(" (") + PIECE_STYLES[piece_style_of(o.pstyle)].name + ")") : o.type == "breakable" ? o.model : o.type == "row" ? "Row of " + std::to_string(o.count) : o.type == "item" ? "Item box" : o.type == "potion" ? "Potion" : o.type == "boost" ? "Speed pad" : o.type == "creature" ? (o.kind == "troll" ? "Troll" : o.kind == "frog" ? "Giant frog" : o.kind == "hammer" ? "Hammer knight" : "Peasant") : o.type == "knight" ? "Knight" : o.type == "scenery" ? o.level.substr(0, 3) + (o.atomic >= 10000 ? " whole piece " : " piece ") + std::to_string(o.atomic) : o.type == "model" ? o.file.substr(o.file.find_last_of("/\\") + 1) : o.type == "sign" ? (o.kind == "picture" ? "Picture: " : "Sign: ") + (o.text.empty() && !o.picture.empty() ? o.picture.substr(o.picture.find_last_of("/\\") + 1) : o.kind == "picture" ? std::string("(none)") : o.text.substr(0, std::min(o.text.find('\n'), (size_t)24))) : o.type == "house" ? std::string("House") : o.type == "plant" ? "Plant (" + (o.kind.empty() ? std::string("?") : o.kind) + ")" : o.type == "sound" ? std::string("Sound: ") + (ambient_of(o.kind) ? ambient_of(o.kind)->name : o.kind.c_str()) : o.type == "effect" ? std::string("Effect: ") + (effect_of(o.kind) ? effect_of(o.kind)->name : o.kind.c_str()) : o.type == "mover" ? std::string(MOVER_KINDS[mover_kind_of(o.kind)].name) + " " + std::to_string(o.mid) : o.type == "lever" ? std::string("Lever") : o.type == "timer" ? std::string("Timer") : o.type == "counter" ? std::string("Counter") : "Launch pad";
 }
 static ImVec4 obj_mark(const Obj& o) {                     // its colour mark in the list (as the Game models tiles)
     static const ImVec4 GC[5] = {{0.55f, 0.55f, 0.55f, 1}, {0.75f, 0.5f, 0.22f, 1}, {0.78f, 0.68f, 0.2f, 1}, {0.25f, 0.5f, 0.85f, 1}, {0.3f, 0.7f, 0.35f, 1}};
@@ -5285,25 +6202,43 @@ static void place_extras(Obj& o) {
         if (obj_locked(o)) ImGui::TextColored(ImVec4(1, 0.8f, 0.4f, 1), "Its layer is locked: it is not moved in the 3D view.");
     }
     if (o.type == "finish" || o.type == "checkpoint") return;
-    if (g_along_open) { ImGui::SetNextItemOpen(true); g_along_open = false; }
-    if (!ImGui::CollapsingHeader("Copies along the road")) return;
-    ImGui::PushItemWidth(-1);
-    ImGui::TextDisabled("Every"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
-    ImGui::DragFloat("##alstep", &g_along_step, 0.5f, 4, 400, "%.0f");
-    ImGui::TextDisabled("For"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
-    ImGui::DragFloat("##allen", &g_along_len, 2, 10, 20000, "%.0f");
-    const char* sides[] = {"Its side", "Both sides"};
-    ImGui::TextDisabled("Sides"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
-    ImGui::Combo("##alside", &g_along_side, sides, 2);
-    ImGui::PopItemWidth();
-    const int k = E.obj, n = along_copies(k, false);
-    ImGui::BeginDisabled(n == 0);
-    if (ImGui::Button(n ? ("Place " + std::to_string(n) + " copies").c_str() : "No road near it", ImVec2(-1, 26))) {
-        E.snapshot(); along_copies(k, true); E.obj = k; E.changed();
-        g_status = "Placed " + std::to_string(n) + " copies along the road (Ctrl+Z takes them away).";
+    if (rep_ok(o)) {                                     // repeat (see Obj rep_n)
+        bool on = o.rep_on;
+        if (ImGui::Checkbox("Repeat it", &on)) { E.snapshot(); o.rep_on = on; if (on && o.rep_n < 2) { o.rep_n = 3; o.rep_dir = 0; } E.changed(); }
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copies of it in a row (a fence, a wall ...), shown as you change them.\nDrag a side handle in the view to add or take away copies that way.");
+        if (on) {
+            ImGui::TextDisabled("Copies"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
+            int n = o.rep_n; if (ImGui::SliderInt("##repn", &n, 1, 100, "%d in all")) { o.rep_n = n; E.geo_dirty = true; E.dirty = true; }
+            if (ImGui::IsItemActivated()) E.snapshot(); if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
+            static const char* DIRS[4] = {"Right (across)", "Left (across)", "Forward (along)", "Back (along)"};
+            ImGui::TextDisabled("Way"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
+            if (ImGui::BeginCombo("##repd", DIRS[std::clamp(o.rep_dir, 0, 3)])) {
+                for (int i = 0; i < 4; i++) if (ImGui::Selectable(DIRS[i], i == o.rep_dir)) { E.snapshot(); o.rep_dir = i; E.changed(); }
+                ImGui::EndCombo();
+            }
+            ImGui::TextDisabled("Gap"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);
+            if (ImGui::DragFloat("##repg", &o.rep_gap, 0.02f, -50.0f, 200.0f, "%.2f")) { E.geo_dirty = true; E.dirty = true; }
+            if (ImGui::IsItemActivated()) E.snapshot(); if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Space between the copies (below 0: they overlap). Ctrl: slower.");
+            ImGui::TextDisabled("Curve"); ImGui::SameLine(80); ImGui::SetNextItemWidth(-1);   // (user 2026-12-10: "make a curve
+            if (ImGui::SliderFloat("##repb", &o.rep_bend, -45.0f, 45.0f, "%.1f deg a copy")) { E.geo_dirty = true; E.dirty = true; }   //  with the repeated objects")
+            if (ImGui::IsItemActivated()) E.snapshot(); if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each copy turned this much more than the one before: the row curves round (a fence round a bend).\n0: straight. Ctrl+click: type a value.");
+            ImGui::TextDisabled("Start"); ImGui::SameLine(80); ImGui::SetNextItemWidth((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2);
+            if (ImGui::DragFloat("##repo0", &o.rep_off[0], 0.02f, -100.0f, 100.0f, "across %.2f")) { E.geo_dirty = true; E.dirty = true; }
+            if (ImGui::IsItemActivated()) E.snapshot(); if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Where each copy starts from the one before: shifted this far sideways\n(a model whose copies step off to one side: move them back in line). Ctrl: slower.");
+            ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
+            if (ImGui::DragFloat("##repo1", &o.rep_off[1], 0.02f, -100.0f, 100.0f, "up %.2f")) { E.geo_dirty = true; E.dirty = true; }
+            if (ImGui::IsItemActivated()) E.snapshot(); if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Each copy this much higher (or lower) than the one before: a row up a slope. Ctrl: slower.");
+            if (o.rep_bend != 0 || o.rep_off[0] != 0 || o.rep_off[1] != 0) {
+                if (ImGui::SmallButton("Straight again##repz")) { E.snapshot(); o.rep_bend = 0; o.rep_off[0] = o.rep_off[1] = 0; E.changed(); }
+            }
+        }
     }
-    ImGui::EndDisabled();
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("From the road point nearest it, along the road's way: at its distance from the middle, turned with the road.");
+    // ("Copies along the road" taken out: user 2026-12-10, "Remove the old "copies along the road" feature" - Repeat it
+    //  with its Curve does rows now)
 }
 // ---- the measure tool (M): two clicks; the distance, the flat distance and the height between them
 static bool g_meas_on = false; static int g_meas_n = 0; static V3 g_meas[2];
@@ -5358,7 +6293,6 @@ static void drive_step(Cam& cam, float dt) {
             if (k == g_drive_pad && g_drive_cool > 0) continue;
             const float r = o.yaw * 0.01745329f, fx = sinf(r), fz = cosf(r), ux = g_drive_p.x - o.x, uz = g_drive_p.z - o.z;
             if (std::fabs(ux * fx + uz * fz) > 5 || std::fabs(ux * fz - uz * fx) > std::max(3.0f, o.size) + 1 || std::fabs(g_drive_p.y - o.y) > 6) continue;
-            if (!o.pad_anydir && g_drive_d[0] * fx + g_drive_d[1] * fz < 0.3f) continue;
             g_drive_pad = k; g_drive_cool = 1.0f;
             if (o.type == "boost") { g_drive_boost = 1.5f; continue; }
             float tot = o.lchance; for (auto& L : o.lands) tot += std::max(0.0f, L[3]);
@@ -5404,7 +6338,7 @@ static int g_ux_open = 0, g_ux_test = 0;   // (tests: --viewmenu 1 / --hist 2 op
 static std::string type_name(const std::string& t) {
     static const std::map<std::string, std::string> N = {{"item", "Item box"}, {"row", "Row of item boxes"}, {"potion", "Potion"}, {"boost", "Speed pad"},
         {"launch", "Launch pad"}, {"creature", "Creature"}, {"knight", "Knight"}, {"scenery", "Game model"}, {"model", "Model"}, {"sign", "Sign"},
-        {"house", "House"}, {"plant", "Plant"}, {"piece", "Piece"}, {"shape", "Shape"}, {"sound", "Sound"}, {"mover", "Mover"}, {"lever", "Lever"}, {"timer", "Timer"},
+        {"house", "House"}, {"plant", "Plant"}, {"piece", "Piece"}, {"shape", "Shape"}, {"sound", "Sound"}, {"effect", "Effect"}, {"mover", "Mover"}, {"lever", "Lever"}, {"timer", "Timer"},
         {"counter", "Counter"}, {"breakable", "Breakable"}, {"finish", "Finish line"}, {"checkpoint", "Checkpoint"}};
     auto it = N.find(t); return it == N.end() ? t : it->second;
 }
@@ -5527,7 +6461,40 @@ static std::vector<V3> g_wclicks; static bool g_newroad_arg;
 static float g_scroll_arg = -1;                          // (tests) --scroll y: the tool panel scrolled to y (shots)
 // (tests) --wcol <file>: that .wcol in the collision view (as if an export made it); --wcoldump <file>: its polygons
 // written as the F1 tool's SNC_TOOLDUMP; --coltint n, --colarrows: view settings; --check: Check collision at start
-static bool g_ground_ready = false;                      // (--export waits for it: the ground built and an old project's racing line turned over first)
+static bool g_ground_ready = false;
+static int g_ahead_press = -1;
+static bool g_ahead_off = false;                         // (tests: --shot runs build nothing ahead, unless SNC_AHEAD)
+// the build-ahead's start: a second after the last edit or click, while the editor has the keyboard, the track has no
+// errors and nothing else is being built (the track's key is made once per pause: start_export's own check)
+static void ahead_tick(bool focused) {
+    static double last_act = 0; static bool need = true; static int rev0 = -1, grev0 = -1;
+    if (!g_test_ahead || g_ahead_off) return;
+    const ImGuiIO& io = ImGui::GetIO(); const double now = ImGui::GetTime();
+    bool act = ImGui::IsAnyItemActive() || io.MouseDown[0] || io.MouseDown[1] || io.MouseDown[2] || E.geo_dirty;
+    if (E.rev != rev0 || E.ground_rev != grev0) {
+        rev0 = E.rev; grev0 = E.ground_rev; act = true;
+        if (g_build_job.running() && g_build_ahead) {     // (a build-ahead of the track before this edit: stopped now, not
+            g_build_job.kill(); g_build_ahead = false; g_test_key_pending.clear();   //  left to finish under the next drag)
+            if (getenv("SNC_TESTKEYLOG")) fprintf(stderr, "testkey: the build-ahead stopped (the track changed)%c", 10);
+        }
+    }
+    if (act) { last_act = now; need = true; return; }
+    static const bool force = getenv("SNC_AHEAD") != nullptr;   // (tests: a --shot run has no keyboard focus)
+    if (!need || now - last_act < 1.0 || (!focused && !force) || !g_ground_ready) return;
+    if (build_busy() || g_cache_job.running() || g_prep_job.running() || E.has_errors() || g_port.empty()) return;
+    if (g_game_job.running() && now - g_game_t0 < 6.0) return;   // (a test game just started reads the pack folder: not rewritten under it)
+    need = false;
+    start_export(g_exe_dir + "test_mods", true, true);
+    if (const char* t = getenv("SNC_AHEAD_TEST"); t && g_ahead_press < 0 && g_build_ahead) g_ahead_press = atoi(t);   // (tests)
+}
+// (tests) SNC_AHEAD_TEST=<frames>[,edit]: Test pressed that many frames after the first build-ahead started; "edit":
+// the track changed first (its name), so the build-ahead is of an older state
+static void ahead_test_tick() {
+    if (g_ahead_press < 0 || g_ahead_press-- > 0) return;
+    g_ahead_press = -2;
+    if (strstr(getenv("SNC_AHEAD_TEST"), "edit")) { E.trk.name += "x"; E.changed(); }
+    start_export(g_exe_dir + "test_mods", true);
+}                      // (--export waits for it: the ground built and an old project's racing line turned over first)
 static std::string g_wcol_arg, g_wcoldump_arg, g_budget_arg, g_testreport_arg, g_export_arg; static bool g_check_arg;   // --budget <json>: that report in the meter; --testreport <json>: a test lap of the track opened; --export <folder>: Export at start
 static float g_objmove[2]; static int g_objmove_on; static bool g_objmove_shown;    // (tests) --objmove x,z[,free]: drag the picked object there
 static float g_toph_arg;                                 // (tests) --toph h
@@ -5546,6 +6513,7 @@ static bool g_fake_mouse; static float g_fake_xy[2];         //  from x0,y0 to x
 static std::vector<std::pair<float, float>> g_ctrlclick_arg; static float g_ctrlbox_arg[4]; static bool g_ctrlbox_on;   // --ctrlclicks "x,y;..", --ctrlbox x0,y0,x1,y1 (3D view points): as Ctrl+click / Ctrl+drag
 static bool g_boxsel_on, g_mmove_on, g_mturn_on, g_mcopy_on, g_mdel_arg, g_mtest_on; static std::string g_saveprefab_arg, g_pplace_name;
 
+extern float GImGuiSliderCtrlSlow;                 // (thirdparty imgui_widgets.cpp: Ctrl held while dragging a slider: slower)
 int main(int argc, char** argv) {
     if (!SDL_Init(SDL_INIT_VIDEO)) { SDL_Log("SDL_Init: %s", SDL_GetError()); return 1; }
     g_exe_dir = SDL_GetBasePath() ? SDL_GetBasePath() : "";
@@ -5609,7 +6577,7 @@ int main(int argc, char** argv) {
             g_road_draw = true;                          // (tests: clicks draw)
             for (const std::string& c : split(argv[++i], ';')) { float x, y; if (sscanf(c.c_str(), "%f,%f", &x, &y) == 2) g_clicks.push_back({x, y}); }
         }
-        else if (a == "--shot" && v) { g_shot = argv[++i]; g_settings_ro = true; }
+        else if (a == "--shot" && v) { g_shot = argv[++i]; g_settings_ro = true; g_ahead_off = !getenv("SNC_AHEAD"); }
         else if (a == "--frames" && v) g_shot_frames = atoi(argv[++i]);
         else if (a == "--cache" && v) g_cache = argv[++i];
         else if (a == "--port" && v) g_port = argv[++i];
@@ -5706,7 +6674,7 @@ int main(int argc, char** argv) {
     SDL_GLContext ctx = SDL_GL_CreateContext(win);
     if (!ctx || !gl_load()) { SDL_Log("OpenGL 3.3: %s", SDL_GetError()); return 1; }
     SDL_GL_MakeCurrent(win, ctx); SDL_GL_SetSwapInterval(1);
-    IMGUI_CHECKVERSION(); ImGui::CreateContext();
+    IMGUI_CHECKVERSION(); ImGui::CreateContext(); GImGuiSliderCtrlSlow = 0.1f;   // (user 2026-12-09: "make pressing ctrl when dragging sliders to change them slower")
     ImGuiIO& io = ImGui::GetIO(); io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
     {   // the look: Windows' Segoe UI (else ImGui's own font), neutral greys, one blue for what is picked or on
@@ -5737,7 +6705,7 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL3_InitForOpenGL(win, ctx); ImGui_ImplOpenGL3_Init("#version 330");
 
     GLuint p_line = shader(VS_LINE, FS_LINE), p_mesh = shader(VS_MESH, FS_MESH);
-    Lines grid, marks, road_lines, edge_lines, ground_wire; Tris road_tris, zone_tris, ground_tris, fill_tris;
+    Lines grid, marks, road_lines, edge_lines, ground_wire, trig_lines; Tris road_tris, zone_tris, ground_tris, fill_tris;
     {   std::vector<LVtx> v;                                  // grid: 4000 x 4000, every 20 (major 100), axes
         for (int i = -100; i <= 100; i++) {
             if (i == 0) continue;
@@ -5755,6 +6723,7 @@ int main(int argc, char** argv) {
     E.new_track();
     if (!g_open_arg.empty()) open_project(g_open_arg);
     if (g_road0 > 0 && g_road0 <= (int)E.trk.roads.size()) E.road = g_road0 - 1;
+    if (const char* rs = getenv("SNC_ROADSPLIT")) { int r = 0, k = 0; if (sscanf(rs, "%d,%d", &r, &k) == 2) fprintf(stderr, "roadsplit %d %d: %d%c", r, k, (int)road_split(r - 1, k - 1), 10); E.geo_dirty = true; if (!g_save_arg.empty()) save_project(g_save_arg); }   // (tests: road r, point k, 1-based)
     if (g_selobj_arg >= 0 && g_selobj_arg < (int)E.trk.objects.size()) E.obj = g_selobj_arg;
     if (g_mvprev_arg >= 0) E.mv_preview = std::min(1.0f, g_mvprev_arg);
     else if (!g_last_project.empty() && file_exists(g_last_project) && g_shot.empty() && !g_new_arg) open_project(g_last_project);
@@ -5782,12 +6751,92 @@ int main(int argc, char** argv) {
         }
         return "breakable:" + a.name;
     };
-    auto thumb_of = [&](const Asset& a) {
+    // a game model's picture for the lists: drawn here by the 3D view's own shader, with its textures (user 2026-12-10,
+    // "Make game model list show the models more accurately. Currently most of them seem extremely low poly versions in
+    // the preview": the cache's thumbs are flat-coloured triangles), a few a frame, kept in cache/thumbs_gl/; the old
+    // picture until then
+    static int thumb_budget = 0; static GLuint thumb_fbo = 0;
+    auto thumb_render = [&](const Asset& a) -> GLuint {
+        const int S = 256, O = 128;
+        Mesh m; if (!load_mesh(a, m) || m.cp.empty()) { m.free_gl(); return 0; }
+        GLint fb0 = 0, vp0[4], prog0 = 0, vao0 = 0, tex0 = 0; GLfloat cc0[4];
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fb0); glGetIntegerv(GL_VIEWPORT, vp0); glGetIntegerv(GL_CURRENT_PROGRAM, &prog0);
+        glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao0); glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex0); glGetFloatv(GL_COLOR_CLEAR_VALUE, cc0);
+        const GLboolean dt0 = glIsEnabled(GL_DEPTH_TEST), bl0 = glIsEnabled(GL_BLEND), sc0 = glIsEnabled(GL_SCISSOR_TEST), cf0 = glIsEnabled(GL_CULL_FACE);
+        GLboolean dm0 = GL_TRUE; glGetBooleanv(GL_DEPTH_WRITEMASK, &dm0);
+        if (!thumb_fbo) {
+            GLuint rb[2]; G.GenFramebuffers(1, &thumb_fbo); G.BindFramebuffer(GL_FRAMEBUFFER, thumb_fbo); G.GenRenderbuffers(2, rb);
+            G.BindRenderbuffer(GL_RENDERBUFFER, rb[0]); G.RenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, S, S);
+            G.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb[0]);
+            G.BindRenderbuffer(GL_RENDERBUFFER, rb[1]); G.RenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, S, S);
+            G.FramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, rb[1]);
+        }
+        // a 3/4 view from above, orthographic, fitted to the model's corners (mirrored as the 3D view draws game space)
+        const float yaw = -2.45f, pit = 0.48f;
+        const float f3[3] = {sinf(yaw) * cosf(pit), -sinf(pit), -cosf(yaw) * cosf(pit)};
+        const float ctr[3] = {(m.lo[0] + m.hi[0]) / 2, (m.lo[1] + m.hi[1]) / 2, (m.lo[2] + m.hi[2]) / 2};
+        const M4 V = look_at(ctr, f3);
+        float x0 = 1e30f, x1 = -1e30f, y0 = 1e30f, y1 = -1e30f, d0 = 1e30f, d1 = -1e30f;
+        for (size_t i = 0; i + 2 < m.cp.size(); i += 3) {
+            const float* p = &m.cp[i];
+            const float vx = V.m[0] * p[0] + V.m[4] * p[1] + V.m[8] * p[2] + V.m[12], vy = V.m[1] * p[0] + V.m[5] * p[1] + V.m[9] * p[2] + V.m[13],
+                        vz = V.m[2] * p[0] + V.m[6] * p[1] + V.m[10] * p[2] + V.m[14];
+            x0 = std::min(x0, vx); x1 = std::max(x1, vx); y0 = std::min(y0, vy); y1 = std::max(y1, vy); d0 = std::min(d0, -vz); d1 = std::max(d1, -vz);
+        }
+        const float e = std::max(1e-3f, std::max(x1 - x0, y1 - y0) * 0.5f * 1.1f), cx = (x0 + x1) / 2, cy = (y0 + y1) / 2, n = d0 - 1, f = d1 + 1;
+        M4 P{}; P.m[0] = -1 / e; P.m[12] = cx / e; P.m[5] = 1 / e; P.m[13] = -cy / e; P.m[10] = -2 / (f - n); P.m[14] = -(f + n) / (f - n); P.m[15] = 1;
+        const M4 mvp = mul(P, V);
+        G.BindFramebuffer(GL_FRAMEBUFFER, thumb_fbo); glViewport(0, 0, S, S);
+        glDisable(GL_SCISSOR_TEST); glDisable(GL_BLEND); glDisable(GL_CULL_FACE); glEnable(GL_DEPTH_TEST); glDepthMask(GL_TRUE);
+        glClearColor(0, 0, 0, 0); glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+        G.UseProgram(p_mesh);
+        M4 I{}; I.m[0] = I.m[5] = I.m[10] = I.m[15] = 1;
+        G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, mvp.m);
+        G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_model"), 1, GL_FALSE, I.m);
+        for (const char* u : {"u_clip", "u_clip2", "u_clip3"}) G.Uniform4f(G.GetUniformLocation(p_mesh, u), 0, 0, 0, 1);
+        G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvoff"), 0, 0); G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), 0, 0);
+        G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), 0, 0, 0); G.Uniform1i(G.GetUniformLocation(p_mesh, "u_va"), 0);
+        G.Uniform4f(G.GetUniformLocation(p_mesh, "u_fog"), 0, 0, 0, 0); G.Uniform4f(G.GetUniformLocation(p_mesh, "u_over"), 0, 0, 0, 0);
+        G.Uniform1i(G.GetUniformLocation(p_mesh, "u_over_auto"), 0); G.Uniform1i(G.GetUniformLocation(p_mesh, "u_tex"), 0);
+        G.ActiveTexture(GL_TEXTURE0); G.BindVertexArray(m.vao);
+        for (auto& pt : m.parts) {
+            G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0); glBindTexture(GL_TEXTURE_2D, pt.tex);
+            glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+        }
+        std::vector<uint8_t> px((size_t)S * S * 4), out((size_t)O * O * 4);
+        glPixelStorei(GL_PACK_ALIGNMENT, 1); glReadPixels(0, 0, S, S, GL_RGBA, GL_UNSIGNED_BYTE, px.data());
+        for (int y = 0; y < O; y++) for (int x = 0; x < O; x++) {   // (2 x 2 down, alpha weighted; rows flipped: GL's are bottom up)
+            int c[4] = {0, 0, 0, 0};
+            for (int q = 0; q < 4; q++) { const uint8_t* s = &px[((size_t)(S - 1 - (2 * y + q / 2)) * S + 2 * x + q % 2) * 4]; for (int k = 0; k < 3; k++) c[k] += s[k] * s[3]; c[3] += s[3]; }
+            uint8_t* d = &out[((size_t)y * O + x) * 4];
+            for (int k = 0; k < 3; k++) d[k] = (uint8_t)(c[3] ? c[k] / c[3] : 0); d[3] = (uint8_t)(c[3] / 4);
+        }
+        G.BindFramebuffer(GL_FRAMEBUFFER, fb0); glViewport(vp0[0], vp0[1], vp0[2], vp0[3]); G.UseProgram(prog0); G.BindVertexArray(vao0);
+        glBindTexture(GL_TEXTURE_2D, tex0); glClearColor(cc0[0], cc0[1], cc0[2], cc0[3]); glDepthMask(dm0);
+        (dt0 ? glEnable : glDisable)(GL_DEPTH_TEST); (bl0 ? glEnable : glDisable)(GL_BLEND); (sc0 ? glEnable : glDisable)(GL_SCISSOR_TEST); (cf0 ? glEnable : glDisable)(GL_CULL_FACE);
+        m.free_gl();
+        SDL_CreateDirectory((g_cache + "/thumbs_gl").c_str());
+        if (SDL_Surface* s = SDL_CreateSurfaceFrom(O, O, SDL_PIXELFORMAT_RGBA32, out.data(), O * 4)) { SDL_SavePNG(s, (g_cache + "/thumbs_gl/" + a.id + ".png").c_str()); SDL_DestroySurface(s); }
+        GLuint t; glGenTextures(1, &t); glBindTexture(GL_TEXTURE_2D, t);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4); glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, O, O, 0, GL_RGBA, GL_UNSIGNED_BYTE, out.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glBindTexture(GL_TEXTURE_2D, tex0);
+        return t;
+    };
+    auto thumb_of = [&](const Asset& a) -> GLuint {
         auto it = g_thumbs.find(a.id);
-        if (it == g_thumbs.end()) it = g_thumbs.emplace(a.id, load_png(g_cache + "/" + a.thumb)).first;
-        return it->second;
+        if (it != g_thumbs.end()) return it->second;
+        const std::string gp = g_cache + "/thumbs_gl/" + a.id + ".png";
+        GLuint t = file_exists(gp) ? load_png(gp) : 0;
+        if (!t && thumb_budget > 0) { thumb_budget--; t = thumb_render(a); }
+        if (t) return g_thumbs.emplace(a.id, t).first->second;
+        auto o = g_thumbs_old.find(a.id);                     // (not drawn yet: the cache's flat picture meanwhile)
+        if (o == g_thumbs_old.end()) o = g_thumbs_old.emplace(a.id, load_png(g_cache + "/" + a.thumb)).first;
+        return o->second;
     };
     char psearch[64] = "";                               // (the Game models search)
+    if (const char* s = getenv("SNC_PSEARCH")) snprintf(psearch, sizeof psearch, "%s", s);   // (tests)
     g_camp = &cam; cam_from_track(E.trk);                // (the track opened at the start: its saved camera)
     if (g_top_arg) cam.top = true;
     if (g_toph_arg > 0) cam.top_h = g_toph_arg;
@@ -5810,7 +6859,7 @@ int main(int argc, char** argv) {
         bool has = false; for (auto& a : g_assets) has |= a.name == "PickupPumpkinBomb";   //  models: read again once, in the background)
         if (!has) start_cache_build();
     }
-    g_test_headless = g_test_at_start && !g_shot.empty();
+    g_test_headless = (g_test_at_start || getenv("SNC_AHEAD_TEST")) && !g_shot.empty();
     bool test_pending = g_test_at_start;
     Uint64 last = SDL_GetTicksNS(); float fps = 60;
     const float TOP = 58, BOT = 52; float LEFT = g_left_w;   // (LEFT follows the left panel's width)
@@ -5833,6 +6882,28 @@ int main(int argc, char** argv) {
     // (the eye dropper) the texture of what the mouse points at: the nearest of the ground, roads, paths, houses, pieces and
     // shapes (their batches' triangles) and the game models drawn last frame (g_drop_draws), as "<level>:<name>" (or a
     // generated "tt_*"); "" none (*what: what was hit, "" nothing)
+    auto face_pick = [&](float mx, float my, std::string* key) -> bool {   // the picked object's face under the mouse (face_list)
+        float s[3], u[3]; basis(fwd, s, u);
+        float nx = (mx - vp_x) / vp_w * 2 - 1, ny = 1 - (my - vp_y) / vp_h * 2, t = tanf(1.05f / 2);
+        float d[3]; for (int k = 0; k < 3; k++) d[k] = fwd[k] - s[k] * nx * t * vp_w / vp_h + u[k] * ny * t;
+        const float dl = sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]); for (int k = 0; k < 3; k++) d[k] /= dl;
+        float best = 1e30f; bool got = false;
+        for (auto& [k, tris] : face_list(E.obj))
+            for (size_t i = 0; i + 2 < tris.size(); i += 3) {
+                const V3 &a = tris[i], &b = tris[i + 1], &c = tris[i + 2];
+                const float e1[3] = {b.x - a.x, b.y - a.y, b.z - a.z}, e2[3] = {c.x - a.x, c.y - a.y, c.z - a.z};
+                const float p[3] = {d[1] * e2[2] - d[2] * e2[1], d[2] * e2[0] - d[0] * e2[2], d[0] * e2[1] - d[1] * e2[0]};
+                const float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2];
+                if (fabsf(det) < 1e-12f) continue;
+                const float inv = 1 / det, tv[3] = {eye[0] - a.x, eye[1] - a.y, eye[2] - a.z};
+                const float uu = (tv[0] * p[0] + tv[1] * p[1] + tv[2] * p[2]) * inv; if (uu < 0 || uu > 1) continue;
+                const float q[3] = {tv[1] * e1[2] - tv[2] * e1[1], tv[2] * e1[0] - tv[0] * e1[2], tv[0] * e1[1] - tv[1] * e1[0]};
+                const float vv = (d[0] * q[0] + d[1] * q[1] + d[2] * q[2]) * inv; if (vv < 0 || uu + vv > 1) continue;
+                const float h = (e2[0] * q[0] + e2[1] * q[1] + e2[2] * q[2]) * inv;
+                if (h > 0 && h < best) { best = h; *key = k; got = true; }
+            }
+        return got;
+    };
     auto drop_pick = [&](float mx, float my, std::string* what) -> std::string {
         float s[3], u[3]; basis(fwd, s, u);
         float nx = (mx - vp_x) / vp_w * 2 - 1, ny = 1 - (my - vp_y) / vp_h * 2, t = tanf(1.05f / 2);
@@ -6051,7 +7122,7 @@ int main(int argc, char** argv) {
             if (g_gb == GB_STITCH || g_gb == GB_UNSTITCH) {    // (the Stitch mode: Alt the other one)
                 if (E.trk.ground_auto) return;
                 const bool st = (g_gb == GB_STITCH) != alt_held();
-                if (st) ground_tidy_prep(E.trk);
+                ground_tidy_prep(E.trk);                   // (both: the terrain shapes' own cells, GROUND_OWN)
                 if (ground_stitch_brush(E.net, E.trk.ground_edits, h.x, h.z, g_gb_r, st) > 0) { E.ground_rev++; E.dirty = true; }
                 return;
             }
@@ -6127,6 +7198,7 @@ int main(int argc, char** argv) {
             return;
         }
         g_area.p = {{h.x, h.z}, {h.x, h.z}}; g_area_drag = true; g_area_y = h.y;
+        g_area.ang = g_camp && !g_camp->top ? g_camp->yaw : 0.0f;   // (a rectangle square to the view)
     };
     auto area_move = [&](float mx, float my) {
         V3 h; if (g_area.p.size() >= 2 && (ground_hit(mx, my, &h) || ray_plane(mx, my, g_area_y, &h))) g_area.p[1] = {h.x, h.z};
@@ -6454,8 +7526,7 @@ int main(int argc, char** argv) {
         if (!hand_line_used(E.trk) || E.geo_dirty) return false;
         if ((SDL_GetModState() & SDL_KMOD_CTRL) || g_rl_ctrl_test) {   // Ctrl: a point in or out of the group; on nothing, a box
             const int k = rl_pick(mx, my);
-            if (k < 0) { g_box = true; g_box0[0] = g_box1[0] = mx; g_box0[1] = g_box1[1] = my; return true; }
-            rl_toggle(GPt{-1, k});
+            g_box = true; g_box0[0] = g_box1[0] = mx; g_box0[1] = g_box1[1] = my; g_box_obj = -1; g_box_rl = k;   // (k: a click on it, box_end)
             return true;
         }
         const std::string before = track_to_json(E.trk);
@@ -6831,12 +7902,28 @@ int main(int argc, char** argv) {
         g_rpgiz = 0; g_col.dirty = true;
         if (track_to_json(E.trk) != E.drag_before) { E.push_undo(E.drag_before); E.redo.clear(); }
     };
+    // (x / z: across / along the way it faces - its turn only, never its tip or turn over; 2026-12-09, user: "Make it
+    //  so xyz handle arrows also rotate with the object ... they should just rotate sideways with the object")
+    auto giz_way = [&](const Obj& o, int ax, float* wx, float* wz) {
+        const float a = obj_face(o) * 0.01745329f;
+        *wx = ax == 3 ? cosf(a) : ax == 4 ? sinf(a) : 0.0f; *wz = ax == 3 ? -sinf(a) : ax == 4 ? cosf(a) : 0.0f;
+        if (fabsf(*wx) < 1e-5f) *wx = 0; if (fabsf(*wz) < 1e-5f) *wz = 0;
+    };
     auto giz_axis = [&](const Obj& o, int ax, ImVec2& f, ImVec2& t, float* units) {   // ax 2 height, 3 x, 4 z
         if (ax == 2 && (cam.top || obj_grounded(o))) return false;
-        const float L = giz_arm(giz_radius(o)) * (ax == 2 ? 1.1f : 1.0f);
+        // (a fixed size on screen, as Blender's, OGIZ_PX pixels; user 2026-12-10: "XYZ position arrows are often way too
+        //  big on big objects and when going close to an object, the arrows are too far away so they can't be dragged")
+        const V3 g = giz_foot(o);
+        float L = giz_arm(giz_radius(o));
+        {   const float fl = hypotf(fwd[0], fwd[2]), ux = fl > 1e-4f ? -fwd[2] / fl : 1.0f, uz = fl > 1e-4f ? fwd[0] / fl : 0.0f;
+            ImVec2 sa, sb;
+            if (to_screen(V3{g.x, g.y + 0.5f, g.z}, &sa) && to_screen(V3{g.x + ux, g.y + 0.5f, g.z + uz}, &sb)) {
+                const float ppu = hypotf(sb.x - sa.x, sb.y - sa.y); if (ppu > 1e-4f) L = OGIZ_PX / ppu; } }
+        L *= ax == 2 ? 1.1f : 1.0f;
         if (units) *units = L;
-        return to_screen(V3{o.x, o.y + 0.5f, o.z}, &f) &&
-               to_screen(V3{o.x + (ax == 3 ? L : 0), o.y + 0.5f + (ax == 2 ? L : 0), o.z + (ax == 4 ? L : 0)}, &t) && hypotf(t.x - f.x, t.y - f.y) >= 6;
+        float wx, wz; giz_way(o, ax, &wx, &wz);
+        return to_screen(V3{g.x, g.y + 0.5f, g.z}, &f) &&
+               to_screen(V3{g.x + wx * L, g.y + 0.5f + (ax == 2 ? L : 0), g.z + wz * L}, &t) && hypotf(t.x - f.x, t.y - f.y) >= 6;
     };
     // the turn-over ring (user 2026-12-05: "Add an visual arc line that can be used to rotate objects upside down like in
     // blender"; obj_flippable, not in the map view): Blender's rotate ring about the front-back line, round the middle of
@@ -6864,9 +7951,12 @@ int main(int argc, char** argv) {
     // is a right-handed turn about k)
     auto ring_basis = [&](int h, float* k, float* u, float* v) {
         for (int q = 0; q < 3; q++) k[q] = u[q] = v[q] = 0;
-        if (h == 6) { k[0] = 1; u[1] = 1; v[2] = 1; }
-        else if (h == 7) { k[1] = 1; u[2] = 1; v[0] = 1; }
-        else if (h == 8) { k[2] = 1; u[0] = 1; v[1] = 1; }
+        if (h >= 6 && h <= 8) {                              // (the picked object's own axes: they turn with it - user 2026-12-09,
+            Rot3 R{}; R.m[0][0] = R.m[1][1] = R.m[2][2] = 1;   //  "Make visual red, blue and green rotation spheres follow the
+            if (E.obj >= 0 && E.obj < (int)E.trk.objects.size()) R = obj_rot(E.trk.objects[E.obj]);   // object's facing direction")
+            const int a = h - 6, b = (a + 1) % 3, c = (a + 2) % 3;   // (x: y to z; up: z to x; z: x to y)
+            for (int q = 0; q < 3; q++) { k[q] = R.m[q][a]; u[q] = R.m[q][b]; v[q] = R.m[q][c]; }
+        }
         else {
             const float fl = sqrtf(fwd[0] * fwd[0] + fwd[1] * fwd[1] + fwd[2] * fwd[2]) + 1e-9f;
             for (int q = 0; q < 3; q++) k[q] = fwd[q] / fl;
@@ -6882,7 +7972,7 @@ int main(int argc, char** argv) {
         return V3{c.x + r * (u[0] * ct + v[0] * st), c.y + r * (u[1] * ct + v[1] * st), c.z + r * (u[2] * ct + v[2] * st)};
     };
     auto giz_under = [&](const Obj& o, float px, float py) -> int {   // 2 height, 3 / 4 along x / z, 1 the turn handle, 5 the middle dot (free drag), 6 the turn-over ring, 0 none
-        { ImVec2 c0; if (to_screen(V3{o.x, o.y + 0.5f, o.z}, &c0) && hypotf(c0.x - px, c0.y - py) < GIZ_MID) return 5; }
+        { ImVec2 c0; const V3 g = giz_foot(o); if (to_screen(V3{g.x, g.y + 0.5f, g.z}, &c0) && hypotf(c0.x - px, c0.y - py) < GIZ_MID) return 5; }
         int best = 0; float bd = GIZ_GRAB;
         for (int ax = 2; ax <= 4; ax++) {
             ImVec2 f, t; if (!giz_axis(o, ax, f, t, nullptr)) continue;
@@ -6978,9 +8068,23 @@ int main(int argc, char** argv) {
         return true;
     };
     // a new point on road r's line at w, after point k (its look to the next point as that point's; its bank between)
+    // (on the curve where it was: the road stays put - it and the points either side keep the curve's direction and
+    // time there, Pt tan / dur; user 2026-12-09: "Adding new road points on between 2 placed road points move the road")
     auto road_insert = [&](int r, int k, const V3& w) {
         auto& P = E.trk.roads[r].pts; const int m = (int)P.size();
+        const bool closed = E.trk.roads[r].closed && m >= 3;
         Pt n = P[k]; n.x = w.x; n.y = w.y; n.z = w.z; n.bank = (P[k].bank + P[(k + 1) % m].bank) / 2;
+        n.jump = 0; n.tunnel = P[k].tunnel;
+        if (m >= 2 && (closed || k + 1 < m) && !(E.trk.roads[r].closed && m < 3)) {
+            float bt = 0.5f, bd = 1e30f;                  // (its place on the piece: the nearest of 400)
+            for (int s = 1; s < 400; s++) { const float t = s / 400.0f; const V3 q = road_seg(P, closed, k, t);
+                const float d = (q.x - w.x) * (q.x - w.x) + (q.y - w.y) * (q.y - w.y) + (q.z - w.z) * (q.z - w.z); if (d < bd) { bd = d; bt = t; } }
+            const float h = road_dur(P, closed, k); V3 dv;
+            const V3 q = road_seg(P, closed, k, bt, &dv), v0 = road_vel(P, closed, k), v1 = road_vel(P, closed, (k + 1) % m);
+            n.x = q.x; n.y = q.y; n.z = q.z; n.tan_on = true; n.tan = V3{dv.x / h, dv.y / h, dv.z / h}; n.dur = (1 - bt) * h;
+            P[k].tan_on = true; P[k].tan = v0; P[k].dur = bt * h;
+            P[(k + 1) % m].tan_on = true; P[(k + 1) % m].tan = v1;
+        }
         P.insert(P.begin() + k + 1, n);
         return k + 1;
     };
@@ -7066,6 +8170,74 @@ int main(int argc, char** argv) {
     };
     // the Hazards tool's click: places a new pit / spin patch / zone, else picks (and drags) a zone's circle or a
     // hazard's diamond; false: nothing there
+    // zones / hazards under the mouse (user 2026-12-10): a middle dot within 12 pixels first, else the smallest one whose
+    // outline holds the mouse at its height (one inside another: the inner one; "Make selecting hazards easier")
+    auto hz_find = [&](float mx, float my, int* bz, int* bh, bool* dot = nullptr) -> bool {
+        *bz = *bh = -1; if (dot) *dot = true;
+        for (int k = 0; k < (int)E.trk.zones.size(); k++) { const Zone& z = E.trk.zones[k]; ImVec2 sp; if (to_screen(V3{z.x, z.y, z.z}, &sp) && hypotf(sp.x - mx, sp.y - my) < 12) { *bz = k; return true; } }
+        for (int k = 0; k < (int)E.trk.hazards.size(); k++) { const Hazard& h = E.trk.hazards[k]; ImVec2 sp; if (to_screen(V3{h.x, h.y, h.z}, &sp) && hypotf(sp.x - mx, sp.y - my) < 12) { *bh = k; return true; } }
+        if (dot) *dot = false;
+        auto in_poly = [](const std::vector<std::array<float, 2>>& P, float x, float z, float* area) {
+            bool in = false; float a = 0;
+            for (size_t i = 0, j = P.size() - 1; i < P.size(); j = i++) {
+                if ((P[i][1] > z) != (P[j][1] > z) && x < (P[j][0] - P[i][0]) * (z - P[i][1]) / (P[j][1] - P[i][1]) + P[i][0]) in = !in;
+                a += P[j][0] * P[i][1] - P[i][0] * P[j][1];
+            }
+            *area = fabsf(a) / 2; return in;
+        };
+        float ba = 1e30f;
+        for (int k = 0; k < (int)E.trk.zones.size(); k++) {
+            const Zone& z = E.trk.zones[k]; V3 g; if (!ray_plane(mx, my, z.y, &g)) continue;
+            const ZoneG f = zone_frame(z); std::vector<std::array<float, 2>> P;
+            for (auto& p : zone_local_outline(z)) P.push_back({z.x + p[0] * f.ux + p[1] * f.vx, z.z + p[0] * f.uz + p[1] * f.vz});
+            float a; if (in_poly(P, g.x, g.z, &a) && a < ba) { ba = a; *bz = k; *bh = -1; }
+        }
+        for (int k = 0; k < (int)E.trk.hazards.size(); k++) {
+            const Hazard& h = E.trk.hazards[k]; V3 g; if (!ray_plane(mx, my, h.y, &g)) continue;
+            float a; if (in_poly(pit_outline(h), g.x, g.z, &a) && a < ba) { ba = a; *bh = k; *bz = -1; }
+        }
+        return *bz >= 0 || *bh >= 0;
+    };
+    // the picked zone's / hazard's arrows (1 x, 2 up, 3 z; 80 pixels) and its turn ring (4; user 2026-12-10: "Hazard zones
+    // are missing XYZ position arrows and rotation spheres")
+    auto hzg_c = [&](V3* c, float* yaw) -> bool {
+        const bool hp = E.haz >= 0 && E.haz < (int)E.trk.hazards.size(), zp = !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
+        if (hp) { const Hazard& h = E.trk.hazards[E.haz]; *c = V3{h.x, h.y, h.z}; if (yaw) *yaw = h.yaw; return true; }
+        if (zp) { const Zone& z = E.trk.zones[E.zone]; *c = V3{z.x, z.y, z.z}; if (yaw) *yaw = z.yaw; return true; }
+        return false;
+    };
+    auto hzg_ppu = [&](const V3& c) -> float {
+        const float fl = hypotf(fwd[0], fwd[2]), ux = fl > 1e-4f ? -fwd[2] / fl : 1.0f, uz = fl > 1e-4f ? fwd[0] / fl : 0.0f;
+        ImVec2 sa, sb; if (!to_screen(c, &sa) || !to_screen(V3{c.x + ux, c.y, c.z + uz}, &sb)) return 0.0f;
+        return hypotf(sb.x - sa.x, sb.y - sa.y);
+    };
+    auto hzg_end = [&](int q, ImVec2* f, ImVec2* t, float* units) -> bool {
+        V3 c; if (!hzg_c(&c, nullptr)) return false;
+        const float ppu = hzg_ppu(c); if (ppu < 1e-4f) return false;
+        const float L = (q == 2 ? 88.0f : 80.0f) / ppu; if (units) *units = L;
+        V3 e = c; (q == 1 ? e.x : q == 2 ? e.y : e.z) += L;
+        return to_screen(c, f) && to_screen(e, t);
+    };
+    auto hzg_ring = [&](std::vector<ImVec2>& pts) -> bool {
+        pts.clear(); V3 c; if (!hzg_c(&c, nullptr)) return false;
+        const float ppu = hzg_ppu(c); if (ppu < 1e-4f) return false;
+        const float R = 58.0f / ppu;
+        for (int k = 0; k <= 48; k++) { ImVec2 sp; if (!to_screen(V3{c.x + R * cosf(6.2831853f * k / 48), c.y, c.z + R * sinf(6.2831853f * k / 48)}, &sp)) return false; pts.push_back(sp); }
+        return true;
+    };
+    auto hzg_under = [&](float mx, float my) -> int {
+        auto seg = [](float px, float py, ImVec2 a, ImVec2 b) { const float dx = b.x - a.x, dy = b.y - a.y, l2 = dx * dx + dy * dy;
+            const float t = l2 > 1e-6f ? std::clamp(((px - a.x) * dx + (py - a.y) * dy) / l2, 0.0f, 1.0f) : 0.0f; return hypotf(px - a.x - dx * t, py - a.y - dy * t); };
+        for (int q = 1; q <= 3; q++) { ImVec2 f, t; if (hzg_end(q, &f, &t, nullptr) && hypotf(mx - f.x, my - f.y) > 13 && seg(mx, my, f, t) < 7) return q; }
+        std::vector<ImVec2> P; if (hzg_ring(P)) for (size_t k = 0; k + 1 < P.size(); k++) if (seg(mx, my, P[k], P[k + 1]) < 6) return 4;
+        return 0;
+    };
+    // a zone / hazard grabbed by its dot or inside: it moves only once the mouse has gone 4 pixels, keeping where it was
+    // held (user 2026-12-10: "Clicking on the small dot in the middle of the hazard zone, starts moving it immediately")
+    auto hz_grab = [&](float mx, float my) {
+        g_hz_down[0] = mx; g_hz_down[1] = my; g_hz_moved = false; g_hz_off[0] = g_hz_off[1] = 0;
+        V3 c, g; if (hzg_c(&c, nullptr) && ray_plane(mx, my, c.y, &g)) { g_hz_off[0] = c.x - g.x; g_hz_off[1] = c.z - g.z; }
+    };
     auto hz_click = [&](float mx, float my, bool drag) -> bool {
         Road& A = E.R();
         V3 g;
@@ -7097,12 +8269,21 @@ int main(int argc, char** argv) {
             }
             return true;
         }
-        if (g_pit_draw && E.haz >= 0 && E.haz < (int)E.trk.hazards.size()) {   // a custom pit's outline: a corner per click
-            const Hazard& h = E.trk.hazards[E.haz];
+        if (g_pit_draw && ((E.haz >= 0 && E.haz < (int)E.trk.hazards.size()) || (E.zone >= 0 && E.zone < (int)E.trk.zones.size()))) {   // a custom pit's / zone's outline: a corner per click
+            const float hy = E.haz >= 0 && E.haz < (int)E.trk.hazards.size() ? E.trk.hazards[E.haz].y : E.trk.zones[E.zone].y;
             if (!g_pit_pts.empty() && g_pit_pts.size() >= 3) {   // (on the first corner: done)
-                ImVec2 s0; if (to_screen(V3{g_pit_pts[0][0], h.y, g_pit_pts[0][1]}, &s0) && hypotf(s0.x - mx, s0.y - my) < 10) { pit_draw_done(); return true; }
+                ImVec2 s0; if (to_screen(V3{g_pit_pts[0][0], hy, g_pit_pts[0][1]}, &s0) && hypotf(s0.x - mx, s0.y - my) < 10) { pit_draw_done(); return true; }
             }
-            if (place_hit(mx, my, h.y, &g)) { g_pit_pts.push_back({grid_snap(g.x), grid_snap(g.z)}); g_status = "Corner " + std::to_string(g_pit_pts.size()) + ". Enter or a click on the first corner: done. Backspace: take the last one away. Esc: stop."; }
+            if (place_hit(mx, my, hy, &g)) { g_pit_pts.push_back({grid_snap(g.x), grid_snap(g.z)}); g_status = "Corner " + std::to_string(g_pit_pts.size()) + ". Enter or a click on the first corner: done. Backspace: take the last one away. Esc: stop."; }
+            return true;
+        }
+        if (drag) if (const int q = hzg_under(mx, my)) {  // its arrows / turn ring
+            V3 c; float yaw = 0; hzg_c(&c, &yaw);
+            g_hzg = q; g_hzg_p0[0] = c.x; g_hzg_p0[1] = c.y; g_hzg_p0[2] = c.z; g_hzg_p0[3] = yaw; g_hzg_m0[0] = mx; g_hzg_m0[1] = my;
+            g_hzg_before = track_to_json(E.trk);
+            if (q <= 3) { ImVec2 f, t; float L = 1; hzg_end(q, &f, &t, &L); const float vx = t.x - f.x, vy = t.y - f.y, len = std::max(1.0f, hypotf(vx, vy));
+                          g_hzg_dir[0] = vx / len; g_hzg_dir[1] = vy / len; g_hzg_ppu = std::max(0.05f, len / L); }
+            else { V3 g; g_hzg_t0 = ray_plane(mx, my, c.y, &g) ? atan2f(g.z - c.z, g.x - c.x) : 0.0f; }
             return true;
         }
         if (drag) {                                       // the picked one's handles: drag to size it (a custom pit's corners: move them)
@@ -7113,24 +8294,14 @@ int main(int argc, char** argv) {
                     if (to_screen(hs[q], &sp) && hypotf(sp.x - mx, sp.y - my) < 9) { g_hz_handle = q; g_hz_handle_z = !hp; g_hz_handle_before = track_to_json(E.trk); return true; } }
             }
         }
-        {                                                 // a zone's circle: pick it, drag to move
-            for (int k = 0; k < (int)E.trk.zones.size(); k++) {
-                const Zone& z = E.trk.zones[k]; ImVec2 sp;
-                if (to_screen(V3{z.x, z.y, z.z}, &sp) && hypotf(sp.x - mx, sp.y - my) < 12) {
-                    E.zone = k; E.haz = -1; E.room = -1; E.sel = -1;
-                    if (drag) { E.zone_drag = true; E.drag_before = track_to_json(E.trk); }
-                    return true;
-                }
-            }
-        }
-        {                                                 // a hazard's diamond: pick it, drag to move
-            for (int k = 0; k < (int)E.trk.hazards.size(); k++) {
-                const Hazard& h = E.trk.hazards[k]; ImVec2 sp;
-                if (to_screen(V3{h.x, h.y, h.z}, &sp) && hypotf(sp.x - mx, sp.y - my) < 12) {
-                    E.haz = k; E.room = -1; E.sel = -1;
-                    if (drag) { E.haz_drag = true; E.drag_before = track_to_json(E.trk); }
-                    return true;
-                }
+        {   int bz = -1, bh = -1; bool dot = false;       // a zone / hazard: its middle dot, else inside it (hz_find)
+            if (hz_find(mx, my, &bz, &bh, &dot)) {
+                if (bz >= 0) { E.zone = bz; E.haz = -1; g_pit_draw = false; } else { E.haz = bh; E.zone = -1; }
+                E.room = -1; E.sel = -1;
+                if (drag && dot) {                        // (only its middle dot drags it freely; inside it: picked only - user
+                                                          //  2026-12-10, "you have to drag on the dot in the middle")
+                    (bz >= 0 ? E.zone_drag : E.haz_drag) = true; E.drag_before = track_to_json(E.trk); hz_grab(mx, my); }
+                return true;
             }
         }
         return false;
@@ -7139,16 +8310,44 @@ int main(int argc, char** argv) {
     // else picks an object's circle (or a launch pad's purple target) to drag
     // the object under the mouse that `ok` allows (shown in the View menu): the nearest to the eye whose triangles (as
     // drawn) or mesh box the mouse is over; none: the nearest object's spot within 10 points (tiny ones, sounds)
-    auto pick_obj = [&](float mx, float my, const std::function<bool(const Obj&)>& ok) {
+    std::function<int(float, float, const std::function<bool(const Obj&)>&)> pick_obj_raw;
+    auto pick_obj = [&](float mx, float my, const std::function<bool(const Obj&)>& ok) {   // (a repeat's copy: its object)
+        int k = pick_obj_raw(mx, my, ok);
+        if (k >= 0 && k < (int)E.trk.objects.size() && E.trk.objects[k].rep_copy) k = E.trk.objects[k].rep_parent;
+        for (int& q : g_pick_list) if (q >= 0 && q < (int)E.trk.objects.size() && E.trk.objects[q].rep_copy) q = E.trk.objects[q].rep_parent;
+        return k;
+    };
+    pick_obj_raw = [&](float mx, float my, const std::function<bool(const Obj&)>& ok) -> int {
         int best = -1; float bz = 1e30f;
         std::vector<float> hitz(E.trk.objects.size(), 1e30f);   // (each object's nearest exact hit)
         auto proj = [&](const V3& p, ImVec2* o2, float* w) {
             *w = vpm.m[3] * p.x + vpm.m[7] * p.y + vpm.m[11] * p.z + vpm.m[15];
             return to_screen(p, o2);
         };
+        // (a triangle with a corner behind the camera - close up: the mouse's ray against it in the world; user
+        //  2026-12-10, "Going too close to an object makes it unselectable". Its distance along the ray, whose step
+        //  forward is 1: the same depth as w)
+        float rd[3]; bool rd_ok = false;
+        if (!cam.top) { float s[3], u[3]; basis(fwd, s, u);
+            const float nx = (mx - vp_x) / vp_w * 2 - 1, ny = 1 - (my - vp_y) / vp_h * 2, th = tanf(1.05f / 2);
+            for (int q = 0; q < 3; q++) rd[q] = fwd[q] - s[q] * nx * th * vp_w / vp_h + u[q] * ny * th;
+            rd_ok = true; }
         auto tri = [&](const V3& a, const V3& b, const V3& c, int k) {
             ImVec2 A, B, C; float wa, wb, wc;
-            if (!proj(a, &A, &wa) || !proj(b, &B, &wb) || !proj(c, &C, &wc)) return;
+            if (!proj(a, &A, &wa) || !proj(b, &B, &wb) || !proj(c, &C, &wc)) {
+                if (!rd_ok) return;
+                const float e1[3] = {b.x - a.x, b.y - a.y, b.z - a.z}, e2[3] = {c.x - a.x, c.y - a.y, c.z - a.z};
+                const float p[3] = {rd[1] * e2[2] - rd[2] * e2[1], rd[2] * e2[0] - rd[0] * e2[2], rd[0] * e2[1] - rd[1] * e2[0]};
+                const float det = e1[0] * p[0] + e1[1] * p[1] + e1[2] * p[2]; if (fabsf(det) < 1e-9f) return;
+                const float s0[3] = {eye[0] - a.x, eye[1] - a.y, eye[2] - a.z};
+                const float u = (s0[0] * p[0] + s0[1] * p[1] + s0[2] * p[2]) / det; if (u < 0 || u > 1) return;
+                const float qv[3] = {s0[1] * e1[2] - s0[2] * e1[1], s0[2] * e1[0] - s0[0] * e1[2], s0[0] * e1[1] - s0[1] * e1[0]};
+                const float v = (rd[0] * qv[0] + rd[1] * qv[1] + rd[2] * qv[2]) / det; if (v < 0 || u + v > 1) return;
+                const float z = (e2[0] * qv[0] + e2[1] * qv[1] + e2[2] * qv[2]) / det; if (z <= 0.05f) return;
+                if (z < bz) { bz = z; best = k; }
+                if (z < hitz[k]) hitz[k] = z;
+                return;
+            }
             const float d = (B.x - A.x) * (C.y - A.y) - (B.y - A.y) * (C.x - A.x);
             if (fabsf(d) < 1e-6f) return;
             const float u = ((B.x - mx) * (C.y - my) - (B.y - my) * (C.x - mx)) / d, v = ((C.x - mx) * (A.y - my) - (C.y - my) * (A.x - mx)) / d, w = 1 - u - v;
@@ -7161,8 +8360,18 @@ int main(int argc, char** argv) {
             const Obj& o = E.trk.objects[k];
             if (!view_shows(o) || !ok(o)) continue;
             if (k < (int)g_pick_rng.size()) for (int i = g_pick_rng[k].first; i + 2 < g_pick_rng[k].second; i += 3) tri(g_pick_tris[i], g_pick_tris[i + 1], g_pick_tris[i + 2], k);
+            if (drop_picked(o)) { std::vector<V3> dt; drop_tris(k, dt); for (size_t i = 0; i + 2 < dt.size(); i += 3) tri(dt[i], dt[i + 1], dt[i + 2], k); }
             V3 c8[8];
-            if (obj_box(o, c8)) for (auto& f : BOX_FACES) { tri(c8[f[0]], c8[f[1]], c8[f[2]], k); tri(c8[f[0]], c8[f[2]], c8[f[3]], k); }
+            // (pieces: as drawn only; shapes: their own faces; a tipped / turned-over object with drawn triangles: those
+            //  only - its box is the upright box round it, far bigger; user 2026-12-10: "Selection box is not aligned on
+            //  rotated objects ... even when I purposely click way way above it, it still selects the object")
+            const bool tris = k < (int)g_pick_rng.size() && g_pick_rng[k].second > g_pick_rng[k].first;
+            if (o.type == "shape") for (const auto& P : shape_polys(o)) {
+                std::vector<V3> w; for (auto& q : P) w.push_back(shape_world(o, q));
+                for (size_t i = 1; i + 1 < w.size(); i++) tri(w[0], w[i], w[i + 1], k);
+            }
+            const bool own = (o.type == "piece" && tris) || o.type == "shape" || ((o.roll != 0 || o.pitch != 0) && (tris || drop_picked(o)));
+            if (!own && obj_box(o, c8)) for (auto& f : BOX_FACES) { tri(c8[f[0]], c8[f[1]], c8[f[2]], k); tri(c8[f[0]], c8[f[2]], c8[f[3]], k); }
         }
         {   // game objects first (items, pads, knights, creatures, levers, timers, sounds, movers, unused...; user 2026-12-04
             // "Selecting placed entities by clicking on them seems inconsistent": their shapes are small, so a click just
@@ -7178,6 +8387,7 @@ int main(int argc, char** argv) {
                     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f};
                     auto grow = [&](const V3& p) { const float q[3] = {p.x, p.y, p.z}; for (int a = 0; a < 3; a++) { lo[a] = std::min(lo[a], q[a]); hi[a] = std::max(hi[a], q[a]); } };
                     if (k < (int)g_pick_rng.size()) for (int i = g_pick_rng[k].first; i < g_pick_rng[k].second; i++) grow(g_pick_tris[i]);
+                    if (drop_picked(o)) { std::vector<V3> dt; drop_tris(k, dt); for (auto& q : dt) grow(q); }
                     V3 c8[8]; if (obj_box(o, c8)) for (auto& q : c8) grow(q);
                     if (lo[0] > hi[0]) grow(V3{o.x, o.y + 3 * o.scale, o.z});
                     ImVec2 sp;
@@ -7225,6 +8435,19 @@ int main(int argc, char** argv) {
     };
     auto obj_click = [&](float mx, float my, bool drag) {
         V3 g;
+        if (drag && rs_handles_on(tool) && g_placing_prefab < 0) {   // (the picked object's resize handles first)
+            const Obj& so = E.trk.objects[E.obj]; V3 c8[8]; ImVec2 mid;
+            const bool hm = to_screen(V3{so.x, so.y + 0.5f, so.z}, &mid);
+            if (rs_box(so, c8)) for (int q = 0; q < 5; q++) { ImVec2 sp;
+                if (so.type == "sign" && q >= 2 && q < 4) continue;
+                if (to_screen(rs_face(c8, q), &sp) && !(hm && handle_hidden(sp, mid)) && hypotf(sp.x - mx, sp.y - my) < (hm ? handle_px(sp, mid) + 4 : 9)) {
+                    g_rs_handle = q; g_rs_o0 = so; memcpy(g_rs_c8, c8, sizeof c8); g_rs_m0[0] = mx; g_rs_m0[1] = my; g_rs_before = track_to_json(E.trk); return; } }
+        }
+        if (drag && shape_handles_on(tool) && g_placing_prefab < 0)    // (the picked shape's size handles first)
+            for (int q = 0; q < shape_handles_n(E.trk.objects[E.obj]); q++) { ImVec2 sp, mid; const Obj& so = E.trk.objects[E.obj];
+                const V3 gf = giz_foot(so); const bool hm = to_screen(V3{gf.x, gf.y + 0.5f, gf.z}, &mid);
+                if (to_screen(shape_handle(so, q, nullptr), &sp) && !(hm && handle_hidden(sp, mid)) && hypotf(sp.x - mx, sp.y - my) < (hm ? handle_px(sp, mid) + 4 : 9)) {
+                    g_shp_handle = q; g_shp_o0 = E.trk.objects[E.obj]; g_shp_m0[0] = mx; g_shp_m0[1] = my; g_shp_before = track_to_json(E.trk); return; } }
         if (E.placing_obj.empty() && g_placing_prefab >= 0 && g_placing_prefab < (int)g_prefabs.size()) {
             if (!place_hit(mx, my, E.R().pts.empty() ? 4.0f : E.R().pts.back().y, &g)) return;
             E.snapshot();
@@ -7244,6 +8467,8 @@ int main(int argc, char** argv) {
             if (o.type.rfind("creature:", 0) == 0) { o.kind = o.type.substr(9); o.type = "creature"; }
             if (o.type.rfind("sound:", 0) == 0) { o.kind = o.type.substr(6); o.type = "sound"; o.yaw = 0;
                 if (const AmbientSound* a = ambient_of(o.kind); a && a->once) { o.area = true; o.tx = o.x; o.tz = o.z + 30; o.ty = obj_height(o.tx, o.tz); } }
+            if (o.type.rfind("effect:", 0) == 0) { o.kind = o.type.substr(7); o.type = "effect"; o.yaw = 0;
+                if (const EffectKind* ef = effect_of(o.kind); ef && ef->burst) o.fx_every = 3; }
             if (o.type.rfind("plant:", 0) == 0) {           // "plant:<level>:<atomic>"
                 std::string r = o.type.substr(6); size_t c2 = r.rfind(':');
                 o.level = r.substr(0, c2); o.atomic = atoi(r.c_str() + c2 + 1); o.type = "plant"; o.scale = 1; o.yaw = 0;
@@ -7341,7 +8566,7 @@ int main(int argc, char** argv) {
                 return;
             }
         }
-        if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && g_multi.size() < 2 && g_view.handles && obj_tool(tool) && view_shows(E.trk.objects[E.obj]) && !obj_locked(E.trk.objects[E.obj])) {
+        if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && (g_multi.size() < 2 || in_multi(E.obj)) && g_view.handles && obj_tool(tool) && view_shows(E.trk.objects[E.obj]) && !obj_locked(E.trk.objects[E.obj])) {
             const Obj& o = E.trk.objects[E.obj];
             const int h = giz_under(o, mx, my);              // an arrow (height, x, z: a drag along it) or the turn handle
             if (g_gizdrag_phase) fprintf(stderr, "gizclick: handle %d, picks %d%c", h, pick_obj(mx, my, [&](const Obj& q) { return obj_pickable(q, tool); }), 10);   // (tests)
@@ -7350,10 +8575,10 @@ int main(int argc, char** argv) {
                 const float vx = t.x - f.x, vy = t.y - f.y, len = std::max(1.0f, hypotf(vx, vy));
                 g_giz = drag ? h : 0; g_giz_x0 = o.x; g_giz_y0 = o.y; g_giz_z0 = o.z; g_giz_mx0 = mx; g_giz_my0 = my; g_giz_moved = false;
                 g_giz_dir[0] = vx / len; g_giz_dir[1] = vy / len; g_giz_ppu = std::max(0.05f, len / L);
-                if (drag) E.drag_before = track_to_json(E.trk);
+                if (drag) { E.drag_before = track_to_json(E.trk); grot_begin(o); }   // (a group: the others follow, gmove_apply)
                 return;
             }
-            if (h == 1) { g_giz = drag ? 1 : 0; if (drag) E.drag_before = track_to_json(E.trk); return; }
+            if (h == 1) { g_giz = drag ? 1 : 0; if (drag) { E.drag_before = track_to_json(E.trk); grot_begin(o); } return; }
             if (h >= 6 && h <= 9) {                          // a rotate ring: the mouse's way round its middle on screen
                 V3 c; float R; ImVec2 cs, p0, p1; float k[3], u[3], v[3]; ring_basis(h, k, u, v);
                 if (giz_roll(o, &c, &R) && to_screen(c, &cs) && to_screen(ring_pt(c, R, h, 0), &p0) && to_screen(ring_pt(c, R, h, 1.5707963f), &p1)) {
@@ -7362,7 +8587,7 @@ int main(int argc, char** argv) {
                     g_rot_sgn = (p0.x - cs.x) * (p1.y - cs.y) - (p0.y - cs.y) * (p1.x - cs.x) >= 0 ? 1.0f : -1.0f;
                     for (int q = 0; q < 3; q++) g_rot_axis[q] = k[q];
                     g_rot0 = obj_rot(o); g_rot0e[0] = obj_face(o); g_rot0e[1] = o.pitch; g_rot0e[2] = o.roll;
-                    g_giz = drag ? h : 0; if (drag) E.drag_before = track_to_json(E.trk);
+                    g_giz = drag ? h : 0; if (drag) { E.drag_before = track_to_json(E.trk); grot_begin(o); }
                 }
                 return;
             }
@@ -7372,7 +8597,7 @@ int main(int argc, char** argv) {
                               hypotf(mx - tcs.x, my - tcs.y) > hypotf(tes.x - tcs.x, tes.y - tcs.y) / 1.25f;
             if (h == 10 && (band || pick_obj(mx, my, [&](const Obj& q) { return obj_pickable(q, tool); }) < 0)) {   // the free turn
                 g_rot_cur = obj_rot(o); g_rot_last[0] = mx; g_rot_last[1] = my; g_rot0e[0] = obj_face(o); g_rot0e[1] = o.pitch; g_rot0e[2] = o.roll;
-                g_giz = drag ? 10 : 0; if (drag) E.drag_before = track_to_json(E.trk);
+                g_giz = drag ? 10 : 0; if (drag) { E.drag_before = track_to_json(E.trk); grot_begin(o); }
                 return;
             }
             if (h == 5) {                                    // the middle dot: dragged freely along the ground (user 2026-12-04)
@@ -7437,13 +8662,17 @@ int main(int argc, char** argv) {
             E.drag_before = track_to_json(E.trk);
             return;
         }
-        if (best >= 0) { multi_toggle(best, tool); return; }
-        g_box = true; g_box0[0] = g_box1[0] = mx; g_box0[1] = g_box1[1] = my;
+        g_box = true; g_box0[0] = g_box1[0] = mx; g_box0[1] = g_box1[1] = my; g_box_obj = best; g_box_rl = -1;   // (best: a click on it, box_end)
     };
     auto box_end = [&]() {
         g_box = false;
+        const int click_obj = g_box_obj, click_rl = g_box_rl; g_box_obj = g_box_rl = -1;
         const float x0 = std::min(g_box0[0], g_box1[0]), x1 = std::max(g_box0[0], g_box1[0]), y0 = std::min(g_box0[1], g_box1[1]), y1 = std::max(g_box0[1], g_box1[1]);
-        if (x1 - x0 < 3 && y1 - y0 < 3) return;
+        if (x1 - x0 < 3 && y1 - y0 < 3) {                   // (not moved: a Ctrl+click on what was under it)
+            if (click_obj >= 0 && click_obj < (int)E.trk.objects.size()) multi_toggle(click_obj, tool);
+            if (click_rl >= 0) rl_toggle(GPt{-1, click_rl});
+            return;
+        }
         if (tool == 8 && g_ai_tab == 0) {                   // the AI tool: the racing line's points in it join the group
             std::vector<GPt> v = rl_grouped() ? g_grp : std::vector<GPt>();
             if (v.empty() && grp_pt(grp_cur())) v.push_back(grp_cur());
@@ -7490,8 +8719,24 @@ int main(int argc, char** argv) {
                                       SDL_Event d{}; d.type = SDL_EVENT_MOUSE_BUTTON_DOWN; d.button.windowID = ev.motion.windowID; d.button.button = SDL_BUTTON_LEFT; d.button.down = true; d.button.x = x; d.button.y = y; SDL_PushEvent(&d); }
             else if (g_clicks_step == 1) { SDL_Event u{}; u.type = SDL_EVENT_MOUSE_BUTTON_UP; u.button.windowID = ev.motion.windowID; u.button.button = SDL_BUTTON_LEFT; u.button.x = x; u.button.y = y; SDL_PushEvent(&u); }
             else { { std::string l; for (int q : g_pick_list) l += " " + std::to_string(q);
-              fprintf(stderr, "pickcycle: picked %d (%s) at %.0f %.0f; under it:%s%c", E.obj, E.obj >= 0 && E.obj < (int)E.trk.objects.size() ? E.trk.objects[E.obj].type.c_str() : "-", x, y, l.c_str(), 10); } g_clicks_n--; }
+              fprintf(stderr, "pickcycle: zone %d haz %d tool %d; picked %d (%s) at %.0f %.0f; under it:%s%c", E.zone, E.haz, tool, E.obj, E.obj >= 0 && E.obj < (int)E.trk.objects.size() ? E.trk.objects[E.obj].type.c_str() : "-", x, y, l.c_str(), 10); } g_clicks_n--; }
             g_clicks_step = (g_clicks_step + 1) % 3;
+        }
+        if (static bool gp_done = false; !gp_done && getenv("SNC_GPROBE") && ++frame_no > 20 && !E.geo_dirty && g_ground.on) {   // (tests) SNC_GPROBE=x,z,r: the ground's state per cell round (x, z)
+            gp_done = true; float px = 0, pz = 0, pr = 40; sscanf(getenv("SNC_GPROBE"), "%f,%f,%f", &px, &pz, &pr);
+            const Ground& G = g_ground; const float C = GROUND_CELL; const auto own = terrain_own_cells(E.trk);
+            int n = 0, hand = 0, shp = 0, shown = 0, und = 0, joined = 0, nhas = 0, bkd = 0;
+            for (int i = (int)std::floor((px - pr) / C); i <= (int)std::ceil((px + pr) / C); i++)
+                for (int j = (int)std::floor((pz - pr) / C); j <= (int)std::ceil((pz + pr) / C); j++) {
+                    if (std::hypot(i * C - px, j * C - pz) > pr) continue;
+                    const int a = i - G.i0, b = j - G.j0; n++;
+                    hand += E.trk.ground_edits.cells.count({i, j}) ? 1 : 0; shp += own.count({i, j}) ? 1 : 0;
+                    if (a < 0 || b < 0 || a >= G.nx || b >= G.nz) continue;
+                    shown += G.cell_shown(a, b) ? 1 : 0; und += G.under[G.vi(a, b)] ? 1 : 0; nhas += G.has[G.vi(a, b)] ? 1 : 0;
+                    joined += !G.jh.empty() && G.jh[(size_t)a * G.nz + b] ? 1 : 0; bkd += !G.bk.empty() && G.bk[(size_t)a * G.nz + b] ? 1 : 0;
+                }
+            fprintf(stderr, "gprobe %.0f %.0f r %.0f (cell %.0f): %d cells, %d placed by hand, %d a terrain shape's own, %d shown, %d corners under a road, %d corners with ground, %d joined all on a road, %d backdrop%c",
+                    px, pz, pr, C, n, hand, shp, shown, und, nhas, joined, bkd, 10);
         }
         if (!g_dropat_arg.empty() && ++frame_no > 12 && !E.geo_dirty) {   // (tests) --dropat x,y: the eye dropper's pick there
             float x = vp_w / 2, y = vp_h / 2; sscanf(g_dropat_arg.c_str(), "%f,%f", &x, &y);   // ("c": the middle)
@@ -7562,6 +8807,7 @@ int main(int argc, char** argv) {
                 if (obj_box(o, c8)) { m = V3{0, 0, 0}; for (auto& q : c8) { m.x += q.x / 8; m.y += q.y / 8; m.z += q.z / 8; } }
                 if (g_gizdrag_from == 1) { const float a = obj_face(o) * 0.01745329f, r = giz_radius(o); m = V3{o.x + sinf(a) * r, o.y + 0.5f, o.z + cosf(a) * r}; }
                 if (g_gizdrag_from >= 6 && g_gizdrag_from <= 9) { V3 c; float R; if (giz_roll(o, &c, &R)) m = ring_pt(c, R, g_gizdrag_from, 0.7853982f); }   // (--gizdragring: 45 degrees round)
+                if (g_gizdrag_from == 3 || g_gizdrag_from == 4) { float wx, wz; giz_way(o, g_gizdrag_from, &wx, &wz); const float L = giz_arm(giz_radius(o)) * 0.7f; m = V3{o.x + wx * L, o.y + 0.5f, o.z + wz * L}; }   // (--gizdragring k,3|4,..: the x / z arrow)
                 if (to_screen(m, &sp)) { g_gizdrag_arg[2] += sp.x - vp_x; g_gizdrag_arg[3] += sp.y - vp_y; g_gizdrag_arg[0] = sp.x - vp_x; g_gizdrag_arg[1] = sp.y - vp_y; }
                 fprintf(stderr, "gizdragobj: object %d (%s) on screen %.0f, %.0f%c", g_gizdrag_obj, o.type.c_str(), g_gizdrag_arg[0], g_gizdrag_arg[1], 10);
                 g_gizdrag_obj = -1;
@@ -7601,8 +8847,8 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_RIGHT) g_gb_resize = false;
             if (e.type == SDL_EVENT_MOUSE_MOTION && g_gb_resize) {   // sideways: the size only (user 2026-12-08: "Only the brush size should be changing")
-                g_gb_r = std::clamp(g_gb_r0 + (e.motion.x - g_gb_mx0) * 0.5f, 2.0f, 400.0f);
-                char b[80]; snprintf(b, sizeof b, "Brush size %.0f", g_gb_r); g_status = b;
+                g_gb_r = std::clamp(g_gb_r0 + (e.motion.x - g_gb_mx0) * (g_gb_r0 < 8 ? 0.05f : 0.5f), 0.25f, 400.0f);   // (small sizes too, 0.25 up: finer steps there)
+                char b[80]; snprintf(b, sizeof b, g_gb_r < 10 ? "Brush size %.2g" : "Brush size %.0f", g_gb_r); g_status = b;
             }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_RIGHT && look) {
                 look = false; SDL_SetWindowRelativeMouseMode(win, false);
@@ -7630,7 +8876,7 @@ int main(int argc, char** argv) {
                 if (e.key.key == SDLK_LEFTBRACKET || e.key.key == SDLK_RIGHTBRACKET) {
                     const bool up = e.key.key == SDLK_RIGHTBRACKET;
                     if (shift) { g_gb_speed = std::clamp(g_gb_speed + (up ? 5.0f : -5.0f), 5.0f, 100.0f); snprintf(b, sizeof b, "Strength %.0f", g_gb_speed); }
-                    else { g_gb_r = std::clamp(up ? std::max(g_gb_r + 1, g_gb_r * 1.2f) : std::min(g_gb_r - 1, g_gb_r / 1.2f), 2.0f, 400.0f); snprintf(b, sizeof b, "Brush size %.0f", g_gb_r); }
+                    else { g_gb_r = std::clamp(up ? (g_gb_r < 5 ? g_gb_r * 1.2f : std::max(g_gb_r + 1, g_gb_r * 1.2f)) : (g_gb_r <= 6 ? g_gb_r / 1.2f : std::min(g_gb_r - 1, g_gb_r / 1.2f)), 0.25f, 400.0f); snprintf(b, sizeof b, g_gb_r < 10 ? "Brush size %.2g" : "Brush size %.0f", g_gb_r); }
                 } else if (!e.key.repeat && !shift && e.key.key >= SDLK_0 && e.key.key <= SDLK_9) {
                     const int d = (int)(e.key.key - SDLK_0);
                     g_gb_speed = d == 0 ? 100.0f : std::max(5.0f, d * 10.0f); snprintf(b, sizeof b, "Strength %.0f", g_gb_speed);
@@ -7696,8 +8942,18 @@ int main(int argc, char** argv) {
                 if (g_pit_draw) {                          // a custom pit's outline being drawn
                     if (e.key.key == SDLK_RETURN || e.key.key == SDLK_KP_ENTER) pit_draw_done();
                     else if ((e.key.key == SDLK_BACKSPACE || e.key.key == SDLK_DELETE) && !g_pit_pts.empty()) g_pit_pts.pop_back();
-                    else if (e.key.key == SDLK_ESCAPE) { g_pit_draw = false; g_pit_pts.clear(); g_status = "No new shape: the pit keeps its own."; }
+                    else if (e.key.key == SDLK_ESCAPE) { g_pit_draw = false; g_pit_pts.clear(); g_status = "No new shape: it keeps its own."; }
                     continue;
+                }
+                if (tool == 2 && !ctrl && (e.key.key == SDLK_Q || e.key.key == SDLK_E) && !ImGui::GetIO().WantTextInput) {   // Q / E: a pit / zone turned a step, as objects
+                    float* yw = E.haz >= 0 && E.haz < (int)E.trk.hazards.size() && E.trk.hazards[E.haz].kind == 0 ? &E.trk.hazards[E.haz].yaw
+                              : E.zone >= 0 && E.zone < (int)E.trk.zones.size() && (E.haz < 0 || E.haz >= (int)E.trk.hazards.size()) ? &E.trk.zones[E.zone].yaw : nullptr;
+                    if (yw) {
+                        const float st = g_turn_step > 0 ? g_turn_step : 15.0f;
+                        E.snapshot(); *yw = wrap180(roundf((*yw + (e.key.key == SDLK_Q ? -st : st)) / st) * st);
+                        if (E.haz >= 0 && E.haz < (int)E.trk.hazards.size()) pit_sync(E.trk.hazards[E.haz]);
+                        E.changed();
+                    }
                 }
                 bool hz_key = false;                       // the Hazards tool: Ctrl+C / Ctrl+V a pit, spin patch or zone (UX 13: "copy paste doesn't work on hazards")
                 if (tool == 2 && ctrl && !shift_k && e.key.key == SDLK_C) {
@@ -7738,7 +8994,13 @@ int main(int argc, char** argv) {
                     V3 c{0, 0, 0}; for (auto& o : g_clip) { c.x += o.x; c.z += o.z; } c.x /= g_clip.size(); c.z /= g_clip.size();
                     V3 g; float dx = 10, dz = 10;
                     const bool inv = io.MousePos.x > vp_x && io.MousePos.x < vp_x + vp_w && io.MousePos.y > vp_y && io.MousePos.y < vp_y + vp_h;
-                    if (inv && place_hit(io.MousePos.x, io.MousePos.y, E.R().pts.empty() ? 4.0f : E.R().pts.back().y, &g)) { dx = grid_snap(g.x) - c.x; dz = grid_snap(g.z) - c.z; }
+                    // (under the mouse; the mouse off the view or over the sky: the view's middle, else a bit ahead of the
+                    //  camera - never next to where they were copied, maybe far away; user 2026-12-10: "When copy pasting
+                    //  objects, they often go really far away and not where the cursor is located")
+                    const float y0 = E.R().pts.empty() ? 4.0f : E.R().pts.back().y;
+                    if ((inv && place_hit(io.MousePos.x, io.MousePos.y, y0, &g) && hypotf(g.x - cam.pos[0], g.z - cam.pos[2]) < 1500) ||
+                        (place_hit(vp_x + vp_w / 2, vp_y + vp_h / 2, y0, &g) && hypotf(g.x - cam.pos[0], g.z - cam.pos[2]) < 1500)) { dx = grid_snap(g.x) - c.x; dz = grid_snap(g.z) - c.z; }
+                    else { const float ax = cam.top ? 0.0f : sinf(cam.yaw), az = cam.top ? 0.0f : -cosf(cam.yaw); dx = grid_snap(cam.pos[0] + ax * 30) - c.x; dz = grid_snap(cam.pos[2] + az * 30) - c.z; }
                     E.snapshot();
                     std::vector<int> nv;
                     for (Obj o : g_clip) { obj_xform(o, 0, 0, 0, dx, dz); obj_ground(o); E.trk.objects.push_back(o); nv.push_back((int)E.trk.objects.size() - 1); }
@@ -7757,9 +9019,35 @@ int main(int argc, char** argv) {
                     E.changed(); g_status = "Settings pasted onto " + std::to_string(n) + (n == 1 ? " object." : " objects.");
                 }
                 if (ctrl && e.key.key == SDLK_S) { if (E.path.empty()) SDL_ShowSaveFileDialog(on_save, nullptr, win, PROJECT_FILTER, 1, (g_exe_dir + "projects").c_str()); else save_project(E.path); }
-                if (e.key.key == SDLK_F5 && !g_build_job.running()) start_export(g_exe_dir + "test_mods", true);
+                if (e.key.key == SDLK_F5 && !build_busy()) start_export(g_exe_dir + "test_mods", true);
                 if (e.key.key == SDLK_ESCAPE && g_drop_id) { g_drop_id = 0; g_status = "Eye dropper stopped."; }
+                if (e.key.key == SDLK_ESCAPE && g_face_on) { g_face_on = false; g_face_key.clear(); g_status = "Face picking stopped."; continue; }
                 if (e.key.key == SDLK_ESCAPE) { g_meas_on = false; g_part_pick = false; E.sel = -1; g_multi.clear(); g_grp.clear(); g_box = false; g_placing_prefab = -1; g_road_draw = false; g_placing_spawn = false; g_placing_target = -1; }
+                {   // the arrow keys: the picked object (group, pit, zone) 0.1 along the ground, as seen from the camera
+                    // (up: away from it, left: to its left; the height kept; user 2026-12-09); Shift: 1
+                    const SDL_Keycode kk = e.key.key;
+                    const int ax = kk == SDLK_RIGHT ? 1 : kk == SDLK_LEFT ? -1 : 0, az = kk == SDLK_UP ? 1 : kk == SDLK_DOWN ? -1 : 0;
+                    if ((ax || az) && !ctrl && !look && !ImGui::GetIO().WantTextInput) {
+                        const float fx = cam.top ? 0.0f : sinf(cam.yaw), fz = cam.top ? -1.0f : -cosf(cam.yaw), rx = fz, rz = -fx;   // (the view is mirrored as the game's: right on screen)
+                        // (one world axis at a time: the one nearest the way on screen; user 2026-12-10: "it should only
+                        //  move the X coordinate")
+                        float wx = fx * az + rx * ax, wz = fz * az + rz * ax;
+                        if (fabsf(wx) >= fabsf(wz)) { wx = wx < 0 ? -1.0f : 1.0f; wz = 0; } else { wz = wz < 0 ? -1.0f : 1.0f; wx = 0; }
+                        const float st = shift_k ? 1.0f : 0.1f, dx = wx * st, dz = wz * st;
+                        const bool hp = tool == 2 && E.haz >= 0 && E.haz < (int)E.trk.hazards.size();
+                        const bool zp = tool == 2 && !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
+                        const bool any = (obj_tool(tool) && (g_multi.size() >= 2 || (E.obj >= 0 && E.obj < (int)E.trk.objects.size()))) || hp || zp;
+                        if (any) {
+                            if (!e.key.repeat) E.snapshot();
+                            if (hp) { Hazard& h = E.trk.hazards[E.haz]; h.x += dx; h.z += dz; pit_sync(h); }
+                            else if (zp) { E.trk.zones[E.zone].x += dx; E.trk.zones[E.zone].z += dz; }
+                            else if (g_multi.size() >= 2) multi_move(dx, dz);
+                            else { Obj& o = E.trk.objects[E.obj]; obj_xform(o, o.x, o.z, 0, dx, dz); obj_ground(o); }
+                            E.geo_dirty = true; E.dirty = true; E.redo.clear(); E.rev++;
+                            continue;
+                        }
+                    }
+                }
                 const bool turn_q = e.key.key == SDLK_Q, turn_e = e.key.key == SDLK_E;   // Q / E: turn by the turn step (user 2026-12-04; was R)
                 const float tstep = g_turn_step > 0 ? g_turn_step : 15.0f;
                 if ((turn_q || turn_e) && !ctrl && !look && obj_tool(tool) && g_multi.size() >= 2) {   // the group about its middle
@@ -7803,6 +9091,16 @@ int main(int argc, char** argv) {
             mx *= wx; my *= wy;
             if (g_fake_mouse) { mx = g_fake_xy[0]; my = g_fake_xy[1]; }
             bool in_view = mx >= vp_x && mx < vp_x + vp_w && my >= vp_y && my < vp_y + vp_h;
+            if (g_face_on && g_face_for != E.obj) g_face_on = false;
+            if (g_face_on && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && in_view && !ui_mouse) {   // a face of the picked object
+                std::string key;
+                const bool shp = E.obj >= 0 && E.obj < (int)E.trk.objects.size() && face_own(E.trk.objects[E.obj]);   // (a shape / plain piece: One face stays on)
+                if (face_pick(mx, my, &key)) { g_face_obj = E.obj; g_face_key = key; g_face_on = shp; g_face_scroll = true;
+                                               g_status = key[0] == '#' ? "Face " + std::to_string(atoi(key.c_str() + 1) + 1) + " picked: its look is in the panel." : "Picked its part with texture " + key + "."; }
+                else if (shp) { g_face_on = false; g_face_key.clear(); }   // (a click off the shape: picks as usual)
+                else { g_status = "No face of it there - click on the picked object (Esc: stop)."; continue; }
+                if (g_face_on || !shp || !key.empty()) continue;
+            }
             if (g_drop_id && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && in_view && !ui_mouse) {   // the eye dropper
                 std::string what; const std::string v = drop_pick(mx, my, &what);
                 if (!v.empty()) { g_drop_for = g_drop_id; g_drop_id = 0; g_drop_val = v; g_drop_frame = ImGui::GetFrameCount(); g_status = "Texture copied from " + what + ": " + v.substr(v.find(':') + 1) + "."; }
@@ -7852,7 +9150,8 @@ int main(int argc, char** argv) {
                     if (g_pit_draw) near_pt = true;         // (a custom pit's outline being drawn; the picked one's handles)
                     const bool hp = E.haz >= 0 && E.haz < (int)E.trk.hazards.size(), zp = !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
                     if (hp || zp) for (const V3& q : hz_handles(zp, hp ? E.haz : E.zone)) { ImVec2 sp; if (to_screen(q, &sp) && hypotf(sp.x - mx, sp.y - my) < 9) near_pt = true; }
-                }
+                    int bz, bh; if (hzg_under(mx, my) || hz_find(mx, my, &bz, &bh)) near_pt = true;   // (its arrows / ring; inside a
+                }                                           //  zone or hazard: it, not an object under it - user 2026-12-10)
                 if (tool == 8 && g_ai_tab == 0 && (g_rl_new || (hand_line_used(E.trk) && (rl_pick(mx, my) >= 0 || rl_line_at(mx, my, nullptr))))) near_pt = true;   // (AI: the racing line's points and the line come first)
                 if (tool == 8 && g_ai_tab == 1 && (g_rp_add || rp_pick(mx, my) >= 0)) near_pt = true;   // (Respawn: its points; Add points)
                 // (the AI tool picks no objects: user 2026-12-08, "you can't accidentally select objects, entities when adjusting
@@ -7888,7 +9187,22 @@ int main(int argc, char** argv) {
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && g_gb_down && g_gstroke_n < 0) stroke_end();
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT) { if (g_area_drag) area_up(); if (g_ts_drag) shape_up(); }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && (g_pth_draw || g_pth_pt >= 0) && g_gmouse_n < 0) { path_move(mx, my); path_up(); }
-            if (obj_tool(tool) && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && in_view && !ui_mouse) {
+            if (obj_tool(tool) && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && in_view && !ui_mouse && [&] {
+                    // (a zone / hazard from the object tools when no object, nor the picked one's arrows / handles, is there:
+                    //  the Hazards tool opens on it; user 2026-12-10, "I can't select hazards in game models, triggers mode")
+                    if ((SDL_GetModState() & SDL_KMOD_CTRL) || !E.placing_obj.empty() || g_placing_prefab >= 0 || E.adding_path) return false;
+                    int bz, bh; bool dot = false; if (!hz_find(mx, my, &bz, &bh, &dot)) return false;
+                    if (E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {
+                        const Obj& so = E.trk.objects[E.obj]; if (giz_under(so, mx, my)) return false;
+                        V3 c8[8]; if (rs_box(so, c8)) for (int q = 0; q < 5; q++) { ImVec2 sp; if (to_screen(rs_face(c8, q), &sp) && hypotf(sp.x - mx, sp.y - my) < 12) return false; }
+                        if (so.type == "shape") for (int q = 0; q < shape_handles_n(so); q++) { ImVec2 sp; if (to_screen(shape_handle(so, q, nullptr), &sp) && hypotf(sp.x - mx, sp.y - my) < 12) return false; }
+                    }
+                    // (its middle dot: it, even over an object - user 2026-12-10, "make it so you can select hazards in "game
+                    //  models" and "triggers" mode"; inside it: only where no object is)
+                    if (!dot && pick_obj(mx, my, [&](const Obj& q) { return obj_pickable(q, tool); }) >= 0) return false;
+                    E.obj = -1; g_multi.clear(); tool = 2; hz_click(mx, my, true); return true;
+                }()) {}
+            else if (obj_tool(tool) && e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button == SDL_BUTTON_LEFT && in_view && !ui_mouse) {
                 if ((SDL_GetModState() & SDL_KMOD_CTRL) && E.placing_obj.empty() && g_placing_prefab < 0 && !E.adding_path) multi_click(mx, my);
                 else obj_click(mx, my, true);
             }
@@ -7943,6 +9257,7 @@ int main(int argc, char** argv) {
                         }
                         g_status = "Rotation " + std::to_string((int)roundf(obj_face(o))) + " degrees" + (snap_free() || g_turn_step <= 0 ? "" : " (hold Shift: any angle)");
                     }
+                    grot_apply(o);
                 } else if (g_giz >= 6 && g_giz <= 9) {      // a rotate ring: as the mouse goes round its middle (any number of times)
                     const float an = atan2f(my - g_rot_c[1], mx - g_rot_c[0]);
                     g_rot_acc += wrap180((an - g_rot_prev) * 57.29578f); g_rot_prev = an;
@@ -7954,6 +9269,7 @@ int main(int argc, char** argv) {
                     char b[160]; snprintf(b, sizeof b, "Turned %.0f degrees about %s; Rotation %.0f, %.0f, %.0f%s", d, g_giz == 6 ? "x" : g_giz == 7 ? "up" : g_giz == 8 ? "z" : "the view",
                                           obj_face(o), o.pitch, o.roll, snap_free() || g_turn_step <= 0 ? "" : " (hold Shift: any angle)");
                     g_status = b;
+                    grot_apply(o);
                 } else if (g_giz == 10) {                    // the free turn: the near side follows the mouse (Blender's trackball)
                     const float dx = mx - g_rot_last[0], dy = my - g_rot_last[1], dl = hypotf(dx, dy);
                     if (dl > 0.5f) {
@@ -7966,17 +9282,29 @@ int main(int argc, char** argv) {
                     }
                     char b[160]; snprintf(b, sizeof b, "Free turn: Rotation %.0f, %.0f, %.0f%s", obj_face(o), o.pitch, o.roll, snap_free() || g_turn_step <= 0 ? "" : " (hold Shift: any angle)");
                     g_status = b;
+                    grot_apply(o);
                 } else if (g_giz >= 3) {                     // along x / z: the mouse's way along the arrow
                     const float t = ((mx - g_giz_mx0) * g_giz_dir[0] + (my - g_giz_my0) * g_giz_dir[1]) / std::max(0.01f, g_giz_ppu);
-                    obj_drag_to(E.obj, g_giz == 3 ? g_giz_x0 + t : g_giz_x0, g_giz == 4 ? g_giz_z0 + t : g_giz_z0);
-                    if (g_giz == 3) o.z = g_giz_z0; else o.x = g_giz_x0;   // (the other way stays: no grid snap there)
-                    char b[96]; snprintf(b, sizeof b, "%s %.1f%s", g_giz == 3 ? "x" : "z", g_giz == 3 ? o.x : o.z, snap_free() ? "" : " (hold Shift: off the grid)");
+                    float wx, wz; giz_way(o, g_giz, &wx, &wz);
+                    char b[120];
+                    if (fabsf(wx) > 0.9999f || fabsf(wz) > 0.9999f) {   // (square to the world: along x or z as before, to the grid)
+                        const bool alx = fabsf(wx) > 0.9999f, sg = (alx ? wx : wz) > 0;
+                        obj_drag_to(E.obj, alx ? g_giz_x0 + (sg ? t : -t) : g_giz_x0, alx ? g_giz_z0 : g_giz_z0 + (sg ? t : -t));
+                        if (alx) o.z = g_giz_z0; else o.x = g_giz_x0;   // (the other way stays: no grid snap there)
+                        snprintf(b, sizeof b, "%s %.1f%s", alx ? "x" : "z", alx ? o.x : o.z, snap_free() ? "" : " (hold Shift: off the grid)");
+                    } else {                                 // (turned: along its own side, in grid steps)
+                        const float gs = g_snap_grid && !snap_free() ? GRID_SIZES[g_grid_i] : 0.0f, tt = gs > 0 ? roundf(t / gs) * gs : t;
+                        const float nx = g_giz_x0 + wx * tt, nz = g_giz_z0 + wz * tt;
+                        obj_drag_to(E.obj, nx, nz); o.x = nx; o.z = nz;
+                        snprintf(b, sizeof b, "%s %.1f%s", g_giz == 3 ? "Across" : "Along", tt, gs > 0 ? " (hold Shift: free)" : "");
+                    }
                     g_status = b;
+                    gmove_apply(o);
                 } else {                                     // raise / lower with the mouse
                     if (hypotf(mx - g_giz_mx0, my - g_giz_my0) > 3) g_giz_moved = true;
                     float y = g_giz_y0 + ((mx - g_giz_mx0) * g_giz_dir[0] + (my - g_giz_my0) * g_giz_dir[1]) / g_giz_ppu;   // (along the arrow on screen)
                     if (!snap_free()) y = roundf(y);
-                    if (g_giz_moved && fabsf(y - o.y) > 1e-4f) { o.y = y; o.autop = false; E.geo_dirty = true; E.dirty = true; }
+                    if (g_giz_moved && fabsf(y - o.y) > 1e-4f) { o.y = y; o.autop = false; E.geo_dirty = true; E.dirty = true; gmove_apply(o); }
                     const float lift = o.y - obj_height(o.x, o.z);
                     char b[96]; snprintf(b, sizeof b, "Y %.1f (%+.1f above the ground)%s", o.y, lift, snap_free() ? "" : "; hold Shift: free");
                     g_status = b;
@@ -8001,11 +9329,48 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_EVENT_MOUSE_MOTION && E.haz_drag && E.haz >= 0 && E.haz < (int)E.trk.hazards.size()) {
                 Hazard& h = E.trk.hazards[E.haz];
-                V3 g; if (ray_plane(mx, my, h.y, &g)) {
+                if (!g_hz_moved && hypotf(mx - g_hz_down[0], my - g_hz_down[1]) >= 4) g_hz_moved = true;
+                V3 g; if (g_hz_moved && ray_plane(mx, my, h.y, &g)) {
+                    g.x += g_hz_off[0]; g.z += g_hz_off[1];
                     std::vector<Hit> hits; E.net.surface(g.x, g.z, 0, hits);
                     float best = -1e9f; for (auto& x : hits) if (x.road && std::fabs(x.h - h.y) < 20) best = std::max(best, x.h);
                     h.x = grid_snap(g.x); h.z = grid_snap(g.z); if (best > -1e8f) h.y = best; E.geo_dirty = true; E.dirty = true;
                 }
+            }
+            if (e.type == SDL_EVENT_MOUSE_MOTION && g_rs_handle >= 0 && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {   // a resize handle
+                const V3 f = rs_face(g_rs_c8, g_rs_handle), b = rs_face_opp(g_rs_c8, g_rs_handle);
+                V3 A{f.x - b.x, f.y - b.y, f.z - b.z}; const float l = std::max(1e-4f, sqrtf(A.x * A.x + A.y * A.y + A.z * A.z)); A = V3{A.x / l, A.y / l, A.z / l};
+                ImVec2 s0, s1;
+                if (to_screen(f, &s0) && to_screen(V3{f.x + A.x * 10, f.y + A.y * 10, f.z + A.z * 10}, &s1)) {
+                    const float dx = (s1.x - s0.x) / 10, dy = (s1.y - s0.y) / 10, l2 = dx * dx + dy * dy;
+                    if (l2 > 1e-3f) { rs_apply(E.trk.objects[E.obj], ((mx - g_rs_m0[0]) * dx + (my - g_rs_m0[1]) * dy) / l2); E.geo_dirty = true; E.dirty = true; }
+                }
+            }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && g_rs_handle >= 0) {
+                g_rs_handle = -1;
+                if (track_to_json(E.trk) != g_rs_before) { E.push_undo(g_rs_before); E.redo.clear(); E.changed(); }
+            }
+            if (e.type == SDL_EVENT_MOUSE_MOTION && g_shp_handle >= 0 && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {   // a shape's size handle
+                Obj& o = E.trk.objects[E.obj]; const Obj& o0 = g_shp_o0; V3 A;
+                const V3 P = shape_handle(o0, g_shp_handle, &A); ImVec2 s0, s1;
+                if (to_screen(P, &s0) && to_screen(V3{P.x + A.x * 10, P.y + A.y * 10, P.z + A.z * 10}, &s1)) {
+                    const float dx = (s1.x - s0.x) / 10, dy = (s1.y - s0.y) / 10, l2 = dx * dx + dy * dy;   // (screen points a unit out)
+                    if (l2 > 1e-3f) {
+                        const float t = ((mx - g_shp_m0[0]) * dx + (my - g_shp_m0[1]) * dy) / l2;
+                        const float was = g_shp_handle < 2 ? o0.pw : g_shp_handle < 4 ? o0.pl : o0.ph;
+                        const float gs = g_snap_grid && !snap_free() ? GRID_SIZES[g_grid_i] : 0.0f;   // (Snap on: grid steps from its size; Shift: free)
+                        const float ns = std::clamp(was + (gs > 0 ? std::round(t / gs) * gs : t), 0.5f, 400.0f);
+                        (g_shp_handle < 2 ? o.pw : g_shp_handle < 4 ? o.pl : o.ph) = ns;
+                        const float dt = ns - was;
+                        const V3 m0 = shape_world(o0, V3{0, o0.ph / 2, 0}), mn{m0.x + A.x * dt / 2, m0.y + A.y * dt / 2, m0.z + A.z * dt / 2};   // (its middle: half way)
+                        o.x = mn.x; o.z = mn.z; o.y = mn.y - shape_lift(o) - o.ph / 2;
+                        E.geo_dirty = true; E.dirty = true;
+                    }
+                }
+            }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && g_shp_handle >= 0) {
+                g_shp_handle = -1;
+                if (track_to_json(E.trk) != g_shp_before) { E.push_undo(g_shp_before); E.redo.clear(); E.changed(); }
             }
             if (e.type == SDL_EVENT_MOUSE_MOTION && g_hz_handle >= 0) {   // a handle dragged: the side follows (the other stays: its middle moves half)
                 const bool zh = g_hz_handle_z; const int k = zh ? E.zone : E.haz;
@@ -8018,6 +9383,7 @@ int main(int argc, char** argv) {
                         const float u = (gx - *px) * ux + (gz - *pz) * uz, v = (gx - *px) * vx + (gz - *pz) * vz;
                         if (!zh && E.trk.hazards[k].kind) { Hazard& h = E.trk.hazards[k]; h.radius = std::clamp(std::max(fabsf(gx - h.x), fabsf(gz - h.z)), HAZ_MIN, HAZ_MAX); }
                         else if (!zh && E.trk.hazards[k].shape == 2 && g_hz_handle < (int)E.trk.hazards[k].outline.size()) { E.trk.hazards[k].outline[g_hz_handle] = {u, v}; pit_sync(E.trk.hazards[k]); }
+                        else if (zh && zone_custom(E.trk.zones[k])) { if (g_hz_handle < (int)E.trk.zones[k].outline.size()) { E.trk.zones[k].outline[g_hz_handle] = {u, v}; zone_fit(E.trk.zones[k]); } }
                         else {
                             float* half = g_hz_handle < 2 ? (zh ? &E.trk.zones[k].w : &E.trk.hazards[k].w) : (zh ? &E.trk.zones[k].d : &E.trk.hazards[k].d);
                             const float lo = zh ? ZONE_MIN : PIT_SIZE_MIN, hi = zh ? ZONE_MAX : PIT_SIZE_MAX;
@@ -8042,7 +9408,35 @@ int main(int argc, char** argv) {
             }
             if (e.type == SDL_EVENT_MOUSE_MOTION && E.zone_drag && E.zone >= 0 && E.zone < (int)E.trk.zones.size()) {
                 Zone& z = E.trk.zones[E.zone];             // (moved on its own height: set that on the left)
-                V3 g; if (ray_plane(mx, my, z.y, &g)) { z.x = grid_snap(g.x); z.z = grid_snap(g.z); E.geo_dirty = true; E.dirty = true; }
+                if (!g_hz_moved && hypotf(mx - g_hz_down[0], my - g_hz_down[1]) >= 4) g_hz_moved = true;
+                V3 g; if (g_hz_moved && ray_plane(mx, my, z.y, &g)) { z.x = grid_snap(g.x + g_hz_off[0]); z.z = grid_snap(g.z + g_hz_off[1]); E.geo_dirty = true; E.dirty = true; }
+            }
+            if (e.type == SDL_EVENT_MOUSE_MOTION && g_hzg) {   // a zone's / hazard's arrow or turn ring dragged
+                const bool hp = E.haz >= 0 && E.haz < (int)E.trk.hazards.size(), zp = !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
+                float* X = hp ? &E.trk.hazards[E.haz].x : zp ? &E.trk.zones[E.zone].x : nullptr;
+                if (X) {
+                    float &px = hp ? E.trk.hazards[E.haz].x : E.trk.zones[E.zone].x, &py = hp ? E.trk.hazards[E.haz].y : E.trk.zones[E.zone].y,
+                          &pz = hp ? E.trk.hazards[E.haz].z : E.trk.zones[E.zone].z, &yaw = hp ? E.trk.hazards[E.haz].yaw : E.trk.zones[E.zone].yaw;
+                    char b[96];
+                    if (g_hzg <= 3) {
+                        const float t = ((mx - g_hzg_m0[0]) * g_hzg_dir[0] + (my - g_hzg_m0[1]) * g_hzg_dir[1]) / g_hzg_ppu;
+                        if (g_hzg == 1) { px = grid_snap(g_hzg_p0[0] + t); snprintf(b, sizeof b, "x %.1f%s", px, snap_free() ? "" : " (hold Shift: off the grid)"); }
+                        else if (g_hzg == 3) { pz = grid_snap(g_hzg_p0[2] + t); snprintf(b, sizeof b, "z %.1f%s", pz, snap_free() ? "" : " (hold Shift: off the grid)"); }
+                        else { float y = g_hzg_p0[1] + t; if (!snap_free()) y = roundf(y * 2) / 2; py = y; snprintf(b, sizeof b, "Y %.1f%s", py, snap_free() ? "" : " (hold Shift: free)"); }
+                    } else {
+                        V3 g; if (ray_plane(mx, my, g_hzg_p0[1], &g)) {
+                            const float t = atan2f(g.z - g_hzg_p0[2], g.x - g_hzg_p0[0]);
+                            yaw = wrap180(angle_snap(g_hzg_p0[3] - wrap180((t - g_hzg_t0) * 57.29578f)));
+                        }
+                        snprintf(b, sizeof b, "Rotation %.0f degrees%s", yaw, snap_free() || g_turn_step <= 0 ? "" : " (hold Shift: any angle)");
+                    }
+                    if (hp) pit_sync(E.trk.hazards[E.haz]);
+                    g_status = b; E.geo_dirty = true; E.dirty = true;
+                }
+            }
+            if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && g_hzg) {
+                g_hzg = 0;
+                if (track_to_json(E.trk) != g_hzg_before) { E.push_undo(g_hzg_before); E.redo.clear(); E.changed(); }
             }
             if (e.type == SDL_EVENT_MOUSE_BUTTON_UP && e.button.button == SDL_BUTTON_LEFT && E.zone_drag) {
                 E.zone_drag = false;
@@ -8122,6 +9516,16 @@ int main(int argc, char** argv) {
         if (g_gtool_arg >= 0) { g_gb = std::clamp(g_gtool_arg, 0, (int)GB_GRID); g_gtool_arg = -1; if (!g_gtex_arg.empty()) g_gb_tex = g_gtex_arg; }
         if (g_gsurf_arg >= 0) { g_gb_surf = g_gsurf_arg; g_gsurf_arg = -1; }
         if (g_gsize_arg > 0) { g_gsize = g_gsize_arg <= 7 ? 5 : g_gsize_arg <= 14 ? 10 : 20; g_gsize_arg = -1; }
+        if (static int zm = 0; getenv("SNC_ZONEMOVE") && !E.geo_dirty && zm < atoi(getenv("SNC_ZONEMOVE"))) {   // (tests) zone 1 and pit 1 moved a step a frame
+            if (!E.trk.zones.empty()) E.trk.zones[0].x += 1; if (!E.trk.hazards.empty()) E.trk.hazards[0].x += 1;
+            E.geo_dirty = true; E.dirty = true; fprintf(stderr, "zonemove %d%c", ++zm, 10);
+        }
+        if (static int ak = 0; getenv("SNC_ARROWKEYS") && !E.geo_dirty && ++ak >= 20 && ak <= 23 && E.obj >= 0) {   // (tests) up, up, left, right-
+            static const SDL_Keycode K[4] = {SDLK_RIGHT, SDLK_RIGHT, SDLK_UP, SDLK_UP};                     //  the object's place printed
+            SDL_Event d{}; d.type = SDL_EVENT_KEY_DOWN; d.key.windowID = SDL_GetWindowID(win); d.key.key = K[ak - 20]; d.key.down = true; d.key.mod = SDL_KMOD_SHIFT; SDL_PushEvent(&d);
+            ImVec2 sp; const Obj& ao = E.trk.objects[E.obj]; const bool on = to_screen(V3{ao.x, ao.y, ao.z}, &sp);
+            fprintf(stderr, "arrowkeys %d: %.2f %.2f %.2f yaw %.3f screen %d %.1f %.1f%c", ak, ao.x, ao.y, ao.z, cam.yaw, (int)on, sp.x, sp.y, 10);
+        }
         if (g_objmove_on && !E.geo_dirty && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {   // (tests) --objmove
             E.snapshot(); obj_drag_to(E.obj, g_objmove[0], g_objmove[1]); E.changed(); g_objmove_on = 0; g_objmove_shown = true;
             const Obj& o = E.trk.objects[E.obj];
@@ -8139,7 +9543,9 @@ int main(int argc, char** argv) {
                     o.z >= std::min(g_boxsel_arg[1], g_boxsel_arg[3]) && o.z <= std::max(g_boxsel_arg[1], g_boxsel_arg[3])) v.push_back(k);
             }
             multi_set(v); if (!v.empty()) E.obj = g_multi.back();
-            if (g_ctrlbox_on) { multi_click(vp_x + g_ctrlbox_arg[0], vp_y + g_ctrlbox_arg[1]); g_box1[0] = vp_x + g_ctrlbox_arg[2]; g_box1[1] = vp_y + g_ctrlbox_arg[3]; if (g_box) box_end(); }
+            if (g_ctrlbox_on) { multi_click(vp_x + g_ctrlbox_arg[0], vp_y + g_ctrlbox_arg[1]); g_box1[0] = vp_x + g_ctrlbox_arg[2]; g_box1[1] = vp_y + g_ctrlbox_arg[3]; if (g_box) box_end();
+                                fprintf(stderr, "ctrlbox: %d in the group, picked %d%c", (int)g_multi.size(), E.obj, 10);
+                                if (getenv("SNC_UNDOSEL")) { const int was = E.obj; E.snapshot(); if (was >= 0) E.trk.objects[was].x += 5; E.changed(); E.do_undo(); fprintf(stderr, "undosel: picked %d -> %d, group %d%c", was, E.obj, (int)g_multi.size(), 10); } }
             for (auto& c : g_ctrlclick_arg) multi_click(vp_x + c.first, vp_y + c.second);
             if (g_objclick_on) { E.obj = -1; obj_click(vp_x + g_objclick_arg[0], vp_y + g_objclick_arg[1], false);
                                  fprintf(stderr, "objclick: picked %d %s%c", E.obj, E.obj >= 0 ? E.trk.objects[E.obj].type.c_str() : "-", 10); }
@@ -8166,6 +9572,8 @@ int main(int argc, char** argv) {
         if (tool != 8 || g_ai_tab != 0 || race_index(E.trk) >= 0) { g_rl_new = false; g_rl_newp.clear(); }
         if (tool != 8 || g_ai_tab != 0) { g_sp_new = false; g_sp_newp.clear(); if (g_sp_drag) sp_up(); g_sp_sel = -1; }   // (the splits: the AI tool's)
         else if (g_sp_sel >= (int)E.trk.racing_splits.size()) g_sp_sel = -1;
+        splits_follow();                                   // (the splits' ends stay on the line they sit on)
+        road_tans_follow();                                // (points added between others: their directions follow the road)
         if (g_spdraw_on && tool == 8 && !E.geo_dirty && gq_items_empty()) {   // (tests) --spdraw: a split drawn through sp_down, then Enter
             g_spdraw_on = false; g_sp_new = !g_spdraw_click; g_sp_newp.clear();
             for (auto& q : g_spdraw_arg) {
@@ -8310,8 +9718,37 @@ int main(int argc, char** argv) {
             else path_move(bx, by);
         }
         poll_cache_build(); poll_build(); poll_models(); poll_pieces(); poll_populate();
+        thumb_budget = g_cache_job.running() ? 0 : 6;     // (game model pictures drawn this frame, at most)
         if (g_populate_arg && !E.geo_dirty) { g_populate_arg = false; g_save_arg_pop = g_save_arg; start_populate(); }
+        rep_sync();                                      // (a repeat's copies, shown)
+        ahead_tick((SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0);
+        ahead_test_tick();
         E.update();
+        if (const char* pt = getenv("SNC_PASTETEST")) {   // (tests) the picked object copied, then pasted with the mouse at x,y: printed
+            static int pn = 0; float px = 0, py = 0; sscanf(pt, "%f,%f", &px, &py); ++pn;
+            if (pn == 25) { SDL_Event m{}; m.type = SDL_EVENT_MOUSE_MOTION; m.motion.windowID = SDL_GetWindowID(win); m.motion.x = px; m.motion.y = py; SDL_PushEvent(&m); }
+            if (pn == 28 || pn == 31) { SDL_Event d{}; d.type = SDL_EVENT_KEY_DOWN; d.key.windowID = SDL_GetWindowID(win); d.key.key = pn == 28 ? SDLK_C : SDLK_V; d.key.down = true; d.key.mod = SDL_KMOD_CTRL; SDL_PushEvent(&d); }
+            if (pn == 35 && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) fprintf(stderr, "pastetest: picked %d %s %s at %.2f %.2f%c", E.obj, E.trk.objects[E.obj].type.c_str(), E.trk.objects[E.obj].rep_copy ? "(a repeat copy)" : "", E.trk.objects[E.obj].x, E.trk.objects[E.obj].z, 10);
+            if (pn == 35 && !E.trk.objects.empty()) { const Obj& o = E.trk.objects.back(); V3 g{}; const bool h = surface_hit(px, py, &g);
+                fprintf(stderr, "pastetest: last object %s at %.2f %.2f %.2f; the mouse at %.0f,%.0f hits %d %.2f %.2f %.2f (%d objects)%c", o.type.c_str(), o.x, o.y, o.z, px, py, (int)h, g.x, g.y, g.z, (int)E.trk.objects.size(), 10); }
+        }
+        if (const char* sh = getenv("SNC_SHAPEH"); sh && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {   // (tests) the picked shape's
+            static int shn = 0;                                                     //  height set on frame 30 as the panel does: printed
+            if (++shn == 30) {
+                Obj& o = E.trk.objects[E.obj]; auto mid = [&]() { return shape_world(o, V3{0, o.ph / 2, 0}); };
+                const V3 m0 = mid(), f0 = giz_foot(o); const Obj before = o;
+                o.ph = (float)atof(sh); shape_keep_base(o, before); E.changed();
+                const V3 m1 = mid(), f1 = giz_foot(o);
+                fprintf(stderr, "shapeh: height %.2f -> %.2f; middle %.2f %.2f %.2f -> %.2f %.2f %.2f; arrows at %.2f %.2f %.2f -> %.2f %.2f %.2f; xyz %.2f %.2f %.2f%c",
+                        before.ph, o.ph, m0.x, m0.y, m0.z, m1.x, m1.y, m1.z, f0.x, f0.y, f0.z, f1.x, f1.y, f1.z, o.x, o.y, o.z, 10);
+            }
+        }
+        if (const char* fp = getenv("SNC_FACEPICK")) {   // (tests) a face picked at x,y on frame 40: printed
+            static int fpn = 0; float fx_ = 0, fy_ = 0;
+            if (++fpn == 40 && sscanf(fp, "%f,%f", &fx_, &fy_) == 2) { std::string k; const bool ok = face_pick(fx_, fy_, &k); fprintf(stderr, "facepick %d %s (of %d faces)%c", ok, k.c_str(), (int)face_list(E.obj).size(), 10);
+                                                                       if (ok) { g_face_obj = E.obj; g_face_key = k; g_face_scroll = true;
+                                                                                 if (k[0] == '#') { g_face_on = true; g_face_for = E.obj; } } }   // (a shape: One face on, as a click)
+        }
         if (!g_clicks.empty() && frame_clicks++ >= 3) {        // (tests) one scripted click per frame, in the 3D view
             float cx = g_clicks.front().first, cy = g_clicks.front().second; g_clicks.erase(g_clicks.begin());
             road_click(vp_x + cx, vp_y + cy, false);
@@ -8357,6 +9794,16 @@ int main(int argc, char** argv) {
             for (auto& c : E.trk.ground_edits.back) cs = cs * 1099511628211ull ^ (0xB5ull + ((unsigned long long)(unsigned)c.first << 32 | (unsigned)c.second));   // (backdrop cells)
             for (auto& c : E.trk.ground_edits.join) cs = cs * 1099511628211ull ^ (0x10Bull + ((unsigned long long)(unsigned)c.first << 32 | (unsigned)c.second));   // (joined cells)
             for (auto& c : E.trk.ground_edits.free) cs = cs * 1099511628211ull ^ (0xF4EEull + ((unsigned long long)(unsigned)c.first << 32 | (unsigned)c.second));   // (unstitched cells)
+            for (auto& c : E.trk.ground_edits.unshape) cs = cs * 1099511628211ull ^ (0x45Bull + ((unsigned long long)(unsigned)c.first << 32 | (unsigned)c.second));   // (shape cells taken away)
+            {   // (the zones and pits: the ground digs for them - its own key, held while the mouse is down: a drag
+                //  rebuilds the ground once, when let go)
+                static unsigned long long zh_held = 0;
+                if (!Editor::mouse_held() || zh_held == 0) {
+                    Track zt; zt.zones = E.trk.zones; zt.hazards = E.trk.hazards;
+                    zh_held = std::hash<std::string>{}(track_to_json(zt, false)) | 1;
+                }
+                cs = cs * 1099511628211ull ^ zh_held;
+            }
             cs = (cs * 1099511628211ull ^ own_hash) + (route_free(E.trk) ? 0x9E3779B97F4A7C15ull : 0ull) + (E.trk.ground_road_level ? 0x51ull : 0ull) + (E.trk.ground_sided ? 0x5100ull : 0ull) + (E.trk.ground_border ? 0x5B0000ull : 0ull);
             if (!E.geo_dirty && built_net == E.net_rev && built_cells == cs && shaped != ts) { g_ground.shape(E.trk); shaped = ts; applied = -1; }
             if (!E.geo_dirty && (built_net != E.net_rev || built_cells != cs)) {
@@ -8586,6 +10033,9 @@ int main(int argc, char** argv) {
                     else if (c == "undo") E.do_undo();
                     else if (sscanf(c.c_str(), "add,%f,%f", &a, &b) == 2) { E.snapshot(); k = rl_insert(V3{a, 0, b}); E.changed(); }
                     else if (sscanf(c.c_str(), "move,%d,%f,%f", &k, &a, &b) == 3 && k >= 0 && k < (int)Pn.size()) { E.snapshot(); Pn[k].x = a; Pn[k].z = b; E.changed(); }
+                    else if (c == "splits") {                  // (the splits' ends: splits_follow)
+                        for (const auto& sp : E.trk.racing_splits) fprintf(stderr, "rline: split ends (%.2f, %.2f, %.2f) (%.2f, %.2f, %.2f)%c", sp.pts.front().x, sp.pts.front().y, sp.pts.front().z, sp.pts.back().x, sp.pts.back().y, sp.pts.back().z, 10);
+                    }
                     else if (sscanf(c.c_str(), "del,%d", &k) == 1) { g_rl_sel = k; rl_delete(); }
                     else if (sscanf(c.c_str(), "pick,%d", &k) == 1) { g_rl_sel = k; g_grp.clear(); }
                     else if (int ss, sk; sscanf(c.c_str(), "sctrl,%d,%d", &ss, &sk) == 2 && ss >= 0 && ss < (int)E.trk.racing_splits.size() && sk >= 0 && sk < (int)E.trk.racing_splits[ss].pts.size()) {
@@ -8641,7 +10091,7 @@ int main(int argc, char** argv) {
             key += "rt" + std::to_string(g_route_rev);       // (the race line moved onto the ground)
             if (key != last_geo) {
                 if (g_col.tint == 4) g_col.dirty = true;     // (the Collision tint tests the roads and objects as drawn)
-                last_geo = key; std::vector<MVtx> t; std::vector<LVtx> l; const Uint64 t2 = SDL_GetTicksNS(); road_geometry(t, l); g_obj_tris_dirty = true; if (getenv("SNC_EDPROF")) fprintf(stderr, "prof geometry %.1f ms\n", (SDL_GetTicksNS() - t2) / 1e6); road_tris.upload(t); road_lines.upload(l); zone_tris.upload(g_ztris);
+                last_geo = key; std::vector<MVtx> t; std::vector<LVtx> l; const Uint64 t2 = SDL_GetTicksNS(); road_geometry(t, l); g_obj_tris_dirty = true; if (getenv("SNC_EDPROF")) fprintf(stderr, "prof geometry %.1f ms\n", (SDL_GetTicksNS() - t2) / 1e6); road_tris.upload(t); road_lines.upload(l); trig_lines.upload(g_tlines); zone_tris.upload(g_ztris);
                 std::map<std::string, std::vector<MVtx>> hb;
                 if (g_real && g_view.scenery) for (auto& o : E.trk.objects) if (o.type == "house" && !layer_hidden(o)) house_faces(o, hb);
                 g_houses.upload(hb);
@@ -8653,6 +10103,7 @@ int main(int argc, char** argv) {
                 if (g_view.pieces) for (auto& o : E.trk.objects) if (o.type == "shape" && !layer_hidden(o)) shape_faces(o, sb);
                 g_shapes.upload(sb);
                 g_roads_batch.upload(g_road_tex);
+                g_zones_batch.upload(g_zone_tex);
             }
         }
         {   char title[256]; snprintf(title, sizeof title, "SnC Track Editor - %s%s", E.trk.name.c_str(), E.dirty ? " *" : "");
@@ -8660,6 +10111,21 @@ int main(int argc, char** argv) {
 
         // ---- UI
         ImGui_ImplOpenGL3_NewFrame(); ImGui_ImplSDL3_NewFrame();
+        if (static int sd_f = 0; getenv("SNC_SHPDRAG") && (shape_handles_on(tool) || rs_handles_on(tool)) && !E.geo_dirty && ++sd_f >= 25 && sd_f <= 40) {   // (tests) SNC_SHPDRAG=q,dx,dy: a shape's handle dragged
+            int q = 0; float ddx = 0, ddy = 0; sscanf(getenv("SNC_SHPDRAG"), "%d,%f,%f", &q, &ddx, &ddy);
+            static ImVec2 sp0; static bool have = false;
+            if (sd_f == 25) { const Obj& o = E.trk.objects[E.obj]; V3 c8[8];
+                have = o.type == "shape" ? to_screen(shape_handle(o, q, nullptr), &sp0) : rs_box(o, c8) && to_screen(rs_face(c8, q), &sp0);
+                fprintf(stderr, "shpdrag before: %.2f %.2f %.2f scale %.3f at %.2f %.2f %.2f (handle %d on screen %d)%c", o.pw, o.ph, o.pl, o.scale, o.x, o.y, o.z, q, (int)have, 10); }
+            if (have) {
+                SDL_Event ev{}; const float t = std::clamp((sd_f - 26) / 10.0f, 0.0f, 1.0f);
+                if (sd_f == 26) { g_fake_mouse = true; g_fake_xy[0] = sp0.x; g_fake_xy[1] = sp0.y; ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN; ev.button.button = SDL_BUTTON_LEFT; ev.button.down = true; ev.button.x = sp0.x; ev.button.y = sp0.y; SDL_PushEvent(&ev); }
+                else if (sd_f > 26 && sd_f <= 36) { g_fake_xy[0] = sp0.x + ddx * t; g_fake_xy[1] = sp0.y + ddy * t; ev.type = SDL_EVENT_MOUSE_MOTION; ev.motion.x = sp0.x + ddx * t; ev.motion.y = sp0.y + ddy * t; ev.motion.state = SDL_BUTTON_LMASK; SDL_PushEvent(&ev); }
+                else if (sd_f == 38) { ev.type = SDL_EVENT_MOUSE_BUTTON_UP; ev.button.button = SDL_BUTTON_LEFT; ev.button.x = sp0.x + ddx; ev.button.y = sp0.y + ddy; SDL_PushEvent(&ev); }
+                else if (sd_f == 40) { g_fake_mouse = false; const Obj& o = E.trk.objects[E.obj]; fprintf(stderr, "shpdrag after: %.2f %.2f %.2f scale %.3f at %.2f %.2f %.2f repeat %d dir %d%c", o.pw, o.ph, o.pl, o.scale, o.x, o.y, o.z, o.rep_n, o.rep_dir, 10);
+                                       if (!g_save_arg.empty()) { rep_sync(); save_project(g_save_arg); } }
+            }
+        }
         if (g_drag_on) {                                 // (tests) --drag: move, press, 8 moves, release; one step a frame
             int f = ++g_drag_frame - 5;
             if (f == 0) io.AddMousePosEvent(g_drag[0], g_drag[1]);
@@ -8679,10 +10145,13 @@ int main(int argc, char** argv) {
             if (std::fabs(w - RIGHT) > 0.5f) g_right_w = w;
             static float saved_w = g_right_w;
             if (!ImGui::IsMouseDown(0) && std::fabs(saved_w - g_right_w) > 0.5f) { saved_w = g_right_w; settings_save(); }
-            ImDrawList* fg = ImGui::GetForegroundDrawList();
+            ImDrawList* fg = ImGui::GetWindowDrawList();   // (its own window's: under popups, pickers and tips - the foreground
+                                                         //  list drew over them; user 2026-12-10)
             const ImVec2 wp = ImGui::GetWindowPos(); const float y1 = y0 + ImGui::GetWindowHeight();
             const bool near_edge = std::fabs(io.MousePos.x - wp.x) < 5 && io.MousePos.y > y0 && io.MousePos.y < y1;
+            fg->PushClipRect(ImVec2(wp.x - 1, 0), ImVec2(wp.x + 3, io.DisplaySize.y), false);
             fg->AddRectFilled(ImVec2(wp.x, y0 + 4), ImVec2(wp.x + 2, y1 - 4), near_edge ? IM_COL32(110, 160, 230, 255) : IM_COL32(70, 80, 100, 255));
+            fg->PopClipRect();
         };
         g_picked_shown = false;
         if (g_part_obj != E.obj) { g_part_pick = false; g_part_obj = E.obj; }   // (the Parts list's click mode: for the picked piece)
@@ -8698,7 +10167,7 @@ int main(int argc, char** argv) {
             if (ImGui::MenuItem("Save", "Ctrl+S")) { if (E.path.empty()) SDL_ShowSaveFileDialog(on_save, nullptr, win, PROJECT_FILTER, 1, (g_exe_dir + "projects").c_str()); else save_project(E.path); }
             if (ImGui::MenuItem("Save as...")) SDL_ShowSaveFileDialog(on_save, nullptr, win, PROJECT_FILTER, 1, (g_exe_dir + "projects").c_str());
             ImGui::Separator();
-            if (ImGui::MenuItem("Export track...", nullptr, false, !E.has_errors() && !g_build_job.running()))
+            if (ImGui::MenuItem("Export track...", nullptr, false, !E.has_errors() && !build_busy()))
                 SDL_ShowOpenFolderDialog(on_export, nullptr, win, dir_exists(g_port + "/mods") ? (g_port + "/mods").c_str() : nullptr, false);
             ImGui::Separator();
             if (ImGui::MenuItem("Game assets...", nullptr, g_assets_open)) g_assets_open = !g_assets_open;   // (off the right panel: user 2026-12-08)
@@ -8781,16 +10250,78 @@ int main(int argc, char** argv) {
             ImGui::EndPopup();
         }
         ImGui::SameLine(); ImGui::SetCursorPosX(std::max(ImGui::GetCursorPosX() + 8, W.x - 560));   // the camera's keys (user 2026-12-08: from the left panel)
-        if (ImGui::Button("?##camhelp", ImVec2(28, 40))) ImGui::OpenPopup("##camhelp");
-        {   auto cam_help = [] {
-                ImGui::TextDisabled("Camera");
-                ImGui::BulletText("Right mouse: look, WASD fly");
-                ImGui::BulletText("Q / E: down / up, Shift: faster, Ctrl: slower");
-                ImGui::BulletText("Q / E (not looking): turn the picked object");
-                ImGui::BulletText("Middle mouse: pan, wheel: zoom");
-                ImGui::BulletText("F: focus, Tab: map view");
+        if (ImGui::Button("?##camhelp", ImVec2(28, 40)) || (getenv("SNC_HELPTEST") && ImGui::GetFrameCount() == 20)) ImGui::OpenPopup("##camhelp");   // (tests: SNC_HELPTEST)
+        {   // every key and mouse control (user 2026-12-10: "Put all the new key binds and controls in the "?" submenu. I
+            // think it's missing a lot")
+            auto cam_help = [] {
+                auto sec = [](const char* t) { ImGui::Spacing(); ImGui::SeparatorText(t); };
+                auto row = [](const char* k, const char* what) {
+                    ImGui::TableNextRow(); ImGui::TableNextColumn(); ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.45f, 1), "%s", k);
+                    ImGui::TableNextColumn(); ImGui::TextUnformatted(what); };
+                auto table = [](const char* id) { return ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingFixedFit); };
+                ImGui::TextDisabled("Keys and mouse");
+                if (!ImGui::BeginTable("##kcols", 2, ImGuiTableFlags_BordersInnerV, ImVec2(1040, 0))) return;   // (two columns: fits the screen)
+                ImGui::TableSetupColumn("a", ImGuiTableColumnFlags_WidthFixed, 490); ImGui::TableSetupColumn("b", ImGuiTableColumnFlags_WidthFixed, 530);
+                ImGui::TableNextRow(); ImGui::TableNextColumn();
+                sec("Camera");
+                if (table("##k1")) {
+                    row("Right mouse (hold)", "Look around; WASD fly, Q / E down / up");
+                    row("Shift / Ctrl", "Fly faster / slower (Ctrl: slower wheel too)");
+                    row("Middle mouse", "Pan");
+                    row("Wheel", "Zoom");
+                    row("F", "Focus on the picked object");
+                    row("Tab", "Map view (from above) on / off");
+                    row("F11", "Hide / show the side panels");
+                    ImGui::EndTable(); }
+                sec("Picking and moving");
+                if (table("##k2")) {
+                    row("Click", "Pick an object (again on the same spot: the one under it)");
+                    row("Ctrl+click", "Add to / take from the group");
+                    row("Ctrl+drag", "Box: pick everything inside");
+                    row("Drag the middle dot", "Move freely (zones and hazards: only by their dot)");
+                    row("Drag an arrow", "Move along x / y / z (Shift: off the grid)");
+                    row("Drag a ring", "Turn (Shift: any angle)");
+                    row("Drag a size handle", "Resize (Shift: one way only)");
+                    row("Arrow keys", "Move 0.1 along one axis, as seen from the camera (Shift: 1)");
+                    row("Q / E", "Turn the picked object, pit, zone or respawn point a step");
+                    row("Delete / Backspace", "Remove the picked one(s)");
+                    row("Esc", "Drop the pick; stop placing, drawing or measuring");
+                    row("Right click", "Menu for what is under the mouse");
+                    ImGui::EndTable(); }
+                ImGui::TableNextColumn();
+                sec("Editing");
+                if (table("##k3")) {
+                    row("Ctrl+Z", "Undo");
+                    row("Ctrl+Y", "Redo");
+                    row("Ctrl+C / Ctrl+V", "Copy / paste (pastes under the mouse)");
+                    row("Ctrl+D", "Copy the picked group, hazard or terrain shape a step aside");
+                    row("Ctrl+Shift+C / V", "Copy one object's settings / paste them onto the picked ones");
+                    row("Ctrl+S", "Save");
+                    row("F5", "Test the track in the game");
+                    row("M", "Measure: click two points");
+                    row("P", "Drive preview on / off");
+                    row("Ctrl or Alt + drag a slider", "Change it slower");
+                    row("Double-click a value", "Type a value");
+                    ImGui::EndTable(); }
+                sec("Ground brushes");
+                if (table("##k4")) {
+                    row("[ / ]", "Brush smaller / bigger");
+                    row("Alt + right drag", "Brush size");
+                    row("Shift+[ / ], 1-0", "Strength");
+                    row("Hold Alt", "The opposite brush (lower, remove ...)");
+                    row("Alt+click", "Pick the texture there (paint brushes)");
+                    ImGui::EndTable(); }
+                sec("Drawing outlines and lines");
+                if (table("##k5")) {
+                    row("Click", "Add a point");
+                    row("Enter, or the first point", "Close / finish it (double-click: Area outline)");
+                    row("Backspace", "Take the last point away");
+                    row("Alt+click a point", "Take it out (paths)");
+                    row("Esc", "Stop drawing");
+                    ImGui::EndTable(); }
+                ImGui::EndTable();
             };
-            if (ImGui::IsItemHovered() && !ImGui::IsPopupOpen("##camhelp")) { ImGui::BeginTooltip(); cam_help(); ImGui::EndTooltip(); }
+            if (ImGui::IsItemHovered() && !ImGui::IsPopupOpen("##camhelp")) ImGui::SetTooltip("All the keys and mouse controls (click).");
             if (ImGui::BeginPopup("##camhelp")) { cam_help(); ImGui::EndPopup(); }
         }
         ImGui::SameLine();   // the collision view (user 2026-12-08: from the right panel to the top bar)
@@ -8802,7 +10333,7 @@ int main(int argc, char** argv) {
         if (ImGui::BeginPopup("##collision")) {
             // the collision view: what the exporter built, through the F1 tool's checks (Check collision, Test or Export)
             ImGui::PushTextWrapPos(0);
-            bool can_check = !E.has_errors() && !g_build_job.running() && port_problem(g_port, nullptr).empty();
+            bool can_check = !E.has_errors() && !build_busy() && port_problem(g_port, nullptr).empty();
             ImGui::BeginDisabled(!can_check);
             if (ImGui::Button(g_col.checking ? "Building the track..." : "Check collision and budget", ImVec2(-1, 30))) start_check();
             ImGui::EndDisabled();
@@ -8860,16 +10391,24 @@ int main(int argc, char** argv) {
             ImGui::EndCombo();
         }
         ImGui::SameLine();
-        bool can_test = !E.has_errors() && !g_build_job.running() && port_problem(g_port, nullptr).empty();
+        bool can_test = !E.has_errors() && !build_busy() && port_problem(g_port, nullptr).empty();
         ImGui::BeginDisabled(!can_test);
-        if (ImGui::Button(g_build_job.running() ? "Building..." : "Test (F5)", ImVec2(110, 40))) start_export(g_exe_dir + "test_mods", true);
+        if (ImGui::Button(build_busy() ? "Building..." : "Test (F5)", ImVec2(110, 40))) start_export(g_exe_dir + "test_mods", true);
         ImGui::EndDisabled();
         if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
         {   if (E.has_errors()) {                          // (the problems that stop Test: Checks is gone, user 2026-12-08)
                 std::string t = "Fix these first:"; int n = 0;
                 for (auto& is : E.issues) if (is.error() && n++ < 6) t += "\n- " + is.kind + (is.place.empty() ? "" : " (" + is.place + ")");
                 ImGui::SetTooltip("%s", t.c_str());
-            } else ImGui::SetTooltip(port_problem(g_port, nullptr).empty() ? "Drive the track in the PC port, in its own window. The pad works there." : "Get the game assets first (File > Game assets).");
+            } else ImGui::SetTooltip(port_problem(g_port, nullptr).empty() ? "Drive the track in the PC port, in its own window. The pad works there.\nRight-click: options to start sooner." : "Get the game assets first (File > Game assets).");
+            if (ImGui::IsMouseReleased(ImGuiMouseButton_Right)) ImGui::OpenPopup("##testopts");
+        }
+        if (ImGui::BeginPopup("##testopts")) {            // (right-click on Test: its speed options, editor.ini; 2026-12-10)
+            if (ImGui::MenuItem("Build ahead while editing", nullptr, g_test_ahead)) { g_test_ahead = !g_test_ahead; settings_save(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The test is built in the background a second after your last change,\nso Test opens the game at once.");
+            if (ImGui::MenuItem("Skip the countdown", nullptr, g_test_skip_cd)) { g_test_skip_cd = !g_test_skip_cd; settings_save(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("No waiting for 3-2-1: you can drive as soon as the track has loaded.");
+            ImGui::EndPopup();
         }
         ImGui::End();
         {   static bool first = true; if (first) { first = false; if (g_port.empty()) g_assets_open = true; } }   // (none yet: it opens)
@@ -8922,7 +10461,6 @@ int main(int argc, char** argv) {
                 if (ImGui::MenuItem("Paste settings", "Ctrl+Shift+V", false, g_prop_has && g_prop_clip.type == o.type)) { E.snapshot(); paste_props(o); E.changed(); g_status = "Settings pasted."; }
                 ImGui::Separator();
                 if (ImGui::MenuItem("Its settings")) { g_panels_hidden = false; g_ptab_want = 0; }
-                if (o.type != "finish" && o.type != "checkpoint" && ImGui::MenuItem("Copies along the road...")) { g_panels_hidden = false; g_ptab_want = 1; g_along_open = true; }
                 if (ImGui::MenuItem("Look at it")) focus_on(V3{o.x, o.y + 3, o.z}, 25);
                 if (ImGui::BeginMenu("Layer")) { const std::string cur = o.layer; layer_menu(cur); ImGui::EndMenu(); }
                 ImGui::Separator();
@@ -8973,7 +10511,10 @@ int main(int argc, char** argv) {
             if (!ImGui::IsMouseDown(0) && std::fabs(saved_lw - g_left_w) > 0.5f) { saved_lw = g_left_w; settings_save(); }
             const float ex = ImGui::GetWindowPos().x + w;
             const bool near_edge = std::fabs(io.MousePos.x - ex) < 5 && io.MousePos.y > TOP && io.MousePos.y < W.y - BOT;
-            ImGui::GetForegroundDrawList()->AddRectFilled(ImVec2(ex - 2, TOP + 4), ImVec2(ex, W.y - BOT - 4), near_edge ? IM_COL32(110, 160, 230, 255) : IM_COL32(70, 80, 100, 255));
+            ImDrawList* wd = ImGui::GetWindowDrawList();  // (its own window's: under popups - user 2026-12-10, "side panel edges
+            wd->PushClipRect(ImVec2(ex - 3, 0), ImVec2(ex + 1, W.y), false);   //  ... render over submenus like the texture, "?" and color picker menus")
+            wd->AddRectFilled(ImVec2(ex - 2, TOP + 4), ImVec2(ex, W.y - BOT - 4), near_edge ? IM_COL32(110, 160, 230, 255) : IM_COL32(70, 80, 100, 255));
+            wd->PopClipRect();
         }
         const float LW = ImGui::GetContentRegionAvail().x + 12;   // (button rows: (LW - 24) / 2 is half the inner width)
         ImGui::TextUnformatted(TOOLS[tool]);
@@ -9151,6 +10692,7 @@ int main(int argc, char** argv) {
                         if (R.tlink[q]) { const float v = cw_ ? sz[0] : sz[1]; sz[0] = sz[1] = v; }
                         E.changed();
                     }
+                    tex_move_edit(R.tmove[q]);
                     ImGui::PopID();
                 }
             }
@@ -9159,8 +10701,8 @@ int main(int argc, char** argv) {
                 ImGui::Text("Point %d", E.sel + 1);
                 float pp[3] = {A.pts[E.sel].x, A.pts[E.sel].y, A.pts[E.sel].z};
                 ImGui::TextUnformatted("Position (X, Y, Z)"); ImGui::SetNextItemWidth(-1);
-                if (ImGui::DragFloat3("##ppos", pp, 0.5f, 0, 0, "%.1f")) { A.pts[E.sel].x = pp[0]; A.pts[E.sel].y = pp[1]; A.pts[E.sel].z = pp[2]; E.geo_dirty = true; E.dirty = true; }
-                if (ImGui::IsItemActivated()) E.snapshot();
+                if (arrow_field("##ppos", pp, 3, 0.5f, "%.1f", 0.1f)) { A.pts[E.sel].x = pp[0]; A.pts[E.sel].y = pp[1]; A.pts[E.sel].z = pp[2]; E.geo_dirty = true; E.dirty = true; }
+                if (g_af_activated) E.snapshot();
                 float bk = A.pts[E.sel].bank;
                 ImGui::TextUnformatted("Bank"); ImGui::SetNextItemWidth(-1);
                 if (ImGui::SliderFloat("##bank", &bk, -BANK_MAX, BANK_MAX, bk == 0 ? "flat" : "%.0f degrees")) { A.pts[E.sel].bank = std::round(bk); E.geo_dirty = true; E.dirty = true; }
@@ -9181,6 +10723,22 @@ int main(int argc, char** argv) {
                     char wl[160]; snprintf(wl, sizeof wl, "As the road (%s)%cWalls%cWooden fence%cGuard rail%cConcrete barrier%c", WN[A.wstyle & 3], 0, 0, 0, 0, 0);
                     ImGui::TextUnformatted("Walls to the next point look like"); ImGui::SetNextItemWidth(-1);
                     if (ImGui::Combo("##ptwstyle", &wk, wl)) { E.snapshot(); pt.wstyle = wk; E.changed(); }
+                    ImGui::BeginDisabled(!road_split_ok(A, E.sel));
+                    if (ImGui::Button("Split the road here", ImVec2(-1, 28))) {
+                        E.snapshot();
+                        const bool was_loop = A.closed;
+                        if (road_split(E.road, E.sel)) {
+                            g_status = was_loop ? "The loop is open here: it now ends at this point and starts at the next."
+                                                : "Split: this point ends the road, and the points after it are a road of their own (the last in the list).";
+                            E.sel = was_loop ? (int)E.trk.roads[E.road].pts.size() - 1 : -1;
+                            E.changed();
+                        }
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
+                        ImGui::SetTooltip(road_split_ok(A, E.sel) ? "Ends the road at this point, with no ramp: the points after it become a road of their own\n"
+                                                                    "with the same settings (a loop opens here). Move either end where you like."
+                                                                  : "Each part needs 2 points or more: not at the first point or the one before the last.");
                 }
                 if (ImGui::Button("Delete point", ImVec2(-1, 30))) { E.snapshot(); A.pts.erase(A.pts.begin() + E.sel); if (A.pts.size() < 2) A.closed = false; E.sel = -1; E.changed(); }
             }
@@ -9248,6 +10806,12 @@ int main(int argc, char** argv) {
             if (ImGui::IsItemActivated()) E.snapshot();
             if (E.lap > 0) { ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                 ImGui::TextWrapped("Lap: %.0f units (about %.0f s at full speed)", E.lap, E.lap / 61.0f); ImGui::PopStyleColor(); }
+            ImGui::SeparatorText("Item boxes");
+            {   bool ai = E.trk.auto_items;
+                if (ImGui::Checkbox("Automatic item rows", &ai)) { E.snapshot(); E.trk.auto_items = ai; E.changed(); }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Six rows of three item boxes along the race route, added when the track is\n"
+                    "built for the game (Test, Export). The editor does not show them.\nOff: only the item boxes you place.");
+            }
         } else if (tool == 0) {
             // the ground: all round the track (automatic) or placed by hand; its grid; open roads' play area and the edge
             // (trackbuild.ground_grid, drive_ground, placed_ground)
@@ -9397,6 +10961,12 @@ int main(int argc, char** argv) {
                         E.ground_rev++;
                     }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("How big this texture is wherever it lies on the ground (painted or by rule), times the usual size.");
+                    auto im = E.trk.ground_tex_move.find(nm);
+                    std::array<float, 3> m = im == E.trk.ground_tex_move.end() ? std::array<float, 3>{0, 0, 0} : im->second;
+                    if (tex_move_edit(m.data())) {
+                        if (m[0] == 0 && m[1] == 0 && m[2] == 0) E.trk.ground_tex_move.erase(nm); else E.trk.ground_tex_move[nm] = m;
+                        E.ground_rev++;
+                    }
                 }
                 ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled)); ImGui::TextWrapped("Road textures drive like the road, the others like grass."); ImGui::PopStyleColor();
                 if (!g_real) ImGui::TextDisabled("Real models (below) shows the textures.");
@@ -9595,7 +11165,8 @@ int main(int argc, char** argv) {
                 ch |= ImGui::SliderFloat("##pths", &P.soft, 0, 1, "%.2f"); act |= ImGui::IsItemActivated();
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("How much of each side fades into the ground (0: a hard edge; 1: it fades from the middle).\nThe ends fade the same way.");
                 {   float sz[2] = {P.tile_ln ? P.tile : P.tile_w, P.tile};   // (UX 13: across / along, chained)
-                    if (tex_size_edit("Texture size (units a repeat)", sz, &P.tile_ln, PATH_T_MIN, 60, true)) { P.tile_w = sz[0]; P.tile = sz[1]; if (has) ch = true; } }
+                    if (tex_size_edit("Texture size", sz, &P.tile_ln, PATH_T_MIN, 60, true)) { P.tile_w = sz[0]; P.tile = sz[1]; if (has) ch = true; } }
+                if (tex_move_edit(P.mv, false)) { if (has) ch = true; } act |= g_tm_act;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("How long one copy of the texture is across (Width) and along (Length) the path.");
                 if (ImGui::Checkbox("Racers drive on it as on its texture", &P.surface)) ch = act = true;
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: the ground's squares whose middle the path covers drive like its texture:\na road or trail texture like that road (faster than grass), the others like grass.\nOff: only its look.");
@@ -9641,7 +11212,7 @@ int main(int argc, char** argv) {
                         if (on) ImGui::PopStyleColor();
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", ST[k]);
                     }
-                    ImGui::TextUnformatted("Brush size  [ ]"); ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##gsr", &g_gb_r, 2, 400, "%.0f", ImGuiSliderFlags_Logarithmic);
+                    ImGui::TextUnformatted("Brush size  [ ]"); ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##gsr", &g_gb_r, 0.25f, 400, g_gb_r < 10 ? "%.2g" : "%.0f", ImGuiSliderFlags_Logarithmic);
                     ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
                     ImGui::TextWrapped("Drag over the ground. Alt: the other one. Stitched squares are outlined green, unstitched ones orange.");
                     ImGui::PopStyleColor();
@@ -9678,7 +11249,7 @@ int main(int argc, char** argv) {
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", "The ground's triangles as lines, drawn through the roads and everything else\n(where the ground lies under a road, and how its corners join the road's edge).");
                 }
                 const bool strip = g_gb == GB_PATH || g_gb == GB_RAMP, strength = g_gb <= GB_SMOOTH || g_gb == GB_ROUGHEN;
-                ImGui::TextUnformatted(strip ? "Width to each side  [ ]" : "Brush size  [ ]"); ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##gbr", &g_gb_r, 2, 400, "%.0f", ImGuiSliderFlags_Logarithmic);
+                ImGui::TextUnformatted(strip ? "Width to each side  [ ]" : "Brush size  [ ]"); ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##gbr", &g_gb_r, 0.25f, 400, g_gb_r < 10 ? "%.2g" : "%.0f", ImGuiSliderFlags_Logarithmic);
                 if (strength) { ImGui::TextUnformatted("Strength  Shift+[ ], 1..0"); ImGui::SetNextItemWidth(-1); ImGui::SliderFloat("##gbs", &g_gb_speed, 5, 100, "%.0f"); }
                 if (strength || strip) {
                     ImGui::TextUnformatted("Edge"); ImGui::SetNextItemWidth(-1);
@@ -10018,7 +11589,7 @@ int main(int argc, char** argv) {
                 const bool shown = g_col.show && g_col.tint == 3;
                 if (ImGui::Button(shown ? "Hide red / green" : "Show red / green", ImVec2(-1, 26))) {
                     if (shown) g_col.show = false;
-                    else { g_col.tint = 3; g_col.dirty = true; g_col.show = true; if (!col_current() && !g_build_job.running() && !E.has_errors()) start_check(); }
+                    else { g_col.tint = 3; g_col.dirty = true; g_col.show = true; if (!col_current() && !build_busy() && !E.has_errors()) start_check(); }
                 }
                 ImGui::SetItemTooltip("Green: driving there updates the respawn point. Red: it does not\n(an unticked surface, or jumps, gaps and water on the racing line).");
                 std::vector<RespPt>& R = E.trk.respawn_points;
@@ -10051,6 +11622,7 @@ int main(int argc, char** argv) {
             // objects of this tool: the list, New buttons, the picked one's settings
             auto mine = [&](const Obj& o) { return tool == 7 ? obj_group(o) == 4 : obj_group(o) != 4; };
             auto listed = [&](const Obj& o) {                // (Game models: the list follows the filter)
+                if (o.rep_copy) return false;                // (a repeat's copies: their object stands for them)
                 if (!mine(o) || tool != 3 || g_gm_filter == 0) return mine(o);
                 const int g = obj_group(o);
                 return g_gm_filter == 1 ? g == 1 : g_gm_filter == 2 ? g == 2 : g_gm_filter == 3 ? (o.type == "boost" || o.type == "launch")
@@ -10162,10 +11734,8 @@ int main(int argc, char** argv) {
                 }
                 ImGui::EndChild();
                 if (g_assets.empty()) ImGui::TextDisabled("The game's models: File > Game assets.");
-                if (g_gm_filter == 2) {
-                    bool ai = E.trk.auto_items;
-                    if (ImGui::Checkbox("Automatic item rows", &ai)) { E.snapshot(); E.trk.auto_items = ai; E.changed(); }
-                }
+                // ("Automatic item rows": under Laps in the Hazards tool; user 2026-12-10, "That should be moved away from
+                //  game models and put somewhere else")
                 std::string nm = asel >= 0 && asel < (int)g_assets.size() ? g_assets[asel].name : "";
                 const std::string pl = place_of(asel);
                 ImGui::BeginDisabled(pl.empty());
@@ -10254,6 +11824,22 @@ int main(int argc, char** argv) {
                         ImGui::EndCombo();
                     }
                 }
+                ImGui::SeparatorText("Effects");
+                {   // a particle effect (the game's own; trackbuild: EntityParticleEmitter): the last one picked is placed
+                    static int efk = 0;
+                    const bool on = E.placing_obj.rfind("effect:", 0) == 0;
+                    if (ImGui::Button(on ? "Click the ground...##fx" : "Particle effect", ImVec2((LW - 24) / 2, 28)))
+                        E.placing_obj = on ? "" : std::string("effect:") + EFFECTS[efk].key;
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("The game's own particle effects: fire, steam, smoke, sparkles, fireworks.\nRule cards can start and stop them.");
+                    ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
+                    if (ImGui::BeginCombo("##fxk0", EFFECTS[efk].name)) {
+                        for (int q = 0; q < N_EFFECTS; q++) {
+                            if (q == 0 || EFFECTS[q].burst != EFFECTS[q - 1].burst) ImGui::SeparatorText(EFFECTS[q].burst ? "One burst each start" : "Keeps going");
+                            if (ImGui::Selectable(EFFECTS[q].name, q == efk)) { efk = q; if (on) E.placing_obj = std::string("effect:") + EFFECTS[q].key; }
+                        }
+                        ImGui::EndCombo();
+                    }
+                }
                 ImGui::SeparatorText("Moving parts and levers");
                 for (int q = 0; q < MOVER_N; q++) {
                     const std::string key = std::string("mover:") + MOVER_KINDS[q].key;
@@ -10296,7 +11882,22 @@ int main(int argc, char** argv) {
                 ImGui::SameLine(); if (ImGui::Button("Copy##gc", ImVec2(-1, 26))) { E.snapshot(); const float d = std::max(10.0f, g_snap_grid ? GRID_SIZES[g_grid_i] : 0.0f); multi_copy(d, d); E.changed(); }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Ctrl+D");
                 if (ImGui::Button("Delete them##gd", ImVec2((LW - 24) / 2, 26))) { E.snapshot(); multi_delete(); E.changed(); }
-                ImGui::SameLine(); if (ImGui::Button("Drop the group##gx", ImVec2(-1, 26))) g_multi.clear();
+                ImGui::SameLine(); if (ImGui::Button("Drop the group##gx", ImVec2(-1, 26))) { g_multi.clear(); if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && E.trk.objects[E.obj].link > 0) E.obj = -1; }
+                {   bool all = true, any = false; const int l0 = E.trk.objects[g_multi[0]].link;   // (Link: one piece; user 2026-12-10)
+                    for (int k : g_multi) { const int l = E.trk.objects[k].link; any |= l > 0; all &= l > 0 && l == l0; }
+                    if (all) for (int k = 0; k < (int)E.trk.objects.size(); k++) if (E.trk.objects[k].link == l0 && !in_multi(k)) all = false;
+                    if (all) {
+                        if (ImGui::Button("Unlink them##glu", ImVec2(-1, 26))) { E.snapshot(); for (int k : g_multi) E.trk.objects[k].link = 0; E.changed(); g_status = "Unlinked: each is picked on its own again."; }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("They are linked: a click on one picks them all; they move and turn as one piece.");
+                    } else {
+                        if (ImGui::Button(any ? "Link them (as one link)##gl" : "Link them##gl", ImVec2(-1, 26))) {
+                            E.snapshot(); const int n = link_new(); for (int k : g_multi) E.trk.objects[k].link = n;
+                            for (int q = 1; q < n; q++) { int c = 0; for (const Obj& o : E.trk.objects) c += o.link == q; if (c == 1) for (Obj& o : E.trk.objects) if (o.link == q) o.link = 0; }
+                            E.changed(); g_status = "Linked: a click on any of them picks them all; they move and turn as one piece.";
+                        }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("One piece: a click on any of them picks them all, and the arrows and rings move and turn them together.");
+                    }
+                }
                 static char pfn[48] = "";
                 ImGui::SetNextItemWidth((LW - 24) / 2); ImGui::InputTextWithHint("##pfn", "prefab name", pfn, sizeof pfn);
                 ImGui::SameLine(); ImGui::BeginDisabled(!pfn[0]);
@@ -10391,7 +11992,7 @@ int main(int argc, char** argv) {
                 {   // its position, typed or dragged (no limits; its height stays above the ground when it is moved)
                     float pp[3] = {o.x, o.y, o.z};
                     ImGui::TextUnformatted("Position (X, Y, Z)"); ImGui::SetNextItemWidth(-1);
-                    if (ImGui::DragFloat3("##opos", pp, 0.25f, 0, 0, "%.1f")) {
+                    if (arrow_field("##opos", pp, 3, 0.25f, "%.1f", 0.1f)) {
                         const float dx = pp[0] - o.x, dz = pp[2] - o.z;
                         o.x = pp[0]; o.y = obj_grounded(o) ? obj_height(pp[0], pp[2]) : pp[1]; o.z = pp[2]; o.autop = false;
                         if (o.type == "launch") { o.tx += dx; o.tz += dz; for (auto& L : o.lands) { L[0] += dx; L[2] += dz; } }
@@ -10399,7 +12000,7 @@ int main(int argc, char** argv) {
                         for (auto& pt : o.path) { pt.first += dx; pt.second += dz; }
                         E.geo_dirty = true; E.dirty = true;
                     }
-                    if (ImGui::IsItemActivated()) E.snapshot();
+                    if (g_af_activated) E.snapshot();
                 }
                 // its rotation, typed or dragged as Position is (no limits: past 180 it goes on round; user 2026-12-05: "Object
                 // rotation slider and upside-down slider should be combined ... like how Position slider is designed")
@@ -10410,8 +12011,8 @@ int main(int argc, char** argv) {
                     if (rot_field("##orot", rr, 3, s_rraw, &s_rdrag)) {
                         o.yaw = wrap180(obj_sense(o) * wrap180(rr[0])); o.pitch = wrap180(rr[1]); o.roll = wrap180(rr[2]); o.autop = false; E.changed();
                     }
-                    if (ImGui::IsItemActivated()) E.snapshot();
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turn: the way it faces, seen from above (Q / E turn it by the turn step).\n"
+                    if (g_af_activated) E.snapshot();
+                    if (g_af_hovered) ImGui::SetTooltip("Turn: the way it faces, seen from above (Q / E turn it by the turn step).\n"
                                                                   "Tip forward: about the line across it (its top towards its front).\n"
                                                                   "Turn over: about its front-back line (180: upside down).\n"
                                                                   "Drag a value (in turn steps; Shift: any angle) or double-click to type any angle. Or drag the rings round it in the view\n"
@@ -10422,8 +12023,8 @@ int main(int argc, char** argv) {
                     float face = obj_face(o);                    // (the way it faces: every kind turns alike, obj_sense)
                     static float s_fraw[1]; static bool s_fdrag = false;
                     if (rot_field("##yaw", &face, 1, s_fraw, &s_fdrag)) { o.yaw = wrap180(obj_sense(o) * wrap180(face)); o.autop = false; E.changed(); }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Drag: in turn steps (Snapping, top bar; hold Shift: any angle). Double-click to type any angle.\nQ / E: turn by the turn step.");
-                    if (ImGui::IsItemActivated()) E.snapshot();
+                    if (g_af_hovered) ImGui::SetTooltip("Drag: in turn steps (Snapping, top bar; hold Shift: any angle). Double-click to type any angle.\nQ / E: turn by the turn step.");
+                    if (g_af_activated) E.snapshot();
                 }
                 if (ImGui::Button("Turn 90", ImVec2((LW - 24) / 2, 0))) { E.snapshot(); obj_turn90(o); E.changed(); }
                 ImGui::SameLine();
@@ -10469,7 +12070,8 @@ int main(int argc, char** argv) {
                         for (int q = 0; q < 3; q++) {
                             ImGui::TextUnformatted(SN[q]); ImGui::SetNextItemWidth(-1);
                             char id[12]; snprintf(id, sizeof id, "##shs%d", q);
-                            if (ImGui::DragFloat(id, sv[q], 0.1f, 0.5f, 400.0f, "%.1f")) { *sv[q] = std::clamp(*sv[q], 0.5f, 400.0f); E.changed(); }
+                            const Obj before = o;
+                            if (ImGui::DragFloat(id, sv[q], 0.1f, 0.5f, 400.0f, "%.1f")) { *sv[q] = std::clamp(*sv[q], 0.5f, 400.0f); shape_keep_base(o, before); E.changed(); }
                             if (ImGui::IsItemActivated()) E.snapshot();
                         }
                     }
@@ -10505,26 +12107,58 @@ int main(int argc, char** argv) {
                     int sk = 0; for (int q = 0; q < 6; q++) if (o.kind == SHAPE_KINDS[q][0]) sk = q;
                     ImGui::TextUnformatted("Shape"); ImGui::SetNextItemWidth(-1);
                     if (ImGui::Combo("##shk", &sk, "Box\0Wedge\0Cylinder\0Sphere\0Cone\0Pyramid\0")) { E.snapshot(); o.kind = SHAPE_KINDS[sk][0]; E.changed(); }
-                    ImGui::TextUnformatted("Texture (any game texture)");
+                    // (the texture of the whole shape, or of one face: two tabs; user 2026-12-10: "Rework the current way
+                    //  you select face textures ... It should only rotate the face selected ... This design seems overly
+                    //  complicated currently". One face: clicks on the shape pick its faces until Whole shape, Esc or
+                    //  another object; the face's texture, size and Move / Turn are its own)
+                    ImGui::TextUnformatted("Texture");
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Copied from your game when the track is installed. Only the picture: the surface is below.");
-                    { std::string v = o.stex; if (texture_picker("shtex", v, "Stone blocks (default)")) { E.snapshot(); o.stex = v; E.changed(); } }
-                    {   float sz[2] = {o.stile, o.stile_ln ? o.stile : o.stile_v};   // (UX 13: width / length, chained)
-                        if (tex_size_edit("Texture size (units a repeat)", sz, &o.stile_ln, 0.5f, 200.0f, true)) { o.stile = sz[0]; o.stile_v = sz[1]; } }
-                    ImGui::TextUnformatted("Colour (times the texture)"); ImGui::SetNextItemWidth(-1);
+                    const bool one = g_face_on && g_face_for == E.obj;
+                    {   const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+                        if (!one) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                        if (ImGui::Button("Full model", ImVec2(bw, 0))) { g_face_on = false; g_face_key.clear(); }
+                        if (!one) ImGui::PopStyleColor();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("The texture of every face (faces with their own look keep it).");
+                        ImGui::SameLine();
+                        if (one) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                        if (ImGui::Button("Pick face", ImVec2(-1, 0)) && !one) { g_face_on = true; g_face_for = E.obj; g_face_key.clear(); g_status = "Click a face of the shape."; }
+                        if (one) ImGui::PopStyleColor();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click a face of the shape in the view: its texture, size, move and turn are its own."); }
+                    const int fi = one && g_face_obj == E.obj && g_face_key.size() > 1 && g_face_key[0] == '#' ? atoi(g_face_key.c_str() + 1) : -1;
+                    if (!one) {
+                        { std::string v = o.stex; if (texture_picker("shtex", v, "Stone blocks (default)")) { E.snapshot(); o.stex = v; E.changed(); } }
+                        {   float sz[2] = {o.stile, o.stile_ln ? o.stile : o.stile_v};   // (UX 13: width / length, chained)
+                            if (tex_size_edit("Texture size", sz, &o.stile_ln, 0.5f, 200.0f, true)) { o.stile = sz[0]; o.stile_v = sz[1]; } }
+                        tex_move_edit(o.st_mv);
+                        std::set<int> own; for (auto& kv : o.sface) own.insert(kv.first); for (auto& kv : o.sfmv) own.insert(kv.first); for (auto& kv : o.sftile) own.insert(kv.first);
+                        if (!own.empty()) {
+                            if (ImGui::Button("Reset faces", ImVec2(-1, 0))) { E.snapshot(); o.sface.clear(); o.sfmv.clear(); o.sftile.clear(); E.changed(); }
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d face%s %s a texture of %s own: every face the full model's again.", (int)own.size(),
+                                                                          own.size() == 1 ? "" : "s", own.size() == 1 ? "has" : "have", own.size() == 1 ? "its" : "their");
+                        }
+                    } else if (fi < 0) ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "Click a face of the shape in the view.");
+                    else { const float dsz[2] = {o.stile, o.stile_ln ? o.stile : o.stile_v}; face_look_ui(o, fi, "The shape's texture", dsz, o.st_mv, 0.5f, 200.0f, true, "As the full model"); }
+                    ImGui::TextUnformatted("Color tint"); ImGui::SetNextItemWidth(-1);
                     {   float c3[3] = {o.scol[0] / 255.0f, o.scol[1] / 255.0f, o.scol[2] / 255.0f};
                         if (ImGui::ColorEdit3("##shcol", c3)) { for (int q = 0; q < 3; q++) o.scol[q] = std::clamp((int)lroundf(c3[q] * 255), 0, 255); E.changed(); }
                         if (ImGui::IsItemActivated()) E.snapshot(); }
-                    ImGui::TextUnformatted("Surface (driving on it)"); ImGui::SetNextItemWidth(-1);
+                    ImGui::TextUnformatted("Surface"); ImGui::SetNextItemWidth(-1);
+                    // (each with its top speed in %; "Stone" = the default, as a road - the list's own Stone left out, it
+                    //  shows as Stone too; user 2026-12-10)
                     const Surface* cur = nullptr; for (auto& q : SURFACES) if (o.ssurf == q.key) cur = &q;
-                    if (ImGui::BeginCombo("##shsurf", cur ? cur->name : "Stone (as a road)")) {
-                        if (ImGui::Selectable("Stone (as a road)", !cur)) { E.snapshot(); o.ssurf.clear(); E.changed(); }
+                    auto sname = [](const char* n, int mat) { char b[64]; snprintf(b, sizeof b, "%s (%.0f%%)", n, mat_speed(mat) * 100); return std::string(b); };
+                    const std::string curn = cur ? sname(cur->name, cur->mat) : sname("Stone", 13);
+                    if (ImGui::BeginCombo("##shsurf", curn.c_str())) {
+                        if (ImGui::Selectable(sname("Stone", 13).c_str(), !cur || !strcmp(cur->key, "stone"))) { E.snapshot(); o.ssurf.clear(); E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Normal grip.");
                         for (auto& q : SURFACES) {
-                            if (ImGui::Selectable(q.name, cur == &q)) { E.snapshot(); o.ssurf = q.key; E.changed(); }
+                            if (!strcmp(q.key, "stone")) continue;
+                            if (ImGui::Selectable(sname(q.name, q.mat).c_str(), cur == &q)) { E.snapshot(); o.ssurf = q.key; E.changed(); }
                             if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", q.tip);
                         }
                         ImGui::EndCombo();
                     }
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How karts drive on its floors (the faces turned up). Its sides are walls.");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Affects racers speed");
                     bool sd = o.solid;
                     if (ImGui::Checkbox("Collision##sd", &sd)) { E.snapshot(); o.solid = sd; E.changed(); }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: racers hit it. Off: only seen, racers go through it.");
@@ -10685,9 +12319,8 @@ int main(int argc, char** argv) {
                         }
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("More places it can throw racers to: each racer goes to one of them at random.");
                     }
-                    bool hid = o.pad_hidden, any = o.pad_anydir;
+                    bool hid = o.pad_hidden;   // (no "Works from any direction": pads do anyway - user 2026-12-09)
                     if (ImGui::Checkbox("Hide its look (no glow)", &hid)) { E.snapshot(); o.pad_hidden = hid; E.changed(); }
-                    if (ImGui::Checkbox("Works from any direction", &any)) { E.snapshot(); o.pad_anydir = any; E.changed(); }
                 }
                 if (o.type == "sound") {
                     const AmbientSound* a = ambient_of(o.kind);
@@ -10745,6 +12378,37 @@ int main(int argc, char** argv) {
                         if (ImGui::IsItemActivated()) E.snapshot();
                         ImGui::TextDisabled("Any racer starts it (orange box).");
                     }
+                }
+                if (o.type == "effect") {
+                    const EffectKind* ef = effect_of(o.kind);
+                    ImGui::TextUnformatted("Effect"); ImGui::SetNextItemWidth(-1);
+                    if (ImGui::BeginCombo("##fxk", ef ? ef->name : o.kind.c_str())) {
+                        for (int q = 0; q < N_EFFECTS; q++) {
+                            if (q == 0 || EFFECTS[q].burst != EFFECTS[q - 1].burst) ImGui::SeparatorText(EFFECTS[q].burst ? "One burst each start" : "Keeps going");
+                            if (ImGui::Selectable(EFFECTS[q].name, ef == &EFFECTS[q]) && ef != &EFFECTS[q]) {
+                                E.snapshot(); o.kind = EFFECTS[q].key; E.changed();   // (its other settings kept: user 2026-12-09)
+                            }
+                        }
+                        ImGui::EndCombo();
+                    }
+                    const char* st[3] = {"When the race loads", "Only by rule cards", "Again every few seconds"};
+                    const int cur = o.fx_every > 0 ? 2 : o.fx_off ? 1 : 0;
+                    ImGui::TextUnformatted("Starts"); ImGui::SetNextItemWidth(-1);
+                    if (ImGui::BeginCombo("##fxst", st[cur])) {
+                        for (int q = 0; q < 3; q++) if (ImGui::Selectable(st[q], cur == q) && cur != q) {
+                            E.snapshot(); o.fx_off = q == 1; o.fx_every = q == 2 ? 3.0f : 0.0f; E.changed();
+                        }
+                        ImGui::EndCombo();
+                    }
+                    if (cur == 2) {
+                        ImGui::TextUnformatted("Every (seconds)"); ImGui::SetNextItemWidth(-1);
+                        if (ImGui::SliderFloat("##fxev", &o.fx_every, 0.5f, 60, "%.1f")) { o.fx_every = std::max(0.5f, o.fx_every); E.changed(); }
+                        if (ImGui::IsItemActivated()) E.snapshot();
+                    }
+                    if (ef && ef->burst && cur == 0)
+                        ImGui::TextColored(ImVec4(1, 0.75f, 0.3f, 1), "A burst at load is over before the race:\npick \"Again every few seconds\" or a rule card.");
+                    else ImGui::TextDisabled(ef && ef->burst ? "A burst each time it starts." : "Keeps going once started (a rule card can stop it).");
+                    ImGui::TextDisabled("Turn, tip or turn it over to aim it (the dashed plume).");
                 }
                 if (o.type == "scenery") {
                     if (ImGui::Checkbox("Collision", &o.collide)) { E.snapshot(); E.changed(); }
@@ -10823,20 +12487,52 @@ int main(int argc, char** argv) {
                     ImGui::SameLine(); ImGui::SetNextItemWidth(-1);
                     if (ImGui::Combo("##hwn", &o.window_tex, "Style 1\0Style 2\0Style 3\0")) { E.snapshot(); E.changed(); }
                 }
-                if (o.type == "scenery" || o.type == "breakable" || o.type == "piece" || o.type == "house") {   // its textures, swapped
+                if (o.type == "scenery" || o.type == "breakable" || o.type == "piece" || o.type == "house" ||   // its textures, swapped
+                    (o.type == "mover" && o.file.empty()) || o.type == "lever") {
                     const auto slots = obj_tex_slots(o);   // (user 2026-12-05: "select texture for kickers, ramps, ... and all the game models")
                     ImGui::SeparatorText("Textures");
                     if (slots.empty()) ImGui::TextDisabled(o.type == "piece" ? "Its model is being made..." : "Its model is not in your game assets yet.");
                     else {
+                        bool pone = false;                       // (a plain piece: Whole piece / One face, as a shape's)
+                        if (o.type == "piece" && face_own(o) && piece_kind_of(o.kind) != PIECE_LOOP) {
+                            pone = g_face_on && g_face_for == E.obj;
+                            const float bw = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2;
+                            if (!pone) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                            if (ImGui::Button("Full model##pc", ImVec2(bw, 0))) { g_face_on = false; g_face_key.clear(); }
+                            if (!pone) ImGui::PopStyleColor();
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Its top and side textures (faces with their own look keep it).");
+                            ImGui::SameLine();
+                            if (pone) ImGui::PushStyleColor(ImGuiCol_Button, ImGui::GetStyleColorVec4(ImGuiCol_ButtonActive));
+                            if (ImGui::Button("Pick face##pc", ImVec2(-1, 0)) && !pone) { g_face_on = true; g_face_for = E.obj; g_face_key.clear(); g_status = "Click a face of the piece: its top, a side or its end."; }
+                            if (pone) ImGui::PopStyleColor();
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click its top, a side or its end in the view: that face's texture, size, move and turn are its own.");
+                            if (pone) {
+                                const int fi = g_face_obj == E.obj && g_face_key.size() > 1 && g_face_key[0] == '#' ? atoi(g_face_key.c_str() + 1) : -1;
+                                if (fi < 0) ImGui::TextColored(ImVec4(1, 0.8f, 0.35f, 1), "Click a face of the piece in the view.");
+                                else face_look_ui(o, fi, fi == 0 ? "Its top texture" : "Its side texture", o.rt_sz, o.rt_mv, 0.05f, 20.0f, false, "As the full model");
+                            } else if (!o.sface.empty() || !o.sfmv.empty() || !o.sftile.empty()) {
+                                std::set<int> own; for (auto& kv : o.sface) own.insert(kv.first); for (auto& kv : o.sfmv) own.insert(kv.first); for (auto& kv : o.sftile) own.insert(kv.first);
+                                if (ImGui::Button("Reset faces##pcf", ImVec2(-1, 0))) { E.snapshot(); o.sface.clear(); o.sfmv.clear(); o.sftile.clear(); E.changed(); }
+                                if (ImGui::IsItemHovered()) ImGui::SetTooltip("%d face%s %s a texture of %s own: every face the full model's again.", (int)own.size(),
+                                                                              own.size() == 1 ? "" : "s", own.size() == 1 ? "has" : "have", own.size() == 1 ? "its" : "their");
+                            }
+                        }
+                        if (!pone) {
                         int swapped = 0; for (auto& s : slots) swapped += o.retex.count(s.key) ? 1 : 0;
                         ImGui::TextDisabled("%d texture%s%s", (int)slots.size(), slots.size() == 1 ? "" : "s", swapped ? (", " + std::to_string(swapped) + " swapped").c_str() : "");
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("Click a texture to pick a game texture in its place (x: back to its own).\nThe game gets the same: the picked texture is copied in from its track.");
                         if (swapped && ImGui::Button("All its own textures back", ImVec2(-1, 0))) { E.snapshot(); o.retex.clear(); E.changed(); }
+                        if (!face_own(o)) face_button(o);
                         const float rowh = 26 + 26 + ImGui::GetStyle().ItemSpacing.y * 2 + 4;
                         if (ImGui::BeginChild("##retex", ImVec2(0, std::min(300.0f, slots.size() * rowh + 8)), ImGuiChildFlags_Borders)) {
                             for (int q = 0; q < (int)slots.size(); q++) {
                                 const TexSlot& s = slots[q];
                                 ImGui::PushID(q);
+                                if (g_face_obj == E.obj && s.key == g_face_key) {   // (the part picked in the view)
+                                    const ImVec2 a = ImGui::GetCursorScreenPos();
+                                    ImGui::GetWindowDrawList()->AddRectFilled(a, ImVec2(a.x + ImGui::GetContentRegionAvail().x, a.y + rowh - 6), IM_COL32(255, 200, 60, 45), 4);
+                                    if (g_face_scroll) { ImGui::SetScrollHereY(0.3f); g_face_scroll = false; }
+                                }
                                 const GLuint t0 = s.png.empty() ? 0 : tex_of(s.png);
                                 if (t0) { ImGui::Image((ImTextureID)(intptr_t)t0, ImVec2(22, 22)); ImGui::SameLine(); }
                                 ImGui::AlignTextToFramePadding(); ImGui::TextUnformatted(s.label.c_str());
@@ -10851,8 +12547,14 @@ int main(int argc, char** argv) {
                             }
                         }
                         ImGui::EndChild();
-                        if (o.type == "piece" && (o.retex.count("top") || o.retex.count("side")))   // (UX 13: its size, times the usual)
+                        if (o.type == "piece" && (o.retex.count("top") || o.retex.count("side"))) {  // (UX 13: its size, times the usual)
+                            tex_size_edit("Its textures' size", o.rt_sz, &o.rt_ln); tex_move_edit(o.rt_mv);
+                        } else if (o.type != "piece" && o.type != "house" && !o.retex.empty()) {   // (the swapped ones' size: trackbuild.retex_size)
                             tex_size_edit("Its textures' size", o.rt_sz, &o.rt_ln);
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("How large the swapped textures look on it (2: twice as large).");
+                            tex_move_edit(o.rt_mv);
+                        }
+                        }                                        // (!pone)
                     }
                 }
                 if (o.type == "plant") {
@@ -11180,6 +12882,19 @@ int main(int argc, char** argv) {
                 if (ImGui::SmallButton("X")) { E.haz = -1; E.zone = -1; g_pit_draw = false; }
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("Done");
             }
+            // (a pit's / zone's Rotation as an object's: the same field - turn steps, Shift: any angle, double-click: type -,
+            //  Turn 90 and Q / E; its long side along the object's front at the same angle; user 2026-12-09: "A
+            //  rectangle shaped pit and zone should have the same rotation if they are rotated at 45 degrees")
+            auto rotation = [&](const char* id, float* yaw) {
+                ImGui::TextUnformatted("Rotation"); ImGui::SetNextItemWidth(-1);
+                static float s_raw[1]; static bool s_drag = false;
+                bool ch = rot_field(id, yaw, 1, s_raw, &s_drag);
+                if (g_af_activated) E.snapshot();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turned as objects are (the same angle: the same way).\nDrag: in turn steps (Snapping, top bar; hold Shift: any angle). Double-click to type any angle.\nQ / E: turn by the turn step.");
+                if (ImGui::Button((std::string("Turn 90") + id).c_str(), ImVec2(-1, 0))) { E.snapshot(); *yaw = wrap180(*yaw + 90); ch = true; }
+                if (ch) { *yaw = wrap180(*yaw); E.changed(); }
+                return ch;
+            };
             auto slider = [&](const char* label, const char* id, float* v, float lo, float hi, const char* fmt = "%.0f") {
                 ImGui::TextUnformatted(label); ImGui::SetNextItemWidth(-1);
                 const bool ch = ImGui::SliderFloat(id, v, lo, hi, fmt);
@@ -11192,8 +12907,8 @@ int main(int argc, char** argv) {
                 Hazard& h = E.trk.hazards[E.haz];
                 {   float pp[3] = {h.x, h.y, h.z};
                     ImGui::TextUnformatted("Position (X, Y, Z)"); ImGui::SetNextItemWidth(-1);
-                    if (ImGui::DragFloat3("##hpos", pp, 0.25f, 0, 0, "%.1f")) { h.x = pp[0]; h.y = pp[1]; h.z = pp[2]; pit_sync(h); E.geo_dirty = true; E.dirty = true; }
-                    if (ImGui::IsItemActivated()) E.snapshot();
+                    if (arrow_field("##hpos", pp, 3, 0.25f, "%.1f", 0.1f)) { h.x = pp[0]; h.y = pp[1]; h.z = pp[2]; pit_sync(h); E.geo_dirty = true; E.dirty = true; }
+                    if (g_af_activated) E.snapshot();
                     if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
                 }
                 if (h.kind == 0) {
@@ -11217,17 +12932,17 @@ int main(int argc, char** argv) {
                         ImGui::PushTextWrapPos(0);
                         ImGui::TextDisabled("Drag its corners in the view, or draw a new shape: it cuts the road and the ground the same way.");
                         ImGui::PopTextWrapPos();
-                        if (ImGui::Button(g_pit_draw ? "Drawing: click corners, Enter: done" : "Draw the shape", ImVec2(-1, 26))) {
+                        if (ImGui::Button(g_pit_draw ? "Drawing: click corners, Enter: done" : "Draw", ImVec2(-1, 26))) {
                             g_pit_draw = !g_pit_draw; g_pit_pts.clear();
                             if (g_pit_draw) g_status = "Click the pit's corners round it in the view. Enter or a click on the first corner: done. Esc: stop.";
                         }
                     }
-                    if (slider("Rotation", "##pyaw", &h.yaw, -180, 180, "%.0f deg")) pit_sync(h);
+                    if (rotation("##pyaw", &h.yaw)) pit_sync(h);
                     slider("Depth of its walls", "##pdep", &h.depth, PIT_DEPTH_MIN, PIT_DEPTH_MAX);
                     ImGui::SeparatorText("Walls");
                     {   std::string v = h.wall_tex;
                         if (texture_picker("pwall", v, h.fog ? "Stone (default)" : "Grey stone (default)")) { E.snapshot(); h.wall_tex = v; E.changed(); } }
-                    tex_size_edit("Wall texture size", h.wall_sz, &h.wall_ln);
+                    tex_size_edit("Wall texture size", h.wall_sz, &h.wall_ln); tex_move_edit(h.wall_mv);
                     ImGui::SeparatorText("Bottom");
                     if (ImGui::Checkbox("A bottom of its own", &h.bottom)) { E.snapshot(); E.changed(); }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("A floor racers see down the pit. They respawn as they reach it.\nOff: the shaft goes down into the dark.");
@@ -11235,7 +12950,7 @@ int main(int argc, char** argv) {
                         slider("Bottom under the road", "##pbd", &h.bottom_depth, 1, PIT_DEPTH_MAX);
                         std::string v = h.bottom_tex;
                         if (texture_picker("pbot", v, "Riverbed (default)")) { E.snapshot(); h.bottom_tex = v; E.changed(); }
-                        tex_size_edit("Bottom texture size", h.bottom_sz, &h.bottom_ln);
+                        tex_size_edit("Bottom texture size", h.bottom_sz, &h.bottom_ln); tex_move_edit(h.bottom_mv);
                     }
                     ImGui::SeparatorText("Dark fog");
                     if (ImGui::Checkbox("Dark fog down the pit", &h.fog)) { E.snapshot(); E.changed(); }
@@ -11251,7 +12966,7 @@ int main(int argc, char** argv) {
                     ImGui::TextUnformatted("Texture");
                     {   std::string v = h.tex;
                         if (texture_picker("spint", v, "Red and white stripes (default)")) { E.snapshot(); h.tex = v; E.changed(); } }
-                    if (!h.tex.empty()) tex_size_edit("Texture size", h.tex_sz, &h.tex_ln);
+                    if (!h.tex.empty()) { tex_size_edit("Texture size", h.tex_sz, &h.tex_ln); tex_move_edit(h.tex_mv); }
                     const std::string by = worked_by(h.mid);
                     ImGui::PushTextWrapPos(0);
                     ImGui::TextDisabled("%s", by.empty() ? "On from the start. A lever, a breakable or a timer can turn it on instead (their settings)."
@@ -11262,13 +12977,13 @@ int main(int argc, char** argv) {
                 Zone& z = E.trk.zones[E.zone];
                 {   float pp[3] = {z.x, z.y, z.z};
                     ImGui::TextUnformatted("Position (X, Y, Z)"); ImGui::SetNextItemWidth(-1);
-                    if (ImGui::DragFloat3("##zpos", pp, 0.25f, 0, 0, "%.1f")) { z.x = pp[0]; z.y = pp[1]; z.z = pp[2]; E.geo_dirty = true; E.dirty = true; }
-                    if (ImGui::IsItemActivated()) E.snapshot();
+                    if (arrow_field("##zpos", pp, 3, 0.25f, "%.1f", 0.1f)) { z.x = pp[0]; z.y = pp[1]; z.z = pp[2]; E.geo_dirty = true; E.dirty = true; }
+                    if (g_af_activated) E.snapshot();
                     if (ImGui::IsItemDeactivatedAfterEdit()) E.changed();
                 }
                 int act = z.act;
-                ImGui::TextUnformatted("What it does"); ImGui::SetNextItemWidth(-1);
-                if (ImGui::Combo("##zact", &act, "Respawns racers\0Water (slows racers)\0")) {
+                ImGui::TextUnformatted("Effect"); ImGui::SetNextItemWidth(-1);   // (user 2026-12-10: was "What it does"; Nothing added)
+                if (ImGui::Combo("##zact", &act, "Respawns racers\0Water (slows racers)\0Nothing (only its look)\0")) {
                     E.snapshot(); z.act = act;
                     if (z.act == 1 && z.show == 2) z.show = 1;
                     if (z.act == 1 && z.show == 0) z.show = 1;
@@ -11290,21 +13005,44 @@ int main(int argc, char** argv) {
                 }
                 if (z.show == 3) { std::string v = z.tex; if (texture_picker("ztex", v, "Pick a texture...") && !v.empty()) { E.snapshot(); z.tex = v; E.changed(); } }
                 if (z.show != 0) {
-                    tex_size_edit("Texture size", z.tex_sz, &z.tex_ln);
+                    tex_size_edit("Texture size", z.tex_sz, &z.tex_ln); tex_move_edit(z.tex_mv);
                     slider("Animation speed", "##zspd", &z.speed, 0, 5, z.speed <= 0 ? "still" : "%.2f x");
-                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How fast its texture flows (1: as in the game; 0: still).\nZones with the same texture flow alike.");
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("How fast its texture flows (1: as in the game; 0: still).");
+                    ImGui::Checkbox("Preview flow", &g_zone_flow);
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Water and lava flow in the editor as in the game (all zones).\nNeeds the game assets read again once (File > Game assets) for the game's own speeds.");
                 }
                 ImGui::SeparatorText("Size");
-                int shape = z.round ? 1 : 0;
+                int shape = zone_custom(z) ? 2 : z.round ? 1 : 0;
                 ImGui::SetNextItemWidth(-1);
-                if (ImGui::Combo("##zshape", &shape, "Box\0Round\0")) { E.snapshot(); z.round = shape == 1; E.changed(); }
-                float w2 = z.w * 2, d2 = z.d * 2;
-                if (slider("Width", "##zw", &w2, 2 * ZONE_MIN, 2 * ZONE_MAX)) z.w = w2 / 2;
-                if (slider("Length", "##zd", &d2, 2 * ZONE_MIN, 2 * ZONE_MAX)) z.d = d2 / 2;
-                slider("Rotation", "##zyaw", &z.yaw, -180, 180, "%.0f deg");
+                if (ImGui::Combo("##zshape", &shape, "Box\0Round\0Custom\0")) {
+                    E.snapshot();
+                    if (shape == 2 && !zone_custom(z)) {        // (custom: its present shape's corners to start from; 12 for a round one)
+                        z.outline = zone_local_outline(z, 12);
+                    }
+                    z.custom = shape == 2; if (shape < 2) z.round = shape == 1;
+                    zone_fit(z); g_pit_draw = false; E.changed();
+                }
+                if (!zone_custom(z)) {
+                    float w2 = z.w * 2, d2 = z.d * 2;
+                    if (slider("Width", "##zw", &w2, 2 * ZONE_MIN, 2 * ZONE_MAX)) z.w = w2 / 2;
+                    if (slider("Length", "##zd", &d2, 2 * ZONE_MIN, 2 * ZONE_MAX)) z.d = d2 / 2;
+                } else {                                         // (user 2026-12-09: "Allow shaping of water/lava zone the same way as pits")
+                    ImGui::PushTextWrapPos(0);
+                    ImGui::TextDisabled("Drag its corners in the view, or draw a new shape.");
+                    ImGui::PopTextWrapPos();
+                    if (ImGui::Button(g_pit_draw ? "Drawing: click corners, Enter: done##z" : "Draw##z", ImVec2(-1, 26))) {
+                        g_pit_draw = !g_pit_draw; g_pit_pts.clear();
+                        if (g_pit_draw) g_status = "Click the zone's corners round it in the view. Enter or a click on the first corner: done. Esc: stop.";
+                    }
+                }
+                rotation("##zyaw", &z.yaw);
                 slider(z.kind == 0 ? "Top" : "Surface height", "##zy", &z.y, -60, 140, "%.1f");
                 if (z.kind == 0) slider("Height of the box", "##zdep", &z.depth, 1, 60);
-                if (z.kind == 2) {
+                if (z.kind != 0 && !(z.kind == 2 && z.fill && z.act != 2)) {   // (user 2026-12-09: "Make the water, lava hazards to not change the ground at all. You can add that as an option")
+                    if (ImGui::Checkbox("Dig the ground under it", &z.dig)) { E.snapshot(); E.changed(); }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: the ground inside it is lowered to its floor (sloping up to the surface at its edge).\nOff: the ground stays as it is.");
+                }
+                if (z.kind == 2 && z.act != 2) {
                     if (ImGui::Checkbox("Water level: water only where the ground is lower", &z.fill)) { E.snapshot(); E.changed(); }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("No pool is dug. Shape the ground yourself (Ground tool): the water lies wherever the ground\ninside this zone is lower than the Surface height, and racers drive through it on the ground.\nMake the zone large enough to cover the whole hollow.");
                     if (z.fill) {
@@ -11312,6 +13050,7 @@ int main(int argc, char** argv) {
                         if (z.deep) slider("They respawn where the water is deeper than", "##zdep", &z.depth, 0.5f, 20, "%.1f");
                     } else {
                         if (ImGui::Checkbox("Deep (no floor: racers who fall in respawn)", &z.deep)) { E.snapshot(); E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("On: the water has no bottom. Racers sink into it and respawn,\nlike falling off the track.\nOff: it has a floor at the Depth below; racers drive through it slowed.");
                         if (!z.deep) slider("Depth (its floor under the surface)", "##zdep", &z.depth, 0.5f, 20, "%.1f");
                     }
                 }
@@ -11427,7 +13166,7 @@ int main(int argc, char** argv) {
             vpm = mul(proj, look_at(eye, fwd));
             ImDrawList* dl = ImGui::GetBackgroundDrawList();
             dl->PushClipRect(ImVec2(vp_x, vp_y), ImVec2(vp_x + vp_w, vp_y + vp_h), false);
-            if (obj_tool(tool) && E.obj >= 0 && E.obj < (int)E.trk.objects.size() && g_multi.size() < 2 && g_view.handles && view_shows(E.trk.objects[E.obj]) && !obj_locked(E.trk.objects[E.obj])) {
+            if (obj_tool(tool) && E.obj >= 0 && E.obj < (int)E.trk.objects.size() && (g_multi.size() < 2 || in_multi(E.obj)) && g_view.handles && view_shows(E.trk.objects[E.obj]) && !obj_locked(E.trk.objects[E.obj])) {
                 const Obj& o = E.trk.objects[E.obj];       // the gizmo: turning ring + facing handle, height arrow
                 const float r = giz_radius(o), a = obj_face(o) * 0.01745329f;
                 const ImU32 rc = g_giz == 1 ? IM_COL32(255, 230, 90, 255) : IM_COL32(90, 200, 255, 200);
@@ -11475,8 +13214,8 @@ int main(int argc, char** argv) {
                 }
                 ImVec2 b0, b1;                               // the height arrow: green, straight up from the object
                 if (giz_axis(o, 2, b0, b1, nullptr)) arrow(b0, b1, hov == 2 ? IM_COL32(255, 230, 90, 255) : IM_COL32(110, 225, 100, 240), hov == 2);
-                ImVec2 cm;                                   // the middle dot (drag it: the object moves freely along the ground)
-                if (to_screen(V3{o.x, o.y + 0.5f, o.z}, &cm)) {
+                ImVec2 cm; const V3 gf = giz_foot(o);         // the middle dot (drag it: the object moves freely along the ground)
+                if (to_screen(V3{gf.x, gf.y + 0.5f, gf.z}, &cm)) {
                     const bool hot = hov == 5; const float cr = hot ? 8.0f : 6.0f;
                     dl->AddCircleFilled(cm, cr + 1.5f, IM_COL32(15, 20, 25, 200));
                     dl->AddCircleFilled(cm, cr, hot ? IM_COL32(255, 230, 90, 255) : IM_COL32(235, 240, 245, 235));
@@ -11859,8 +13598,8 @@ int main(int argc, char** argv) {
                     auto edge = [&](std::pair<float, float> a, std::pair<float, float> b, int n) { for (int q = 0; q < n; q++) ring.push_back({a.first + (b.first - a.first) * q / n, a.second + (b.second - a.second) * q / n}); };
                     bool closed = true;
                     if (g_area.shape == GA_RECT && g_area.p.size() >= 2) {
-                        const float x0 = g_area.p[0].first, z0 = g_area.p[0].second, x1 = g_area.p[1].first, z1 = g_area.p[1].second;
-                        edge({x0, z0}, {x1, z0}, 12); edge({x1, z0}, {x1, z1}, 12); edge({x1, z1}, {x0, z1}, 12); edge({x0, z1}, {x0, z0}, 12);
+                        std::pair<float, float> rc[4]; area_rect_corners(g_area, rc);
+                        edge(rc[0], rc[1], 12); edge(rc[1], rc[2], 12); edge(rc[2], rc[3], 12); edge(rc[3], rc[0], 12);
                     } else if (g_area.shape == GA_CIRCLE && g_area.p.size() >= 2) {
                         const float R = hypotf(g_area.p[1].first - g_area.p[0].first, g_area.p[1].second - g_area.p[0].second);
                         for (int q = 0; q < 64; q++) ring.push_back({g_area.p[0].first + cosf(q * 6.2831853f / 64) * R, g_area.p[0].second + sinf(q * 6.2831853f / 64) * R});
@@ -11882,7 +13621,9 @@ int main(int argc, char** argv) {
                         }
                     if (g_area.shape != GA_OUTLINE && g_area.p.size() >= 2) {
                         ImVec2 sp; char b[64];
-                        const float w = fabsf(g_area.p[1].first - g_area.p[0].first), d = fabsf(g_area.p[1].second - g_area.p[0].second);
+                        float w = fabsf(g_area.p[1].first - g_area.p[0].first), d = fabsf(g_area.p[1].second - g_area.p[0].second);
+                        if (g_area.shape == GA_RECT) { std::pair<float, float> rc[4]; area_rect_corners(g_area, rc);
+                            w = hypotf(rc[1].first - rc[0].first, rc[1].second - rc[0].second); d = hypotf(rc[2].first - rc[1].first, rc[2].second - rc[1].second); }
                         if (g_area.shape == GA_RECT) snprintf(b, sizeof b, "%.0f x %.0f", w, d); else snprintf(b, sizeof b, "radius %.0f", hypotf(w, d));
                         if (to_screen(V3{g_area.p[1].first, ay(g_area.p[1].first, g_area.p[1].second), g_area.p[1].second}, &sp)) dl->AddText(ImVec2(sp.x + 12, sp.y - 8), IM_COL32(255, 255, 255, 255), b);
                     }
@@ -12059,6 +13800,22 @@ int main(int argc, char** argv) {
                         if (lock) dl->AddCircle(sp, 14, c, 0, 3);
                     }
                 }
+            if (obj_tool(tool) && g_face_obj == E.obj && E.obj >= 0 && !g_face_key.empty())   // the picked face: outlined
+                for (auto& [k, tris] : face_list(E.obj)) {
+                    if (k != g_face_key) continue;
+                    // (its outline only: no fill, no lines across it - user 2026-12-10, "Remove the yellow overlay and
+                    //  leave the yellow outlines of the selected face"; an edge two of its triangles share is inside)
+                    auto same = [](const V3& a, const V3& b) { return fabsf(a.x - b.x) + fabsf(a.y - b.y) + fabsf(a.z - b.z) < 1e-3f; };
+                    for (size_t i = 0; i + 2 < tris.size(); i += 3)
+                        for (int q = 0; q < 3; q++) {
+                            const V3 &a = tris[i + q], &b = tris[i + (q + 1) % 3]; bool inner = false;
+                            for (size_t j = 0; j + 2 < tris.size() && !inner && tris.size() <= 1200; j += 3) if (j != i)
+                                for (int r = 0; r < 3 && !inner; r++) { const V3 &c = tris[j + r], &d = tris[j + (r + 1) % 3];
+                                    inner = (same(a, d) && same(b, c)) || (same(a, c) && same(b, d)); }
+                            ImVec2 sa, sb; if (inner || !to_screen(a, &sa) || !to_screen(b, &sb)) continue;
+                            dl->AddLine(sa, sb, IM_COL32(255, 200, 60, 230), 2.0f);
+                        }
+                }
             if (obj_tool(tool) && g_view.handles)
                 for (int k = 0; k < (int)E.trk.objects.size(); k++) {
                     const Obj& o = E.trk.objects[k]; ImVec2 sp;
@@ -12066,14 +13823,40 @@ int main(int argc, char** argv) {
                     const bool trig = (o.type == "finish" || o.type == "checkpoint") && g_multi.size() < 2;   // (a trigger's own box shows it: user 2026-12-08)
                     if ((k == E.obj || in_multi(k)) && !trig) {   // the picked object (and the group): a box round it
                         V3 c8[8];
-                        if (!obj_box(o, c8)) {               // (else round its triangles as drawn)
-                            float lo[3] = {o.x - 1.5f, o.y, o.z - 1.5f}, hi[3] = {o.x + 1.5f, o.y + 4, o.z + 1.5f};
-                            if (k < (int)g_pick_rng.size() && g_pick_rng[k].second > g_pick_rng[k].first) {
-                                for (int q = 0; q < 3; q++) { lo[q] = 1e30f; hi[q] = -1e30f; }
-                                for (int i = g_pick_rng[k].first; i < g_pick_rng[k].second; i++)
-                                    for (int q = 0; q < 3; q++) { lo[q] = std::min(lo[q], (&g_pick_tris[i].x)[q]); hi[q] = std::max(hi[q], (&g_pick_tris[i].x)[q]); }
+                        // (round its triangles as drawn, along its whole turn - facing, tipped, turned over: obj_rot's
+                        //  columns; user 2026-12-09: "many objects where the blue selection outline box is not rotated
+                        //  correctly with the object ... especially with objects tipped over or turned over"; was the
+                        //  model's box turned by its facing only)
+                        std::vector<V3> pts;
+                        if (k < (int)g_pick_rng.size()) for (int i = g_pick_rng[k].first; i < g_pick_rng[k].second; i++) pts.push_back(g_pick_tris[i]);
+                        if (drop_picked(o)) drop_tris(k, pts);
+                        if (pts.empty() && o.type == "shape") for (const auto& P : shape_polys(o)) for (const V3& q : P) pts.push_back(shape_world(o, q));
+                        const bool own_box = o.type != "shape" && obj_box(o, c8);   // (a model's own box, turned as it is drawn: obj_box)
+                        if (own_box && getenv("SNC_SELBOX") && k == E.obj) { static int n2 = 0; if (n2++ < 1) { fprintf(stderr, "ownbox %d:", k); for (auto& p : c8) fprintf(stderr, " %.2f %.2f %.2f", p.x, p.y, p.z); fprintf(stderr, "%c", 10); } }
+                        if (!own_box) {
+                            // (two frames tried - its turn and the same turn the other way round, as stock models drawn
+                            //  as render instances face (obj_sense) - the snugger box kept)
+                            float ax[3][3], lo[3] = {-1.5f, 0, -1.5f}, hi[3] = {1.5f, 4, 1.5f}, best = 1e30f;
+                            for (int tr = 0; tr < (pts.empty() ? 1 : 2); tr++) {
+                                Obj t = o; if (tr) t.yaw = -t.yaw;
+                                const Rot3 R = obj_rot(t);
+                                const float a2[3][3] = {{R.m[0][0], R.m[1][0], R.m[2][0]}, {R.m[0][1], R.m[1][1], R.m[2][1]}, {R.m[0][2], R.m[1][2], R.m[2][2]}};
+                                float l2[3] = {-1.5f, 0, -1.5f}, h2[3] = {1.5f, 4, 1.5f};
+                                if (!pts.empty()) {
+                                    for (int q = 0; q < 3; q++) { l2[q] = 1e30f; h2[q] = -1e30f; }
+                                    for (const V3& p : pts) {
+                                        const float dx = p.x - o.x, dy = p.y - o.y, dz = p.z - o.z;
+                                        for (int q = 0; q < 3; q++) { const float v = dx * a2[q][0] + dy * a2[q][1] + dz * a2[q][2]; l2[q] = std::min(l2[q], v); h2[q] = std::max(h2[q], v); }
+                                    }
+                                }
+                                const float vol = (h2[0] - l2[0] + 0.1f) * (h2[1] - l2[1] + 0.1f) * (h2[2] - l2[2] + 0.1f);
+                                if (vol < best * 0.98f) { best = vol; memcpy(ax, a2, sizeof ax); memcpy(lo, l2, sizeof lo); memcpy(hi, h2, sizeof hi); }
                             }
-                            for (int q = 0; q < 8; q++) c8[q] = V3{(q & 1) ? hi[0] : lo[0], (q & 2) ? hi[1] : lo[1], (q & 4) ? hi[2] : lo[2]};
+                            for (int q = 0; q < 8; q++) {
+                                const float a = (q & 1) ? hi[0] : lo[0], b = (q & 2) ? hi[1] : lo[1], c = (q & 4) ? hi[2] : lo[2];
+                                c8[q] = V3{o.x + a * ax[0][0] + b * ax[1][0] + c * ax[2][0], o.y + a * ax[0][1] + b * ax[1][1] + c * ax[2][1], o.z + a * ax[0][2] + b * ax[1][2] + c * ax[2][2]};
+                            }
+                            if (getenv("SNC_SELBOX") && k == E.obj) { static int n = 0; if (n++ < 2) { fprintf(stderr, "selbox %d pts %d:", k, (int)pts.size()); for (auto& p : c8) fprintf(stderr, " %.1f %.1f %.1f", p.x, p.y, p.z); fprintf(stderr, "%c", 10); } }
                         }
                         const ImU32 bc = k == E.obj && g_multi.size() < 2 ? IM_COL32(80, 170, 255, 255) : IM_COL32(255, 150, 40, 255);
                         static const int ED[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
@@ -12115,7 +13898,7 @@ int main(int argc, char** argv) {
                     }
                 }
             }
-            if (tool == 2)
+            if (tool == 2 || obj_tool(tool))                   // (their dots in the object tools too: picked from there)
                 for (int k = 0; k < (int)E.trk.hazards.size(); k++) {
                     const Hazard& h = E.trk.hazards[k]; ImVec2 sp;
                     if (!to_screen(V3{h.x, h.y, h.z}, &sp)) continue;
@@ -12123,8 +13906,54 @@ int main(int argc, char** argv) {
                     ImVec2 d[4] = {ImVec2(sp.x, sp.y - 8), ImVec2(sp.x + 8, sp.y), ImVec2(sp.x, sp.y + 8), ImVec2(sp.x - 8, sp.y)};
                     dl->AddConvexPolyFilled(d, 4, c); dl->AddPolyline(d, 4, IM_COL32(0, 0, 0, 200), ImDrawFlags_Closed, 2);
                 }
+            if (rs_handles_on(tool)) {                         // the picked object's resize handles
+                const Obj& o = E.trk.objects[E.obj]; V3 c8[8];
+                if (rs_box(o, c8)) {
+                    ImVec2 mid; const bool hm = to_screen(V3{o.x, o.y + 0.5f, o.z}, &mid);
+                    for (int q = 0; q < 5; q++) { ImVec2 sp;
+                        if (o.type == "sign" && q >= 2 && q < 4) continue;
+                        if (!to_screen(rs_face(c8, q), &sp)) continue;
+                        if (hm && handle_hidden(sp, mid) && q != g_rs_handle) continue;
+                        const float r = hm ? handle_px(sp, mid) : 5.0f;
+                        const bool on = q == g_rs_handle || (g_rs_handle < 0 && hypotf(io.MousePos.x - sp.x, io.MousePos.y - sp.y) < r + 4);
+                        dl->AddRectFilled(ImVec2(sp.x - r, sp.y - r), ImVec2(sp.x + r, sp.y + r), on ? IM_COL32(255, 230, 90, 255) : IM_COL32(255, 255, 255, 235));
+                        dl->AddRect(ImVec2(sp.x - r - 1, sp.y - r - 1), ImVec2(sp.x + r + 1, sp.y + r + 1), IM_COL32(0, 0, 0, 220), 0, 0, r < 4 ? 1.5f : 2.0f); }
+                    if (g_rs_handle >= 0) { char b[120]; ImVec2 sp;
+                        const bool s3k = o.type == "scenery" || o.type == "model";
+                        if (rs_kind(o) == 2 && s3k && (o.s3[0] != 1 || o.s3[1] != 1 || o.s3[2] != 1))
+                            snprintf(b, sizeof b, "%.2f x  (%.2f, %.2f, %.2f each way)", o.scale, o.s3[0], o.s3[1], o.s3[2]);
+                        else if (rs_kind(o) == 2) snprintf(b, sizeof b, "%.2f x%s", o.scale, s3k ? "  (hold Shift: stretch one way)" : "  (this kind sizes in proportion only)");
+                        else if (o.type == "piece") snprintf(b, sizeof b, "%.1f x %.1f x %.1f", o.pw, o.ph, o.pl);
+                        else if (o.type == "house") snprintf(b, sizeof b, "%.0f x %.0f, %d floor(s)", o.hw, o.hd, o.floors);
+                        else snprintf(b, sizeof b, "%.1f x %.1f", o.sgw, o.sgh);
+                        if (to_screen(rs_face(c8, g_rs_handle), &sp)) dl->AddText(ImVec2(sp.x + 12, sp.y - 8), IM_COL32(255, 255, 255, 255), b); }
+                }
+            }
+            if (shape_handles_on(tool)) {                      // the picked shape's size handles (sides, top)
+                const Obj& o = E.trk.objects[E.obj]; const V3 gf = giz_foot(o);
+                ImVec2 mid; const bool hm = to_screen(V3{gf.x, gf.y + 0.5f, gf.z}, &mid);
+                for (int q = 0; q < shape_handles_n(o); q++) { ImVec2 sp; if (!to_screen(shape_handle(o, q, nullptr), &sp)) continue;
+                    if (hm && handle_hidden(sp, mid) && q != g_shp_handle) continue;
+                    const float r = hm ? handle_px(sp, mid) : 5.0f;
+                    const bool on = q == g_shp_handle || (g_shp_handle < 0 && hypotf(io.MousePos.x - sp.x, io.MousePos.y - sp.y) < r + 4);
+                    dl->AddRectFilled(ImVec2(sp.x - r, sp.y - r), ImVec2(sp.x + r, sp.y + r), on ? IM_COL32(255, 230, 90, 255) : IM_COL32(255, 255, 255, 235));
+                    dl->AddRect(ImVec2(sp.x - r - 1, sp.y - r - 1), ImVec2(sp.x + r + 1, sp.y + r + 1), IM_COL32(0, 0, 0, 220), 0, 0, r < 4 ? 1.5f : 2.0f); }
+                if (g_shp_handle >= 0) { char b[64]; snprintf(b, sizeof b, "%.1f x %.1f x %.1f", o.pw, o.ph, o.pl); ImVec2 sp;
+                    if (to_screen(shape_handle(o, g_shp_handle, nullptr), &sp)) dl->AddText(ImVec2(sp.x + 12, sp.y - 8), IM_COL32(255, 255, 255, 255), b); }
+            }
             if (tool == 2) {                                   // the picked one's handles (drag: its size; a custom pit's corners)
                 const bool hp = E.haz >= 0 && E.haz < (int)E.trk.hazards.size(), zp = !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
+                if ((hp || zp) && !g_pit_draw && g_view.handles) {   // its arrows (x red, up green, z blue) and turn ring
+                    const int hv = g_hzg ? g_hzg : hzg_under(io.MousePos.x, io.MousePos.y);
+                    std::vector<ImVec2> P;
+                    if (hzg_ring(P)) for (size_t k = 0; k + 1 < P.size(); k++) dl->AddLine(P[k], P[k + 1], hv == 4 ? IM_COL32(255, 230, 90, 255) : IM_COL32(255, 255, 255, 200), hv == 4 ? 3.0f : 2.0f);
+                    static const ImU32 AC[4] = {0, IM_COL32(230, 70, 60, 255), IM_COL32(90, 210, 90, 255), IM_COL32(70, 130, 240, 255)};
+                    for (int q = 1; q <= 3; q++) { ImVec2 f, t; if (!hzg_end(q, &f, &t, nullptr)) continue;
+                        const ImU32 c = hv == q ? IM_COL32(255, 230, 90, 255) : AC[q];
+                        const float dx = t.x - f.x, dy = t.y - f.y, l = std::max(1.0f, hypotf(dx, dy)), ux = dx / l, uy = dy / l;
+                        dl->AddLine(ImVec2(f.x + ux * 12, f.y + uy * 12), t, c, 3.0f);
+                        dl->AddTriangleFilled(ImVec2(t.x + ux * 10, t.y + uy * 10), ImVec2(t.x - uy * 5, t.y + ux * 5), ImVec2(t.x + uy * 5, t.y - ux * 5), c); }
+                }
                 if ((hp || zp) && !g_pit_draw) {
                     const auto hs = hz_handles(zp, hp ? E.haz : E.zone);
                     for (int q = 0; q < (int)hs.size(); q++) { ImVec2 sp; if (!to_screen(hs[q], &sp)) continue;
@@ -12132,8 +13961,8 @@ int main(int argc, char** argv) {
                         dl->AddRectFilled(ImVec2(sp.x - 5, sp.y - 5), ImVec2(sp.x + 5, sp.y + 5), on ? IM_COL32(255, 230, 90, 255) : IM_COL32(255, 255, 255, 235));
                         dl->AddRect(ImVec2(sp.x - 6, sp.y - 6), ImVec2(sp.x + 6, sp.y + 6), IM_COL32(0, 0, 0, 220), 0, 0, 2); }
                 }
-                if (g_pit_draw && hp) {
-                    const float y = E.trk.hazards[E.haz].y + 0.3f; ImVec2 pr; bool hv = false;
+                if (g_pit_draw && (hp || zp)) {
+                    const float y = (hp ? E.trk.hazards[E.haz].y : E.trk.zones[E.zone].y) + 0.3f; ImVec2 pr; bool hv = false;
                     std::vector<std::array<float, 2>> pts = g_pit_pts; V3 m;
                     if (place_hit(io.MousePos.x, io.MousePos.y, y, &m)) pts.push_back({grid_snap(m.x), grid_snap(m.z)});
                     for (size_t q = 0; q <= pts.size() && pts.size() >= 2; q++) { ImVec2 sp; const auto& p = pts[q % pts.size()];
@@ -12143,7 +13972,7 @@ int main(int argc, char** argv) {
                     for (size_t q = 0; q < g_pit_pts.size(); q++) { ImVec2 sp; if (to_screen(V3{g_pit_pts[q][0], y, g_pit_pts[q][1]}, &sp)) dl->AddCircleFilled(sp, q ? 4.0f : 6.0f, IM_COL32(255, 230, 90, 255)); }
                 }
             }
-            if (tool == 2)
+            if (tool == 2 || obj_tool(tool))
                 for (int k = 0; k < (int)E.trk.zones.size(); k++) {   // zones: a circle at the middle of the top
                     const Zone& z = E.trk.zones[k]; ImVec2 sp;
                     if (!to_screen(V3{z.x, z.y, z.z}, &sp)) continue;
@@ -12347,7 +14176,9 @@ int main(int argc, char** argv) {
                                 for (auto& pt : pm->parts) {
                                     G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
                                     glBindTexture(GL_TEXTURE_2D, obj_tex(o, pt));
+                                    { float uk[2]; obj_uvk(o, pt, uk); G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), uk[0], uk[1]); { float um[3]; obj_uvmv(o, pt, um); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), um[0], um[1], um[2]); } }
                                     glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+                                    G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), 0, 0); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), 0, 0, 0);
                                 }
                                 drawn++;
                             }
@@ -12356,19 +14187,20 @@ int main(int argc, char** argv) {
                         continue;
                     }
                 const bool pick = o.type == "item" || o.type == "potion" || o.type == "row";   // (the item barrel: trackbuild.pickup)
-                const float yr = o.yaw * 0.01745329f, k = fc ? (o.kind == "frog" ? 20.0f : 1.0f) : o.scale, c = cosf(yr) * k, sn = sinf(yr) * k;
+                const float yr = o.yaw * 0.01745329f, k = fc ? (o.kind == "frog" ? 8.0f * o.scale : 1.0f) : o.scale, c = cosf(yr) * k, sn = sinf(yr) * k;
                 const int n = o.type == "row" ? std::clamp(o.count, 2, 6) : 1;
                 const float lx = cosf(yr), lz = -sinf(yr);                        // (a row: across, as the boxes)
                 for (int q = 0; q < n; q++) {
                     const float off = n > 1 ? (q - (n - 1) / 2.0f) * o.spacing : 0.0f;
                     M4 model{};         // scenery: a render instance (level_header); others: their entity Transform (object_entities)
                     model.m[0] = c; model.m[2] = scen ? sn : -sn; model.m[5] = k; model.m[8] = scen ? -sn : sn; model.m[10] = c;
-                    model.m[12] = o.x + lx * off; model.m[13] = o.y - (fc && o.kind == "frog" ? 5.0f : 0.0f) + (pick ? 3 * o.scale : 0.0f);
+                    if (scen) { const float* s3_ = o.s3; for (int q_ = 0; q_ < 3; q_++) { model.m[q_] *= s3_[0]; model.m[4 + q_] *= s3_[1]; model.m[8 + q_] *= s3_[2]; } }
+                    model.m[12] = o.x + lx * off; model.m[13] = o.y - (fc && o.kind == "frog" ? 5.0f * o.scale : 0.0f) + (pick ? 3 * o.scale : 0.0f);
                     model.m[14] = o.z + lz * off; model.m[15] = 1;
                     if (scen) {                                                     // (trackbuild.place_scenery: re-centred)
                         const float mx = (m->lo[0] + m->hi[0]) / 2, mz = (m->lo[2] + m->hi[2]) / 2;
                         model.m[12] -= model.m[0] * mx + model.m[8] * mz; model.m[14] -= model.m[2] * mx + model.m[10] * mz;
-                        model.m[13] -= m->lo[1] * k;
+                        model.m[13] -= m->lo[1] * k * o.s3[1];
                     }
                     if ((o.roll != 0 || o.pitch != 0) && obj_flippable(o)) roll_model(model, o.roll, o.pitch, m->lo, m->hi);   // (scenery, breakables)
                     M4 mvp = mul(vpm, model); g_drop_draws.push_back({m, model, (int)(&o - &E.trk.objects[0])});
@@ -12378,7 +14210,9 @@ int main(int argc, char** argv) {
                     for (auto& pt : m->parts) {
                         G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
                         glBindTexture(GL_TEXTURE_2D, obj_tex(o, pt));
+                        { float uk[2]; obj_uvk(o, pt, uk); G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), uk[0], uk[1]); { float um[3]; obj_uvmv(o, pt, um); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), um[0], um[1], um[2]); } }
                         glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+                        G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), 0, 0); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), 0, 0, 0);
                     }
                 }
             }
@@ -12420,6 +14254,7 @@ int main(int argc, char** argv) {
                 const float yr = o.yaw * 0.01745329f, c = cosf(yr) * o.scale, sn = sinf(yr) * o.scale;
                 M4 model{};                                                         // model X negated (see place_models)
                 model.m[0] = -c; model.m[2] = sn; model.m[5] = o.scale; model.m[8] = sn; model.m[10] = c;
+                if (o.type == "model") { const float* s3_ = o.s3; for (int q_ = 0; q_ < 3; q_++) { model.m[q_] *= s3_[0]; model.m[4 + q_] *= s3_[1]; model.m[8 + q_] *= s3_[2]; } }
                 model.m[12] = o.x; model.m[13] = o.y; model.m[14] = o.z; model.m[15] = 1;
                 if (o.roll != 0 || o.pitch != 0) roll_model(model, o.roll, o.pitch, m.lo, m.hi);
                 M4 mvp = mul(vpm, model);
@@ -12463,6 +14298,60 @@ int main(int argc, char** argv) {
                 if (two) glDisable(GL_CLIP_DISTANCE0);
                 G.Uniform4f(G.GetUniformLocation(p_mesh, "u_clip"), 0, 0, 0, 1);
             }
+        if (tool != 3 || !E.preview_alone)
+            for (const Obj& o : E.trk.objects) {                                    // stock movers: the game's model, moved as
+                if (o.type != "mover" || !o.file.empty() || !g_view.triggers || layer_hidden(o)) continue;   // mover_point (user
+                const Mesh* m = mover_mesh(o);                                      // 2026-12-09: "Objects from Moving parts and
+                if (!m) continue;                                                   // levers category don't show their in-game look")
+                const bool sel = E.obj == (int)(&o - &E.trk.objects[0]), two = o.kind != "floodgate", br = o.kind == "bridge";
+                const float f = sel && E.mv_preview >= 0 ? E.mv_preview : (o.start_open ? 1.0f : 0.0f);
+                const float yr = o.yaw * 0.01745329f, fx = sinf(yr), fz = cosf(yr), lx = fz, lz = -fx;
+                // passes: the part it moves with (-1: still) and up to 3 planes (kept where dot(pos, plane) >= 0). The
+                // trapdoor's leaves: z < 0 / z > 0; the drawbridge's: its deck halves under its top beams (y < 30) and
+                // inside its posts (|z| < 46); the beams and posts stay
+                struct Pass { int part, np; float pl[3][4]; };
+                std::vector<Pass> ps;
+                const float YB = 30, ZP = 46;
+                if (!two) ps.push_back({0, 0, {}});
+                else if (!br) { ps.push_back({0, 1, {{0, 0, -1, 0}}}); ps.push_back({1, 1, {{0, 0, 1, 0}}}); }
+                else {
+                    ps.push_back({0, 3, {{0, 0, -1, 0}, {0, -1, 0, YB}, {0, 0, 1, ZP}}});
+                    ps.push_back({1, 3, {{0, 0, 1, 0}, {0, -1, 0, YB}, {0, 0, -1, ZP}}});
+                    ps.push_back({-1, 1, {{0, 1, 0, -YB}}});
+                    ps.push_back({-1, 2, {{0, -1, 0, YB}, {0, 0, -1, -ZP}}});
+                    ps.push_back({-1, 2, {{0, -1, 0, YB}, {0, 0, 1, -ZP}}});
+                }
+                const char* UC[3] = {"u_clip", "u_clip2", "u_clip3"};
+                for (const Pass& pa : ps) {
+                    for (int q = 0; q < 3; q++) {
+                        if (q < pa.np) { glEnable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), pa.pl[q][0], pa.pl[q][1], pa.pl[q][2], pa.pl[q][3]); }
+                        else { glDisable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), 0, 0, 0, 1); }
+                    }
+                    float r[4][3];                                                  // the pose: origin and the model's axes
+                    const float in[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+                    for (int q = 0; q < 4; q++) {
+                        if (pa.part >= 0) mover_point(o, pa.part, f, in[q], r[q]);
+                        else for (int i = 0; i < 3; i++) r[q][i] = in[q][i] * (br ? o.mv_size : 1.0f);
+                    }
+                    auto W = [&](const float* v, float w) { return V3{lx * v[0] + fx * v[2] + o.x * w, v[1] + o.y * w, lz * v[0] + fz * v[2] + o.z * w}; };
+                    M4 model{};
+                    for (int q = 1; q < 4; q++) { const float d[3] = {r[q][0] - r[0][0], r[q][1] - r[0][1], r[q][2] - r[0][2]}; const V3 a = W(d, 0);
+                                                  model.m[(q - 1) * 4] = a.x; model.m[(q - 1) * 4 + 1] = a.y; model.m[(q - 1) * 4 + 2] = a.z; }
+                    const V3 c = W(r[0], 1); model.m[12] = c.x; model.m[13] = c.y; model.m[14] = c.z; model.m[15] = 1;
+                    M4 mvp = mul(vpm, model);
+                    { DropDraw dd{m, model, (int)(&o - &E.trk.objects[0])}; dd.np = pa.np; for (int q = 0; q < pa.np; q++) for (int i = 0; i < 4; i++) dd.pl[q][i] = pa.pl[q][i]; g_drop_draws.push_back(dd); }
+                    G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, mvp.m);
+                    G.BindVertexArray(m->vao);
+                    for (auto& pt : m->parts) {
+                        G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
+                        glBindTexture(GL_TEXTURE_2D, obj_tex(o, pt));
+                        { float uk[2]; obj_uvk(o, pt, uk); G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), uk[0], uk[1]); { float um[3]; obj_uvmv(o, pt, um); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), um[0], um[1], um[2]); } }
+                        glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+                        G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), 0, 0); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), 0, 0, 0);
+                    }
+                }
+                for (int q = 0; q < 3; q++) { glDisable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), 0, 0, 0, 1); }
+            }
         if (mesh.vao && tool == 3 && E.preview_alone) {                            // the object from the library, on the ground at the origin
             M4 model{}; model.m[0] = model.m[5] = model.m[10] = model.m[15] = 1; model.m[13] = -mesh.lo[1];
             M4 mvp = mul(vpm, model);
@@ -12482,6 +14371,7 @@ int main(int argc, char** argv) {
         if ((!g_ground.on || !g_view.ground || tool == 3 && E.preview_alone) && g_view.grid) { G.BindVertexArray(grid.vao); glDrawArrays(GL_LINES, 0, grid.n); }   // (the ground hides it)
         if (road_lines.n && (tool != 3 || !E.preview_alone) && g_view.lines) { G.BindVertexArray(road_lines.vao); glDrawArrays(GL_LINES, 0, road_lines.n); }
         if (marks.n) { G.BindVertexArray(marks.vao); glDrawArrays(GL_LINES, 0, marks.n); }
+        if (trig_lines.n && (tool != 3 || !E.preview_alone)) { G.BindVertexArray(trig_lines.vao); glDrawArrays(GL_LINES, 0, trig_lines.n); }
         if (edge_lines.n && (tool != 3 || !E.preview_alone) && g_view.lines) { G.BindVertexArray(edge_lines.vao); glDrawArrays(GL_LINES, 0, edge_lines.n); }
         if (ground_wire.n && tool == 0) {                  // the ground's polygons, through the roads (and all else)
             glDisable(GL_DEPTH_TEST); G.BindVertexArray(ground_wire.vao); glDrawArrays(GL_LINES, 0, ground_wire.n); glEnable(GL_DEPTH_TEST);
@@ -12505,10 +14395,26 @@ int main(int argc, char** argv) {
             glDepthMask(GL_FALSE); G.BindVertexArray(fill_tris.vao); glDrawArrays(GL_TRIANGLES, 0, fill_tris.n); glDepthMask(GL_TRUE);
             G.Uniform1i(G.GetUniformLocation(p_mesh, "u_va"), 0);
         }
-        if (zone_tris.n && (tool != 3 || !E.preview_alone) && g_view.zones) {                   // see-through zones, over everything
+        if ((zone_tris.n || !g_zones_batch.parts.empty()) && (tool != 3 || !E.preview_alone) && g_view.zones) {   // see-through zones, over everything
             G.UseProgram(p_mesh); G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, vpm.m);
             G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), 0); G.Uniform1i(G.GetUniformLocation(p_mesh, "u_va"), 1);
-            glDepthMask(GL_FALSE); G.BindVertexArray(zone_tris.vao); glDrawArrays(GL_TRIANGLES, 0, zone_tris.n); glDepthMask(GL_TRUE);
+            glDepthMask(GL_FALSE);
+            if (zone_tris.n) { G.BindVertexArray(zone_tris.vao); glDrawArrays(GL_TRIANGLES, 0, zone_tris.n); }
+            if (!g_zones_batch.parts.empty()) {             // water / lava, textured (Preview flow: scrolling as in the game)
+                const float t = (float)(SDL_GetTicks() % 3600000) / 1000.0f;
+                G.BindVertexArray(g_zones_batch.vao);
+                for (size_t i = 0; i < g_zones_batch.parts.size(); i++) {
+                    const auto& pt = g_zones_batch.parts[i];
+                    float off[2] = {0, 0};
+                    if (g_zone_flow && i < g_zone_scroll.size()) { off[0] = fmodf(g_zone_scroll[i][0] * t, 1.0f); off[1] = fmodf(g_zone_scroll[i][1] * t, 1.0f); }
+                    G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvoff"), off[0], off[1]);
+                    G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
+                    glBindTexture(GL_TEXTURE_2D, pt.tex);
+                    glDrawArrays(GL_TRIANGLES, pt.first, pt.count);
+                }
+                G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvoff"), 0, 0);
+            }
+            glDepthMask(GL_TRUE);
             G.Uniform1i(G.GetUniformLocation(p_mesh, "u_va"), 0);
         }
         glViewport(0, 0, pw, ph);

@@ -186,6 +186,25 @@ def mesh_parts(mesh, texs):
     return out
 
 
+def skin_scale(meshes, W):
+    """How many of a model's bone units make one unit of its skinned mesh (the giant frog: 8; most models 1): the size
+    of a skinned bone's rest matrix times its inverse bind matrix."""
+    def det(m):
+        return (m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0]) +
+                m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]))
+    for _, _, _, sk, _ in meshes:
+        if not sk:
+            continue
+        for bs in sk['bones']:                           # (each vertex's bones)
+            b = bs[0] if isinstance(bs, (tuple, list)) else bs
+            if b < len(sk['inv']) and b < len(W):
+                v = sk['inv'][b]
+                d = abs(det([v[0:3], v[4:7], v[8:11]]) * det(W[b][0]))
+                if d > 1e-6:
+                    return float(d ** (1.0 / 3.0))
+    return 1.0
+
+
 def write_sncm(path, parts, texinfo):
     """'SNCM', u32 version 1, u32 vertices, u32 indices, u32 materials; vertices {f32 pos[3], f32 uv[2], u8 rgba[4]}
     (24 bytes); u32 indices; materials {u32 first index, u32 index count, char texture[96] (png path relative to the
@@ -503,6 +522,17 @@ def main(a):
         lines.append('\t'.join([aid, kind, cat, name, mpath, tpath, source, str(ntri),
                                 ' '.join('%.2f' % v for v in mn + mx)]))
 
+    # the textures' scroll lines (the editor's water / lava "Preview flow"): level, texture, u, v per second
+    uv = []
+    for lv in RACES:
+        p = 'common/levels/%s/%s.uvanim' % (lv, lv)
+        if game.has(p):
+            for ln in game.get(p).decode('latin1').splitlines():
+                f = ln.split()
+                if len(f) >= 4 and f[1] == 'scroll':
+                    uv.append('%s\t%s\t%s\t%s' % (lv, f[0], f[2], f[3]))
+    open(os.path.join(cache, 'uvanim.txt'), 'w').write('\n'.join(uv) + '\n')
+
     # entity models
     models = entity_models(game)
     keys = sorted(models)
@@ -515,9 +545,30 @@ def main(a):
         try:
             trm = T.Trm(game.get(path))
             parts = []
-            for ai, tbone, mesh, sk, tex in TG.model_meshes(trm):
+            W, f = None, 1.0
+            meshes = list(TG.model_meshes(trm))
+            posed = None
+            if (cat == 'Movers' or key == 'animswitchlever') and trm.clips:
+                posed = T.ref_pose(trm, trm.clips[0], 0.0)
+            for ai, tbone, mesh, sk, tex in meshes:
                 if key in TEMPLATE_MODELS and tex in ('White', 'glow'):   # (the item barrel's / potion's light rays: effects)
                     continue
+                if sk is None and tbone is not None and posed is not None:   # a mover's / lever's parts: in their bones' space,
+                    if tbone < len(posed):                       #  posed as its clip's first frame (shut; the trapdoor
+                        R, P = posed[tbone]                      #  centred on its middle, as its collision: user 2026-12-09,
+                        mesh = dict(mesh, arrays=dict(mesh['arrays']))   # "Objects from Moving parts and levers category
+                        mesh['arrays'][9] = [tuple(x + y for x, y in zip(T._vm(list(p), R), P)) for p in mesh['arrays'][9]]   # don't show their in-game look")
+                elif sk is None and tbone is not None:          # a rigid part on a bone (the giant frog's eyes; user
+                    if W is None:                                #  2026-12-09: "Frog has an extra model inside of it in
+                        W = T._pose(trm, T._rig(trm), {}, 0.0)   #  editor"): stored round the origin, in its bone's space -
+                        f = skin_scale(meshes, W)                #  moved to the bone at rest, in the skinned body's units
+                    if tbone < len(W):                           #  (the frog's bones are 8 x its body's mesh)
+                        ps = mesh['arrays'][9]
+                        c = [sum(p[k] for p in ps) / len(ps) for k in range(3)] if ps else [0.0, 0.0, 0.0]
+                        R, P = W[tbone]
+                        if sum(x * x for x in c) < min(2.25, sum((c[k] - P[k]) ** 2 for k in range(3))):   # (small, at the origin: eyes)
+                            mesh = dict(mesh, arrays=dict(mesh['arrays']))
+                            mesh['arrays'][9] = [tuple((x + y) / f for x, y in zip(T._vm(list(p), R), P)) for p in ps]
                 parts += mesh_parts(mesh, mesh.get('texs') or [tex])
         except Exception as e:                                   # (a model this reader does not know yet)
             print('skipped %s: %s' % (key, e))

@@ -59,10 +59,12 @@ def settings(spec, shaft):
     s['outline'] = ol
     s['wall_tex'] = str(spec.get('wall_tex') or '')
     s['wall_size'] = _size(spec.get('wall_size') or (1, 1))
+    s['wall_move'] = __import__('trackworld').mv_of(spec.get('wall_move'))   # (moved / turned: uv_move)
     s['bottom'] = bool(spec.get('bottom', False))
     s['bottom_depth'] = max(1.0, min(DEPTH_MAX, _num(spec, 'bottom_depth', s['depth'])))
     s['bottom_tex'] = str(spec.get('bottom_tex') or '')
     s['bottom_size'] = _size(spec.get('bottom_size') or (1, 1))
+    s['bottom_move'] = __import__('trackworld').mv_of(spec.get('bottom_move'))
     s['fog'] = bool(spec.get('fog', False))
     s['fog_dark'] = max(0.0, min(1.0, _num(spec, 'fog_dark', 0.85)))
     s['fog_from'] = max(0.0, min(DEPTH_MAX, _num(spec, 'fog_from', 2.0)))

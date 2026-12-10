@@ -51,8 +51,14 @@ def _tex(d, name):
 
 def _page(d, name):
     from PIL import Image
-    w, h, px = X.decode_texture(d, name)[:3]
-    return Image.frombytes('RGBA', (w, h), bytes(px))
+    import diskmemo
+
+    def make():                                          # (0.08 s a page; kept between runs when the tool asks: diskmemo)
+        w, h, px = X.decode_texture(d, name)[:3]
+        return struct.pack('<II', w, h) + bytes(px)
+    b = diskmemo.memo('trackmenu._page', [name, d], make)
+    w, h = struct.unpack_from('<II', b)
+    return Image.frombytes('RGBA', (w, h), b[8:])
 
 
 def compose(shot):

@@ -114,6 +114,11 @@ def _r_tex_add(game, e, lang=None):
         for n in src['names']:
             if n not in ch and n in sch:
                 ch[n] = sch[n]
+        for new, old in sorted((src.get('as') or {}).items()):   # ("as": {new: old}, a copy under a name of its own:
+            if new not in ch and old in sch:                     #  water at a speed of its own, trackbuild.zone_models)
+                c = bytearray(sch[old])
+                c[48:80] = new.encode('latin1')[:31].ljust(32, b'\0')   # (chunk 12 + struct 12 + name at 24)
+                ch[new] = bytes(c)
     return rwtex.build_dict(list(ch.values()), device=struct.unpack_from('<H', base, 26)[0])
 
 
@@ -243,6 +248,8 @@ def _r_trm_clip(game, e, lang=None):
         out = G.replace_atomics(out, {n: G.scale_atomic(out[a:a + ln], f) for n, (a, ln) in enumerate(G.atomics(out))})
     if e.get('retex'):
         import rwgeom as G
+        if e.get('retex_size'):                      # (their size: the UVs they draw with, before the names change)
+            out = G.replace_atomics(out, {n: G.scale_uvs(out[a:a + ln], list(e['retex']), e['retex_size']) for n, (a, ln) in enumerate(G.atomics(out))})
         out = G.replace_atomics(out, {n: G.retexture(out[a:a + ln], e['retex']) for n, (a, ln) in enumerate(G.atomics(out))})
     return out
 
@@ -265,6 +272,8 @@ def _r_trm_add(game, e, lang=None):
         o, ln = G.atomics(src)[a['atomic']]
         sat = src[o:o + ln]
         geo = next(sat[x:x + 12 + y] for t, x, y in G.X.rw_chunks(sat, 12, len(sat)) if t == 0x0F)
+        if a.get('retex') and a.get('retex_size'):   # (their size: the UVs they draw with, before the names change)
+            geo = G.scale_uvs(geo, list(a['retex']), a['retex_size'])
         geo = bytearray(G.retexture(geo, a['retex']) if a.get('retex') else geo)
         # its native mesh's serial (0x510 > struct: '<3I' then '>BBH...', the H at +14) = slot + 1, as the level's
         # own geometry (a serial from another level could match one of this level's)

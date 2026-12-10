@@ -10,6 +10,7 @@ namespace gnd {
 static const float MARGIN = 380.0f, BLEND = 140.0f, HILLS_FROM = 230.0f, UNDER_ROAD = 2.5f, UNDER_OPEN = 0.6f;
 static const float REACH = 240.0f, TGRID = 40.0f;                 // trackworld.Track.near
 static const float CUT_SLOPE = 1.2f, PIT_ABOVE_CATCH = 6.0f, PIT_SLOPE = 2.5f;   // trackroads
+static const float OVERPASS_CLEAR = 4.0f;   // (trackworld.OVERPASS_CLEAR) ground this far under a raised part's bottom: beneath a bridge
 static const float EDIT_MAX = 250.0f;                             // a raise / level this far from the ground at most
 
 static inline double smooth(double t) { t = std::max(0.0, std::min(1.0, t)); return t * t * (3 - 2 * t); }
@@ -468,6 +469,7 @@ struct Ground {
         std::vector<ZoneG> zg; for (const Zone& z : t.zones) zg.push_back(zone_frame(z));
         const size_t nv = (size_t)(nx + 1) * (nz + 1);
         B.assign(nv, 0); D.assign(nv, placed ? 1e9f : 0.0f); cap.assign(nv, std::numeric_limits<float>::infinity()); under.assign(nv, 0); cshow.assign(nv, 0); Ds.clear();
+        std::vector<char> ovr(nv, 0);                                       // (under a raised part, not free: maybe a bridge's)
         for (int a = 0; a <= nx; a++)
             for (int b = 0; b <= nz; b++) {
                 if (placed && !has[vi(a, b)]) continue;                       // (not a corner of placed ground)
@@ -487,7 +489,7 @@ struct Ground {
                     h += bo; hw += bo;
                 }
                 float y;
-                if (d <= V + 0.5f) { y = h - (op ? gnd::UNDER_OPEN : gnd::UNDER_ROAD); under[vi(a, b)] = 1; }
+                if (d <= V + 0.5f) { y = h - (op ? gnd::UNDER_OPEN : gnd::UNDER_ROAD); under[vi(a, b)] = 1; ovr[vi(a, b)] = s0.raised && !fr; }
                 else {
                     const double tt = gnd::smooth((d - V) / gnd::BLEND);
                     const double base = (d < V + 10 && !s0.raised ? std::max(hw, h) : hw) + rise;   // (raised: sided only)
@@ -507,8 +509,9 @@ struct Ground {
                 if (done) { keep(); continue; }
                 for (size_t k = 0; k < t.zones.size(); k++) {
                     const Zone& zn = t.zones[k];
-                    if (zn.kind == 0 || (zn.kind == 2 && zn.fill) || !zone_inside(zg[k], x, z)) continue;   // (a water level digs no pool)
-                    low(zn.y - (zn.kind == 2 && !zn.deep ? zn.depth + 0.5f : zn.kind == 1 ? 3.0f : DEEP_BELOW + 4.0f), 1);
+                    if (zn.kind == 0 || (zn.kind == 2 && zn.fill) || !zn.dig || !zone_inside(zg[k], x, z)) continue;   // (a water level digs no pool; "dig" off: none)
+                    const float dig = zn.kind == 2 && !zn.deep ? zn.depth + 0.5f : zn.kind == 1 ? 3.0f : DEEP_BELOW + 4.0f;
+                    low(zn.y - dig * std::min(1.0f, zone_edge_in(zg[k], x, z) / 5.0f), 1);   // (a shore: trackroads ZONE_SHORE)
                 }
                 if (s0.road < 0) continue;                                  // (rooms: no cut, the ground stays under the floor;
                                                                             //  trackroads ground_cut returns None)
@@ -544,6 +547,16 @@ struct Ground {
                         }
                 }
                 keep();
+            }
+        // ground well under a raised part (a bridge, an overpass): the cut's height shows there; it is ground, not
+        // under the road - edits and the terrain shapes act on it, up to the road's bottom (2026-12-09, user: "On
+        // camera position 413 15 -67 the ground can't be raised or lowered, removing the ground and placing it again
+        // here also always makes it the same shape": the road's raised part at y 54 is the nearest there, so the
+        // corners 45 below it were "under the road" and took the cut's height without the edits;
+        // trackworld.height the same)
+        for (size_t v = 0; v < nv; v++)
+            if (ovr[v] && under[v] && cshow[v] && cap[v] < B[v] - gnd::OVERPASS_CLEAR) {
+                under[v] = 0; const float top = B[v]; B[v] = cap[v]; cap[v] = top; D[v] = std::max(D[v], V + 1.0f);
             }
         B0 = B;
         shape(t);
@@ -689,12 +702,13 @@ struct Ground {
         *hit = V3{e[0] + d[0] * best, e[1] + d[1] * best, e[2] + d[2] * best};
         return true;
     }
-    // a cell is drawn unless it is entirely under the road ribbon (trackworld.terrain)
+    // a cell is drawn when it is placed, also under a road (trackworld.terrain; user 2026-12-09: "Remove the check for ground
+    // to become invisible below a road. It's constantly causing issues when trying to make ground under a road or when
+    // stitching"), unless it is joined with all its corners on a road
     bool cell_shown(int a, int b) const {
         if (!cell_placed(a, b)) return false;
         if (!jh.empty() && jh[(size_t)a * nz + b]) return false;       // (joined, all on a road)
-        const std::vector<float>& E = Ds.size() == D.size() ? Ds : D;   // (as drawn, once applied)
-        return std::max(std::max(E[vi(a, b)], E[vi(a + 1, b)]), std::max(E[vi(a, b + 1)], E[vi(a + 1, b + 1)])) >= V - (sided ? 4 : 2);   // (trackworld.terrain)
+        return true;
     }
 };
 
@@ -740,7 +754,9 @@ static bool GROUND_JOIN = false;         // Place (brush and area): "Join to the
 // loses its paint and the height edits at its corners that no other ground shares: new ground starts as made.
 static bool GROUND_TIDY = false;
 static std::set<std::pair<int, int>> GROUND_OWN;
-static inline bool ground_is_cell(const GroundEdits& g, int i, int j) { return g.cells.count({i, j}) || GROUND_OWN.count({i, j}); }
+// (GROUND_OWN: all the shapes' cells; those taken away by hand are in g.unshape)
+static inline bool ground_shape_cell(const GroundEdits& g, const std::pair<int, int>& k) { return GROUND_OWN.count(k) && !g.unshape.count(k); }
+static inline bool ground_is_cell(const GroundEdits& g, int i, int j) { return g.cells.count({i, j}) || ground_shape_cell(g, {i, j}); }
 static inline void ground_tidy_cell(GroundEdits& g, const std::pair<int, int>& k) {
     if (!GROUND_TIDY) return;
     g.paint.erase(k);
@@ -758,20 +774,24 @@ static inline void ground_tidy_cell(GroundEdits& g, const std::pair<int, int>& k
         }
 }
 // a cell removed by hand (Remove): true when it was there
+// (a terrain shape's own cell too: it goes on the "unshape" list)
 static inline bool ground_remove_cell(GroundEdits& g, const std::pair<int, int>& k) {
-    if (!g.cells.erase(k)) return false;
+    const bool shp = ground_shape_cell(g, k);
+    if (!g.cells.erase(k) && !shp) return false;
+    if (shp) g.unshape.insert(k);
     g.back.erase(k);
     g.join.erase(k);
     g.free.erase(k);
     g.surf.erase(k);
     g.coarse.erase(k);
-    if (!GROUND_OWN.count(k)) ground_tidy_cell(g, k);   // (under a terrain shape's own ground it stays ground)
+    ground_tidy_cell(g, k);
     return true;
 }
 // a cell placed (or placed again) as the Place option says: backdrop, or ground to drive on; true when it changed
 static inline bool ground_place_cell(GroundEdits& g, const std::pair<int, int>& k) {
     if (!ground_is_cell(g, k.first, k.second)) ground_tidy_cell(g, k);
-    bool ch = g.cells.insert(k).second;
+    bool ch = g.unshape.erase(k) > 0;                  // (a shape's own cell taken away: back)
+    ch |= g.cells.insert(k).second;
     if (GROUND_PLACE_BACK) ch |= g.back.insert(k).second; else ch |= g.back.erase(k) > 0;
     return ch;
 }
@@ -845,8 +865,8 @@ static inline int ground_join_cells(const Net& N, GroundEdits& g, const std::set
     }
     GROUND_PLACE_BACK = back0;
     std::map<std::pair<int, int>, int> st;                      // (per corner: ground_join_at)
-    for (auto& k : area) {
-        if (!g.cells.count(k) || g.join.count(k)) continue;
+    for (auto& k : area) {                                       // (a terrain shape's own cell joined becomes placed ground)
+        if (!ground_is_cell(g, k.first, k.second) || g.join.count(k)) continue;
         bool on = false;
         for (int da = 0; da <= 1 && !on; da++)
             for (int db = 0; db <= 1 && !on; db++) {
@@ -855,7 +875,7 @@ static inline int ground_join_cells(const Net& N, GroundEdits& g, const std::set
                 if (it == st.end()) { V3 p; it = st.emplace(v, ground_join_at(N, v.first * C, v.second * C, &p)).first; }
                 on = it->second != 0;
             }
-        if (on) { g.join.insert(k); n++; }
+        if (on) { g.cells.insert(k); g.join.insert(k); n++; }
     }
     return n;
 }
@@ -886,12 +906,12 @@ static inline int ground_stitch_brush(const Net& N, GroundEdits& g, float x, flo
     }
     const float C = GROUND_CELL;
     for (auto& k : in) {
-        if (!g.cells.count(k)) continue;
+        if (!ground_is_cell(g, k.first, k.second)) continue;
         bool on = false;
         for (int da = 0; da <= 1 && !on; da++)
             for (int db = 0; db <= 1 && !on; db++) on = !ground_off_roads(N, (k.first + da) * C, (k.second + db) * C);
         n += (int)g.join.erase(k);
-        if (on) n += (int)g.free.insert(k).second;
+        if (on) { g.cells.insert(k); n += (int)g.free.insert(k).second; }   // (a terrain shape's own cell: placed ground now)
     }
     return n;
 }
@@ -943,6 +963,10 @@ static inline void path_ribbon(const GroundPath& P, std::vector<std::array<PathV
             const double t = cols[j];
             rows[(size_t)k * nc + j] = PathV{c[k][0] + lx * t * half, c[k][1] + lz * t * half, (t + 1) / 2 * W / TW, s[k] / T,
                                              (soft > 0 && std::fabs(t) >= 1.0 ? 0.0 : 1.0) * end};
+            if (P.mv[0] != 0 || P.mv[1] != 0 || P.mv[2] != 0) {   // (its texture moved / turned: uv_move in doubles)
+                PathV& r = rows[(size_t)k * nc + j]; const double a = P.mv[2] * 0.017453292519943295, cs = std::cos(a), sn = std::sin(a);
+                const double u = r.u, v = r.v; r.u = cs * u - sn * v + P.mv[0]; r.v = sn * u + cs * v + P.mv[1];
+            }
         }
     }
     for (int k = 0; k < n - 1; k++)
@@ -1160,7 +1184,7 @@ static inline bool ground_brush(const Ground& G, GroundEdits& g, int kind, float
         const float rr = std::max(r, C * 0.5f);
         for (int i = (int)std::floor((x - rr) / C); i <= (int)std::floor((x + rr) / C); i++)
             for (int j = (int)std::floor((z - rr) / C); j <= (int)std::floor((z + rr) / C); j++) {
-                if (!g.cells.count({i, j})) continue;
+                if (!ground_is_cell(g, i, j)) continue;
                 int bi, bj, k; ground_square_of(g, i, j, &bi, &bj, &k);
                 const bool in = std::hypot((bi + k * 0.5f) * C - x, (bj + k * 0.5f) * C - z) <= rr ||
                                 ((int)std::floor(x / C) == i && (int)std::floor(z / C) == j);
@@ -1374,13 +1398,24 @@ static inline bool ground_ramp(const Ground& G, GroundEdits& g, const std::vecto
 enum { GA_RECT, GA_CIRCLE, GA_OUTLINE };
 enum { GA_PLACE, GA_REMOVE, GA_FLATTEN, GA_PAINT, GA_ERASE, GA_SCENERY, GA_SURFACE, GA_GRID };   // (Grid: paint_k the k)   // (Scenery: paint_k 1 makes scenery, 0 driven
                                                                                          // ground; Surface: paint_k the code, -1 none)
-struct GroundArea { int shape = GA_RECT; std::vector<std::pair<float, float>> p; };
+// ang: a rectangle's turn (radians; its sides along (cos, sin) and (-sin, cos)): the camera's as it was drawn, so it
+// lies square to the view (2026-12-09, user: "Area ground tool rectangle outlines should be rotated with the camera")
+struct GroundArea { int shape = GA_RECT; std::vector<std::pair<float, float>> p; float ang = 0; };
+// a rectangle's four corners (p[0], along its first side, p[1], along its second)
+static inline void area_rect_corners(const GroundArea& A, std::pair<float, float> c[4]) {
+    const float cs = std::cos(A.ang), sn = std::sin(A.ang), dx = A.p[1].first - A.p[0].first, dz = A.p[1].second - A.p[0].second;
+    const float u = dx * cs + dz * sn;                   // (along the first side)
+    c[0] = A.p[0]; c[1] = {A.p[0].first + u * cs, A.p[0].second + u * sn}; c[2] = A.p[1]; c[3] = {A.p[1].first - u * cs, A.p[1].second - u * sn};
+}
 static inline bool area_ready(const GroundArea& A) { return A.shape == GA_OUTLINE ? A.p.size() >= 3 : A.p.size() >= 2; }
 static inline bool area_inside(const GroundArea& A, float x, float z) {
     if (!area_ready(A)) return false;
-    if (A.shape == GA_RECT)
-        return x >= std::min(A.p[0].first, A.p[1].first) && x <= std::max(A.p[0].first, A.p[1].first) &&
-               z >= std::min(A.p[0].second, A.p[1].second) && z <= std::max(A.p[0].second, A.p[1].second);
+    if (A.shape == GA_RECT) {
+        const float cs = std::cos(A.ang), sn = std::sin(A.ang);
+        const float qx = x - A.p[0].first, qz = z - A.p[0].second, dx = A.p[1].first - A.p[0].first, dz = A.p[1].second - A.p[0].second;
+        const float qu = qx * cs + qz * sn, qv = -qx * sn + qz * cs, du = dx * cs + dz * sn, dv = -dx * sn + dz * cs;
+        return qu >= std::min(0.0f, du) - 1e-4f && qu <= std::max(0.0f, du) + 1e-4f && qv >= std::min(0.0f, dv) - 1e-4f && qv <= std::max(0.0f, dv) + 1e-4f;
+    }
     if (A.shape == GA_CIRCLE) return std::hypot(x - A.p[0].first, z - A.p[0].second) <= std::hypot(A.p[1].first - A.p[0].first, A.p[1].second - A.p[0].second);
     bool in = false;                                       // (the outline: crossings of a ray, even / odd)
     for (size_t k = 0, q = A.p.size() - 1; k < A.p.size(); q = k++) {
@@ -1396,6 +1431,11 @@ static inline void area_bounds(const GroundArea& A, float* x0, float* z0, float*
     if (A.shape == GA_CIRCLE && A.p.size() >= 2) {
         const float R = std::hypot(A.p[1].first - A.p[0].first, A.p[1].second - A.p[0].second);
         *x0 = A.p[0].first - R; *x1 = A.p[0].first + R; *z0 = A.p[0].second - R; *z1 = A.p[0].second + R; return;
+    }
+    if (A.shape == GA_RECT && A.p.size() >= 2) {
+        std::pair<float, float> c[4]; area_rect_corners(A, c);
+        for (auto& p : c) { *x0 = std::min(*x0, p.first); *x1 = std::max(*x1, p.first); *z0 = std::min(*z0, p.second); *z1 = std::max(*z1, p.second); }
+        return;
     }
     for (auto& p : A.p) { *x0 = std::min(*x0, p.first); *x1 = std::max(*x1, p.first); *z0 = std::min(*z0, p.second); *z1 = std::max(*z1, p.second); }
 }
@@ -1418,7 +1458,7 @@ static inline int ground_area(const Ground& G, GroundEdits& g, const GroundArea&
     if (action == GA_REMOVE) {                            // the cells in it; a group's square when its middle is in it
         for (int i = (int)std::floor(x0 / C) - 1; i <= (int)std::floor(x1 / C) + 1; i++)
             for (int j = (int)std::floor(z0 / C) - 1; j <= (int)std::floor(z1 / C) + 1; j++) {
-                if (!g.cells.count({i, j})) continue;
+                if (!ground_is_cell(g, i, j)) continue;
                 int bi, bj, k; ground_square_of(g, i, j, &bi, &bj, &k);
                 if (area_inside(A, (bi + k * 0.5f) * C, (bj + k * 0.5f) * C)) n += ground_remove_square(g, bi, bj, k);
             }

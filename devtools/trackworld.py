@@ -99,11 +99,17 @@ class Track:
         sw = sh = lw = lh = 0.0
         r = int(reach // 40) + 1
         cx, cz = int(x // 40), int(z // 40)
+        grid, fr, pad, hyp = self.grid, self.fr, self.pad, math.hypot
         for gx in range(cx - r, cx + r + 1):
             for gz in range(cz - r, cz + r + 1):
-                for i in self.grid.get((gx, gz), ()):
-                    c = self.fr[i][0]
-                    dd = self._dist(i, c, x, z, sd)
+                for i in grid.get((gx, gz), ()):
+                    c = fr[i][0]
+                    s = sd[i] if sd else None           # (self._dist inline: the same sums, faster)
+                    dd = hyp(c[0] - x, c[2] - z)
+                    if s:
+                        dd = max(0.0, dd - (s[2] if (x - c[0]) * s[0] + (z - c[2]) * s[1] >= 0 else s[3]))
+                    elif pad:
+                        dd = max(0.0, dd - pad[i])
                     if dd < best:
                         best, bh = dd, c[1]
                         self.last = i
@@ -170,6 +176,8 @@ EXTRA_FRAMES = ()   # (SnC Track Editor) other roads' cross-sections, appended t
 PAD = None          # (SnC Track Editor) per cross-section (lap's, then EXTRA_FRAMES'): its verge minus the lap's verge
 OPEN = None   # (SnC Track Editor) f(section index) -> True beside an open road (no walls): the ground meets the verge
               # at its height (no rise) and stays only UNDER_OPEN under it (off-road tracks: the ground is driven on)
+OVERPASS_CLEAR = 4.0  # (SnC Track Editor) ground this far under a raised part's bottom is beneath a bridge, not under the
+#                       road: its edits act on it (height)
 UNDER_OPEN = 0.6
 JOIN = None   # (SnC Track Editor, "Join to the road's edge") (cells, f(x, z), free(x, z)): placed cells joined to the roads and
               # trackbuild.join_snap (a corner: 0 on no road, (x, y, z) moved onto a road's edge, 2 on a road, left)
@@ -185,10 +193,35 @@ SHAPES = None  # (SnC Track Editor, the Ground tool's terrain shapes: hills, pla
 TEX_UV = {}   # (SnC Track Editor, "ground_tex_size"; UX 13) {texture name: (width, length)}: its uvs divided by these
 
 
+TEX_MOVE = {}  # (SnC Track Editor, "ground_tex_move") {texture name: (u, v, degrees)}: its uvs then turned and moved
+
+
+def mv_of(m):
+    """A texture's move ("tex_move" & co: [u, v, degrees]) as a tuple, or None (none / all 0 / not numbers)."""
+    try:
+        m = tuple(float(x) for x in m)[:3]
+    except (TypeError, ValueError):
+        return None
+    return m if len(m) == 3 and any(m) and all(math.isfinite(x) for x in m) else None
+
+
+def uv_move(uv, m):
+    """One uv (after its size) turned m[2] degrees about 0, then moved (m[0], m[1]) - the editor's uv_move (texture
+    Move / Turn, user 2026-12-09)."""
+    if not m:
+        return uv
+    r = math.radians(m[2])
+    c, s = math.cos(r), math.sin(r)
+    return (c * uv[0] - s * uv[1] + m[0], s * uv[0] + c * uv[1] + m[1])
+
+
 def tex_uv(name, uv):
-    """A ground quad's uvs for its texture (TEX_UV)."""
+    """A ground quad's uvs for its texture (TEX_UV, then TEX_MOVE)."""
     s = TEX_UV.get(name)
-    return tuple((t[0] / s[0], t[1] / s[1]) for t in uv) if s else uv
+    if s:
+        uv = tuple((t[0] / s[0], t[1] / s[1]) for t in uv)
+    m = TEX_MOVE.get(name)
+    return tuple(uv_move(t, m) for t in uv) if m else uv
 
 
 PAINT = None  # (SnC Track Editor, the Ground tool) f(terrain quad) -> its texture name, or None = GRASS
@@ -225,6 +258,13 @@ def height(tr, x, z, verge, rise, free=False):
         h, hw = h + bo, hw + bo
     if d <= verge + 0.5:
         y = h - (UNDER_OPEN if op else UNDER_ROAD)
+        if CUT and not free and tr.last_raised:           # (well under a raised part: ground beneath a bridge, its
+            c = CUT(tr, x, z, tr.last, y)                 #  edits and shapes on the cut's height, up to the road's
+            if c is not None and c[1] and c[0] < y - OVERPASS_CLEAR:   # bottom; 2026-12-09, == the editor's ground.h)
+                g = c[0] + (SHAPES(x, z) if SHAPES else 0.0)
+                if EDIT:
+                    g = EDIT(x, z, g)
+                return min(g, y), max(d, verge + 1.0)
     else:
         t = _smooth((d - verge) / BLEND)
         base = max(hw, h) + rise if d < verge + 10 and not (SIDE and tr.last_raised) else hw + rise
@@ -335,8 +375,8 @@ def terrain(fr, verge, rise):
                 near = min(D[i + a, j + b] for a in (0, k) for b in (0, k)) < verge + NEAR
                 tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))
                 continue
-            if max(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge - (4.0 if SIDE else 2.0):
-                continue                                  # entirely under the road ribbon (SIDE: well under it)
+            # (a cell under the road ribbon is kept too: user 2026-12-09, "Remove the check for ground to become invisible
+            # below a road. It's constantly causing issues when trying to make ground under a road or when stitching")
             if (i, j) in jc and all(js[i + a, j + b] != 0 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))):
                 continue                                  # joined and all on a road (its corners moved onto the edge)
             P = [((i + a) * CELL, H[i + a, j + b], (j + b) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
@@ -370,8 +410,7 @@ def terrain(fr, verge, rise):
     under = {(round(x0 + i * CELL, 2), round(z0 + j * CELL, 2)) for (i, j), dd in D.items() if dd <= verge + 0.5}
     for i in range(nx):
         for j in range(nz):
-            if max(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge - 2:
-                continue                                  # entirely under the road ribbon
+            # (a cell under the road ribbon is kept too, as above)
             P = [(x0 + (i + a) * CELL, H[i + a, j + b], z0 + (j + b) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
             uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
             near = min(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge + NEAR

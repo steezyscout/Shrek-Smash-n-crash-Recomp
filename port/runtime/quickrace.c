@@ -248,21 +248,25 @@ static void item_log(u32 me) {
     fprintf(stderr, "item: field %llu: uses %u action %u | slot type %d in use %u flag %u endless %u%c", (unsigned long long)fld(), v[0], v[1], (int)v[2], v[3], v[4], v[5], 10);
 }
 static void fast_start(u32 lv) {
-    static int on = -1, skip = 1;
+    static int on = -1, skip = 1, to_go = 0, in = 0;
     static u32 skip_lv; static u64 next, t0;
     if (on < 0) {
-        const char* e = getenv("SNC_FASTSTART"); on = e && *e && strcmp(e, "0") != 0; g_fast = on;
+        /* SNC_FASTSTART=2 (the editor's "Skip the countdown", 2026-12-09, user: "speed up the testing and loading the
+           custom track from editor"): no waits until the player's GO - the flyover and the countdown (215 fields on
+           a test track: 3.6 s at full speed) run unpaced too */
+        const char* e = getenv("SNC_FASTSTART"); on = e && *e && strcmp(e, "0") != 0; g_fast = on; to_go = on && !strcmp(e, "2");
         const char* s = getenv("SNC_QRSKIP"); skip = !(s && !strcmp(s, "0"));
-        if (on) fprintf(stderr, "qr: fast start: no waits until the race%c", 10);
+        if (on) fprintf(stderr, "qr: fast start: no waits until the %s%c", to_go ? "go" : "race", 10);
     }
     if (on != 1) return;
     const u32 me = lv ? player_racer(lv) : 0;
     if (!me) return;
-    if (g_fast) { g_fast = 0; t0 = fld(); fprintf(stderr, "qr: field %llu: fast start over (the racers are in)%c", (unsigned long long)fld(), 10); }
+    if (!in) { in = 1; t0 = fld(); if (!to_go || !skip) g_fast = 0; fprintf(stderr, "qr: field %llu: %s (the racers are in)%c", (unsigned long long)fld(), g_fast ? "still fast until the go" : "fast start over", 10); }
     if (skip_lv == lv) { item_log(me); return; }
     if (!skip) return;
     if (rd32(me + 0xAA0) != 0) {                         /* (its go: no more presses for this level) */
         skip_lv = lv;
+        g_fast = 0;
         fprintf(stderr, "qr: field %llu: go %llu fields after the racers came in%c", (unsigned long long)fld(), (unsigned long long)(fld() - t0), 10);
         /* SNC_PRESSGO=script (tests): input.c's press script, its fields counted from the go */
         const char* pg = getenv("SNC_PRESSGO");

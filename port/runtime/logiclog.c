@@ -29,6 +29,8 @@ static const struct { u32 a; const char* name; u32 pos; } INPUTS[] = {
     {0x801689CCu, "Accumulator Increment", 0},
     {0x80168A80u, "Accumulator Decrement", 0},
     {0x8004497Cu, "Pickup Enable", 0},
+    {0x8003E008u, "ParticleEmitter Start", 0},
+    {0x8003E0ACu, "ParticleEmitter Stop", 0},
 };
 
 static int g_on = -1;

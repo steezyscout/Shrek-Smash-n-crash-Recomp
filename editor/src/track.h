@@ -21,7 +21,12 @@ struct V3 { float x = 0, y = 0, z = 0; };
 static inline float dist_xz(const V3& a, const V3& b) { return std::hypot(a.x - b.x, a.z - b.z); }
 
 // a control point; jump: what joins it to the next point (0 road, 1 a ramp jump, 2 a jump from a launch pad)
-struct Pt : V3 { int jump = 0; bool tunnel = false; int edge = 0; int wstyle = 0; float bank = 0; Pt() {} Pt(const V3& v) : V3(v) {} };   // tunnel: a roof to the next point; bank: degrees into the turn
+struct Pt : V3 { int jump = 0; bool tunnel = false; int edge = 0; int wstyle = 0; float bank = 0;
+    // the curve's own direction here (tan: its speed, tan_on) and the time to the next point (dur, 1 as usual): a point
+    // added between two others keeps the road where it was (user 2026-12-09: "Adding new road points on between 2 placed
+    // road points move the road"); none: the usual Catmull-Rom (trackroads road_curve, "tan" / "dur")
+    bool tan_on = false; V3 tan{}; float dur = 1;
+    Pt() {} Pt(const V3& v) : V3(v) {} };   // tunnel: a roof to the next point; bank: degrees into the turn
 // edge (to the next point): 0 as the road, 1 open (no walls), 2 walls (trackroads: a point's "edge")
 static const char* JUMP_NAMES[3] = {"", "ramp", "launch"};
 // the walls' look (trackroads WALL_STYLES, a road's / point's "wall_style"); a point's wstyle: 0 as the road, else k + 1
@@ -45,6 +50,7 @@ struct Road {
                                          // rarely, never, length; empty = sometimes)
     float verge_w = 12;                  // "verge_width": its edges' width (0: none; under 2 flat, trackroads flat_verge)
     float tsize[3][2] = {{1, 1}, {1, 1}, {1, 1}};   // "tex_size": its road / verge / wall textures' repeat size (1: the look's)
+    float tmove[3][3] = {};                          // "tex_move": the same moved (u, v) and turned (degrees; uv_move)
     bool tlink[3] = {false, false, false};          // "tex_link": width and length chained (one value; user 2026-12-08)
     float tfree[3][2] = {{1, 1}, {1, 1}, {1, 1}};   // "tex_size_free": the sizes kept while chained (back when unchained)
     float tshare[3] = {0, 0, 0};                    // "tex_size_link": the chained value kept while unchained (0: none yet)
@@ -61,6 +67,22 @@ struct Room { float x = 0, y = 4, z = 0, radius = 60; int sides = 24; };
 // the racer appears 5 above it
 struct RespPt { float x = 0, y = 0, z = 0, yaw = 0; };
 // something on a road to avoid (trackroads.Hazard): a pit (a hole, a shaft down, respawn) or a spin patch
+// a texture moved (u, v: parts of a repeat) and turned (degrees): ", \"key\": [u, v, deg]" when not all 0 (uv_move; the
+// editor's texture Move / Turn, user 2026-12-09: "Moveable textures, texture rotation ... for everything that have the
+// ability to change textures"); trackbuild / rwgeom apply the same move to the UVs the game draws with
+inline std::string mv_json(const char* key, const float m[3]) {
+    if (m[0] == 0 && m[1] == 0 && m[2] == 0) return "";
+    char b[120]; snprintf(b, sizeof b, ", \"%s\": [%.4f, %.4f, %.2f]", key, m[0], m[1], m[2]); return b;
+}
+// the move on a uv (after its size): turned m[2] degrees about 0, then moved (m[0], m[1]) - as trackworld.uv_move
+inline void uv_move(float uv[2], const float* m) {
+    if (!m || (m[0] == 0 && m[1] == 0 && m[2] == 0)) return;
+    const float r = m[2] * 0.017453293f, c = cosf(r), s = sinf(r), u = uv[0], v = uv[1];
+    uv[0] = c * u - s * v + m[0]; uv[1] = s * u + c * v + m[1];
+}
+inline void mv_load(const Json& o, const char* key, float m[3]) {
+    if (const Json* a = o.get(key); a && a->kind == Json::Arr && a->a.size() >= 3) for (int i = 0; i < 3; i++) m[i] = (float)a->a[i].n;
+}
 struct Hazard { int kind = 0; float x = 0, y = 4, z = 0, radius = 8; int mid = -1;   // kind 0 pit, 1 spin; mid: a spin patch's id
                                                     // (in the movers' id space) when a lever or a breakable turns it on
     // a pit's shape and look (tools/pitshape.py, UX 13): shape 0 round (an ellipse), 1 square, 2 custom (outline: its corners
@@ -70,6 +92,8 @@ struct Hazard { int kind = 0; float x = 0, y = 4, z = 0, radius = 8; int mid = -
     std::vector<std::array<float, 2>> outline;
     std::string wall_tex, bottom_tex, tex;            // tex: a spin patch's own texture
     float wall_sz[2] = {1, 1}, bottom_sz[2] = {1, 1}, tex_sz[2] = {1, 1};
+    float wall_mv[3] = {0, 0, 0}, bottom_mv[3] = {0, 0, 0}, tex_mv[3] = {0, 0, 0};   // their textures moved (u, v: parts of a repeat)
+                                         // and turned (degrees): "wall_move", "bottom_move", "tex_move" (uv_move; 2026-12-09)
     bool bottom = false, fog = false; float bottom_depth = 20, fog_dark = 0.85f, fog_from = 2;
     bool wall_ln = false, bottom_ln = false, tex_ln = false;   // their sizes chained ("<key>_link")
 };
@@ -155,15 +179,23 @@ static inline std::vector<std::vector<std::array<float, 2>>> pit_parts(const std
 // fill (water): a water level - no pool is dug, the water lies where the ground inside the zone is lower than its
 // surface, and with deep racers respawn where it is deeper than depth (trackroads.Zone "fill")
 struct Zone { int kind = 0; float x = 0, y = 4, z = 0, w = 20, d = 20, yaw = 0, depth = 10; bool round = false, deep = false, fill = false; std::string look;
+    bool dig = false;   // (water / lava, not a water level: the ground under it dug down to its bed; off: left as it is - trackroads.Zone "dig")
+    // a shape of its own (shape "custom", user 2026-12-09: "Allow shaping of water/lava zone the same way as pits"): outline =
+    // its corners across / along its middle (before the turn), as a custom pit's; w / d follow them (zone_fit)
+    bool custom = false; std::vector<std::array<float, 2>> outline;
     // UX 13 (trackroads.Zone "act" / "show"): one zone that respawns racers (act 0) or is water (1), shown as nothing (show 0),
     // water (1), lava (2) or a texture of its own (3, tex); tex_sz its size, speed its flow (1 = the texture's own); kind follows
     // (zone_sync: water -> 2, respawn shown as nothing -> 0 the invisible box, respawn shown -> 1 a surface that respawns, as lava)
     int act = 0, show = 0; std::string tex; float tex_sz[2] = {1, 1}; bool tex_ln = false; float speed = 1;
+    float tex_mv[3] = {0, 0, 0};         // its texture moved and turned ("tex_move"; uv_move)
 };
 static const char* ZONE_KINDS[3] = {"respawn", "lava", "water"};
-static inline void zone_sync(Zone& z) {
+static inline bool zone_custom(const Zone& z) { return z.custom && z.outline.size() >= 3; }
+static inline void zone_sync(Zone& z) {   // (act 2: nothing, only its look - "act": "none", 2026-12-10; kind as its look)
     if (z.show == 3 && z.tex.find(':') == std::string::npos) z.show = z.act ? 1 : 2;
-    z.kind = z.act == 1 ? 2 : z.show == 0 ? 0 : 1;
+    if (z.act == 2 && z.show == 0) z.show = 1;
+    z.kind = z.act == 2 ? (z.show == 1 ? 2 : 1) : z.act == 1 ? 2 : z.show == 0 ? 0 : 1;
+    if (z.act == 2) { z.deep = false; z.fill = false; }
     if (z.kind != 2) { z.deep = false; z.fill = false; }
 }
 // the sky, light and fog (project "atmosphere", trackbuild.mood): like a stock race level ("like"), and fields over it;
@@ -182,6 +214,19 @@ struct Obj {
     int odds = -1;                       // an odds table of its own (index into Track.odds); -1 = the track's
     bool pad_hidden = false, pad_anydir = false;   // a speed / launch pad: "hidden" (no glow), "any_direction" (works both ways)
     std::string kind;                    // a creature: knight (type "knight"), troll, peasant (type "creature")
+    // repeat (user 2026-12-09: "Ability to extend fences, brick walls by dragging them from the sides ... a mode in the
+    // object's settings to repeat the object ... could be a feature for all objects"): rep_n copies in all (1: off), the
+    // way they go (rep_dir 0 +across, 1 -across, 2 +along, 3 -along), rep_gap between them; rep_step: one copy's move
+    // (world; the editor works it out from the object's turned box and saves it, trackbuild expand_repeats places them).
+    // rep_copy: a copy the editor shows (made by rep_sync, never saved), rep_parent its object's index
+    int rep_n = 1, rep_dir = 2, rep_parent = -1; float rep_gap = 0, rep_step[3] = {0, 0, 0}; bool rep_copy = false, rep_on = false;
+    // (user 2026-12-10) rep_bend: each copy turned this many degrees more than the one before, the row curving with it
+    // ("bend"); rep_off: each copy shifted across / up from where the row would put it ("off": where the next one starts);
+    // rep_at: each copy's move and turn (x, y, z, yaw) the editor works out (rep_sync), "at" for the exporter
+    float rep_bend = 0, rep_off[2] = {0, 0}; std::vector<std::array<float, 4>> rep_at;
+    float s3[3] = {1, 1, 1};             // a game model's / custom model's own size across, up, along, times its "scale"
+                                         // ("size3"; Shift + a resize handle: user 2026-12-09, "they keep proportions unless
+                                         // you hold shift"; trackbuild obj_size3)
     std::string level; int atomic = -1; float scale = 1; bool collide = true;   // scenery: a stock level's atomic
     std::string colside;                                  // scenery: its collision's sides ("" auto, front, back, both; trackbuild obj_col_side)
     float roll = 0;                     // turned over about its front-back line, degrees (obj_flippable; "roll", 180: upside down;
@@ -190,6 +235,12 @@ struct Obj {
                                         // user: "rotate objects in any direction like in blender"): its turn is its facing (yaw),
                                         // turned over (roll) about its front-back line, then tipped (pitch) about the level line
                                         // across it - Rot(across, pitch) Rot(front, roll); kept centred, bottom where it was
+    std::map<int, std::string> sface;    // a basic shape's faces with a texture of their own ("face_tex": {"<face>": "<level>:<name>"},
+                                         // the faces in trackshape.polys' order; user 2026-12-09: "select a face of an object and
+                                         // change that texture only")
+    std::map<int, std::array<float, 3>> sfmv;   // ... their own texture Move / Turn ("face_move": {"<face>": [u, v, deg]}) and size
+    std::map<int, std::array<float, 2>> sftile; //  ("face_tile": {"<face>": [w, l]}), in place of the shape's (user 2026-12-10:
+                                         // "Rotation currently rotates all faces ... It should only rotate the face selected")
     std::map<std::string, std::string> retex;   // its textures swapped (user 2026-12-05: "select texture for kickers, ramps, ...
                                          // and all the game models"; "retex": {"<its texture's name>": "<level>:<name>"}; a
                                          // plain piece's keys "top" / "side"; trackbuild obj_retex): scenery, breakables,
@@ -206,11 +257,15 @@ struct Obj {
     float aw = 20, ad = 20, ayaw = 0;    // at the race start): a box at tx, tz, half sizes aw x ad, turned ayaw degrees
     bool variants = true;                // a one-shot with more recordings (oneshot_recordings) started by its area: they take turns
     bool variant_random = false;         //   ... or one at random each time (trackbuild "variant_order": "random")
+    bool fx_off = false; float fx_every = 0;   // an effect: only rule cards start it ("start": "off"); started again every
+                                               //   fx_every seconds ("every"; one-shot effects)
     float pw = 12, pl = 8, ph = 3;       // a piece (type "piece", its kind: PIECE_KINDS): width, length, height
     std::string pstyle;                  //   ... its "style" (PIECE_STYLES; empty: plain)
     std::string phide;                   //   ... the parts left off ("hide": PIECE_PARTS keys, here space separated in their order)
     bool rigid = false;                  //   ... "rigid": its own shape at its height (else bent onto what is under it, as before)
     std::string stex, ssurf;             // a basic shape (type "shape", kind: box / wedge / cylinder / sphere / cone / pyramid;
+    float st_mv[3] = {0, 0, 0}, rt_mv[3] = {0, 0, 0};   // a shape's texture / its own textures ("retex") moved and turned
+                                         // ("tex_move" / "retex_move": u, v parts of a repeat, degrees; uv_move, 2026-12-09)
     float stile_v = 8; bool stile_ln = true;   // a basic shape's texture size up / along z ("tile_v", "tile_link": UX 13)
     float rt_sz[2] = {1, 1}; bool rt_ln = true;   // a plain piece's "retex" top / side size, times PIECE_RETEX_TILE ("retex_size", "retex_link")
     float stile = 8;                     //   tools/trackshape.py): its size pw x ph x pl ("width", "height", "length"), its game
@@ -244,6 +299,8 @@ struct Obj {
     int tcol[4] = {255, 255, 255, 255}, bcol[4] = {40, 60, 120, 255};   // text and background colours (background alpha
     bool outline = true, post = true, two_sided = true;                //   0: floating text), an outline, a post, both sides
     std::string layer;                   // its layer in the editor (Track.layers; empty: none)
+    int link = 0;                        // linked objects (the editor's Link; "link": n, 0 none): picked, moved and turned as one
+                                         // piece (user 2026-12-10)
     std::string picture;                 //   a picture on it (PNG / JPG; relative to the project's folder, else full): text under it
     mutable std::string sign_shown;      //   (the editor: its preview last read, shown while the new one is made)
     std::vector<std::array<float, 4>> lands;   // a launch pad's more landing spots: x, y, z, chance (%; trackbuild launch_spots:
@@ -273,11 +330,14 @@ inline bool fixed_creature(const Obj& o) { return o.type == "creature" && (o.kin
 // objects and houses"; trackbuild: a breakable's entity Transform turned, a house's faces and walls turned)
 // (and speed / launch pads: user 2026-12-09 "Boost and launch pads can't be angled up or downwards"; trackbuild: the
 // pad's EntityBoostTrigger Transform turned about its middle)
-inline bool obj_flippable(const Obj& o) { return (o.type == "scenery" && o.atomic < 10000) || o.type == "model" || o.type == "sign" || o.type == "shape" ||
-                                                 o.type == "breakable" || o.type == "house" || o.type == "boost" || o.type == "launch"; }
-inline bool obj_sizable(const Obj& o) {
-    return o.type == "item" || o.type == "potion" || o.type == "row" || o.type == "breakable" ||
-           o.type == "knight" || (o.type == "creature" && !fixed_creature(o));
+// (whole stock pieces (scenery 10000+) and themed pieces - not a loop - too: user 2026-12-09, "Whole game model pieces don't
+//  have visual zyx rotation spheres. Same for kickers, ramps etc."; a tipped piece is rigid: its own shape at its height)
+inline bool obj_flippable(const Obj& o) { return o.type == "scenery" || o.type == "model" || o.type == "sign" || o.type == "shape" ||
+                                                 (o.type == "piece" && o.kind != "loop" && (!o.pstyle.empty() || o.kind == "shack" || o.kind == "house")) ||
+                                                 o.type == "breakable" || o.type == "house" || o.type == "boost" || o.type == "launch" || o.type == "effect"; }
+inline bool obj_sizable(const Obj& o) {   // (and the giant frog: user 2026-12-09, "frog can't be scaled"; trackbuild: its
+    return o.type == "item" || o.type == "potion" || o.type == "row" || o.type == "breakable" ||   //  transform, 20 x its size)
+           o.type == "knight" || (o.type == "creature" && (!fixed_creature(o) || o.kind == "frog"));
 }
 // what a lever works: movers (it opens them) and speed / launch pads (it turns them on; they start off)
 inline bool lever_works(const Obj& o) { return o.type == "mover" || o.type == "launch" || o.type == "boost"; }
@@ -461,6 +521,35 @@ static const AmbientSound AMBIENT[] = {
     {"giant_step", "Giant footstep", 100, true}};
 static const int N_AMBIENT = (int)(sizeof AMBIENT / sizeof AMBIENT[0]);
 static inline const AmbientSound* ambient_of(const std::string& k) { for (auto& a : AMBIENT) if (k == a.key) return &a; return nullptr; }
+// particle effects (object "effect", its kind: the game's EntityParticleEmitter effect, template_particles.txt; user
+// 2026-12-09 "Particle effect support"): ones that keep going, then one-shot bursts (each start: fireworks every few s)
+struct EffectKind { const char* key; const char* name; bool burst; uint32_t col; float h; };   // (col, h: the editor's marker)
+static const EffectKind EFFECTS[] = {
+    {"Flame1", "Fire", false, 0xFF8030FFu, 8}, {"Flame2", "Fire, bursting", false, 0xFF6020FFu, 8}, {"Flame3", "Torch flame", false, 0xFFA040FFu, 4},
+    {"FlameCandle", "Candle", false, 0xFFD070FFu, 2}, {"HydraFire", "Fireballs", false, 0xFF5020FFu, 10},
+    {"Lava_Blobs", "Lava blobs", false, 0xFF4010FFu, 30}, {"Lava_Steam", "Lava smoke", false, 0xB08070FFu, 20},
+    {"Steam", "Steam", false, 0xD8D8D8FFu, 20}, {"Steam2", "Steam, thin", false, 0xD8D8D8FFu, 20},
+    {"GeyserSteam", "Geyser steam", false, 0xE0E8F0FFu, 30}, {"GeyserSteam2", "Geyser steam, small", false, 0xE0E8F0FFu, 15},
+    {"MudGeyser", "Mud geyser", false, 0x806040FFu, 14}, {"MudGeyser2", "Mud geyser spray", false, 0x806040FFu, 14},
+    {"WaterSpray", "Water spray", false, 0x80C0FFFFu, 10}, {"WaterSpray2", "Water spray, small", false, 0x80C0FFFFu, 6},
+    {"WaterMist", "Water mist", false, 0xB0D8FFFFu, 8}, {"WaterMist2", "Water mist, small", false, 0xB0D8FFFFu, 5},
+    {"SmokeGrey", "Smoke, grey", false, 0xA0A0A0FFu, 30}, {"SmokeOrange", "Smoke, orange", false, 0xFF9030FFu, 30},
+    {"SmokeGreen", "Smoke, green", false, 0x60D060FFu, 30}, {"SmokePink", "Smoke, pink", false, 0xFF80C0FFu, 30},
+    {"SmokePurple", "Smoke, purple", false, 0xA060E0FFu, 30}, {"CheckpointCircle", "Smoke ring", false, 0xC0C0C0FFu, 6},
+    {"FrogBalloonGas", "Swamp gas", false, 0x90C060FFu, 6}, {"Gnome_Trail", "Dust cloud", false, 0xC0A880FFu, 4},
+    {"GoldSparkle", "Gold sparkles", false, 0xFFD040FFu, 3}, {"GenieBottleSparkles", "Slow sparkles", false, 0xFFF0A0FFu, 6},
+    {"BoostMagic", "Pixie dust", false, 0xFFE070FFu, 4}, {"JumpMagic", "Jump pad magic", false, 0x80E0FFFFu, 4},
+    {"FrogBalloonSparkles", "Rainbow sparkles", false, 0xFF80FFFFu, 4}, {"BeanTubIndicator", "Rainbow fountain", false, 0xC080FFFFu, 6},
+    {"ParkingBay", "Magic ring", false, 0xC080FFFFu, 6}, {"FinalCheckpoint", "Finish magic", false, 0xFFE0A0FFu, 6},
+    {"ChickenTrail", "Feathers", false, 0xF0F0E0FFu, 4}, {"StrengthA", "Rage", false, 0xFF4040FFu, 4},
+    {"FireWork_Red", "Firework, red", true, 0xFF4040FFu, 6}, {"FireWork_Blue", "Firework, blue", true, 0x4080FFFFu, 6},
+    {"FireWork_Yellow", "Firework, yellow", true, 0xFFE040FFu, 6}, {"WheatBurst", "Wheat burst", true, 0xE0C060FFu, 6},
+    {"BarrelBang", "Smoke puff", true, 0xC0C0C0FFu, 6}, {"BarrelWoodChunks", "Wood chips", true, 0xA07040FFu, 6},
+    {"PumpkinExplodeBits", "Pumpkin bits", true, 0xFF9020FFu, 6}, {"ChickenExplodeFeathers", "Feather burst", true, 0xF0F0E0FFu, 6},
+    {"SwampTrollExplosionMine", "Explosion", true, 0xFF6020FFu, 6}, {"FrogBalloonExplodeGas", "Gas burst", true, 0x90C060FFu, 6},
+    {"ColdSnapRays", "Snowflakes burst", true, 0xD0F0FFFFu, 6}, {"Jack_Vanish2", "Magic vanish", true, 0xFFF0A0FFu, 6}};
+static const int N_EFFECTS = (int)(sizeof EFFECTS / sizeof EFFECTS[0]);
+static inline const EffectKind* effect_of(const std::string& k) { for (auto& a : EFFECTS) if (k == a.key) return &a; return nullptr; }
 // how many recordings a one-shot kind has (trackbuild ONESHOT_VARIANTS + 1)
 static inline int oneshot_recordings(const std::string& k) {
     static const std::pair<const char*, int> R[] = {{"sheep", 2}, {"log_swing", 2}, {"avalanche", 3}, {"rock_impact", 3}, {"ice_crack", 3},
@@ -504,10 +593,13 @@ struct GroundEdits {
                                          // 20"): cell -> k (2 or 4), its area's grid k times the Ground grid; whole aligned
                                          // blocks (i / k * k ..). Heights there follow the blocks' corners and a block that is
                                          // all ground of one kind is one polygon (ground.h coarse_apply, trackworld.COARSE)
-    bool empty() const { return raise.empty() && level.empty() && paint.empty() && cells.empty() && surf.empty() && coarse.empty(); }
+    std::set<std::pair<int, int>> unshape;   // a terrain shape's own cells taken away by hand ("unshape"; Remove, 2026-12-09:
+                                         // user, "Ground can't be stitched, reshaped nor removed": the shapes' ground could not
+                                         // be removed); placing them again brings them back (trackbuild.ground_grid)
+    bool empty() const { return raise.empty() && level.empty() && paint.empty() && cells.empty() && surf.empty() && coarse.empty() && unshape.empty(); }
     bool operator==(const GroundEdits& o) const {
         return raise == o.raise && level == o.level && paint == o.paint && tex == o.tex && cells == o.cells && back == o.back &&
-               join == o.join && free == o.free && surf == o.surf && coarse == o.coarse;
+               join == o.join && free == o.free && surf == o.surf && coarse == o.coarse && unshape == o.unshape;
     }
     int tex_index(const std::string& t) { for (int k = 0; k < (int)tex.size(); k++) if (tex[k] == t) return k; tex.push_back(t); return (int)tex.size() - 1; }
 };
@@ -552,6 +644,7 @@ struct GroundPath {
     std::vector<std::array<float, 2>> pts;   // x, z (on steps of 1/64)
     float width = 6, soft = 0.35f, tile = 6;
     float tile_w = 6;                        // its texture's size across ("tile_w"; tile: along it; UX 13)
+    float mv[3] = {0, 0, 0};                 // its texture moved and turned ("tex_move"; uv_move)
     bool tile_ln = true;                     //   ... chained to tile ("tile_link")
     std::string tex;
     bool surface = true;
@@ -660,7 +753,7 @@ struct Track {
     std::vector<Room> rooms;
     std::vector<Hazard> hazards;
     std::vector<Zone> zones;
-    bool auto_items = true;              // the automatic rows of item boxes along the race route
+    bool auto_items = false;             // the automatic rows of item boxes along the race route (off by default: user 2026-12-10)
     int ground = -1;                     // the hills and grass round the track: -1 = with "scenery", 0 off, 1 on
     std::string look, ground_look;       // the roads' and the ground's looks (themes.json keys; empty = the circuit / the roads')
     std::string ground_surface;          // the open ground's collision material (trackbuild SURFACES key); empty = its look's
@@ -688,6 +781,7 @@ struct Track {
     std::vector<GroundRule> ground_rules;   // textures by rule ("ground_rules")
     bool ground_soft = false;            // soft edges between the ground's textures ("ground_soft")
     bool ground_smooth = false;          // the ground lit smoothly: each corner by the slope round it ("ground_smooth")
+    std::map<std::string, std::array<float, 3>> ground_tex_move;   // a ground texture moved (u, v) and turned ("ground_tex_move")
     std::map<std::string, std::array<float, 3>> ground_tex_size;   // a ground texture's size by its name: width, length times the
                                          // ground's 12 units a repeat, chained (1) or not ("ground_tex_size"; trackworld.TEX_UV; UX 13)
     bool ground_border = false;          // placed ground's outside corners cut along the diagonal ("ground_border": "smooth";
@@ -730,15 +824,21 @@ static inline int race_index(const Track& t) {
     return -1;
 }
 
-// the cells the terrain shapes bring (their own ground), and all the placed ground: by hand and theirs
-static inline std::set<std::pair<int, int>> terrain_own_cells(const Track& t) {
+// the cells the terrain shapes bring (their own ground: all of them, and without those taken away by hand, "unshape"),
+// and all the placed ground: by hand and theirs
+static inline std::set<std::pair<int, int>> terrain_shape_cells(const Track& t) {
     std::set<std::pair<int, int>> out;
     if (!t.ground_auto && !t.terrain.empty()) terrain_cells(terrain_evals(t.terrain), ground_cell_of(t.ground_cell), out);
     return out;
 }
+static inline std::set<std::pair<int, int>> terrain_own_cells(const Track& t) {
+    std::set<std::pair<int, int>> out = terrain_shape_cells(t);
+    for (auto& c : t.ground_edits.unshape) out.erase(c);
+    return out;
+}
 static inline std::set<std::pair<int, int>> ground_cells_all(const Track& t) {
-    std::set<std::pair<int, int>> out = t.ground_edits.cells;
-    if (!t.ground_auto && !t.terrain.empty()) terrain_cells(terrain_evals(t.terrain), ground_cell_of(t.ground_cell), out);
+    std::set<std::pair<int, int>> out = terrain_own_cells(t);
+    out.insert(t.ground_edits.cells.begin(), t.ground_edits.cells.end());
     return out;
 }
 // (the checks run again when the placed ground or its backdrop part changes)
@@ -806,6 +906,12 @@ static inline std::string ground_edits_json(const GroundEdits& g) {
         for (auto& c : g.free) { if (!g.cells.count(c)) continue; snprintf(b, sizeof b, "%s[%d, %d]", k ? (k % 12 ? ", " : ",\n   ") : "", c.first, c.second); s += b; k++; }
         s += "]";
     }
+    if (!g.unshape.empty()) {
+        s += ",\n  \"unshape\": [";
+        k = 0;
+        for (auto& c : g.unshape) { snprintf(b, sizeof b, "%s[%d, %d]", k ? (k % 12 ? ", " : ",\n   ") : "", c.first, c.second); s += b; k++; }
+        s += "]";
+    }
     if (!g.coarse.empty()) {                      // [i, j, k]
         s += ",\n  \"coarse\": [";
         k = 0;
@@ -840,6 +946,8 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
             const int ek = R.pts[i].edge;
             const int wk = R.pts[i].wstyle;
             std::string ws = wk ? std::string(", \"wall_style\": \"") + WALL_STYLES[wk - 1] + "\"" : "";
+            if (R.pts[i].tan_on) { char tb[96]; snprintf(tb, sizeof tb, ", \"tan\": [%.5f, %.5f, %.5f]", R.pts[i].tan.x, R.pts[i].tan.y, R.pts[i].tan.z); ws += tb; }
+            if (R.pts[i].dur != 1.0f) { char tb[48]; snprintf(tb, sizeof tb, ", \"dur\": %.5f", R.pts[i].dur); ws += tb; }
             snprintf(b, sizeof b, "%s\n   {\"x\": %.3f, \"y\": %.3f, \"z\": %.3f, \"width\": %.2f, \"bank\": %g%s%s%s%s%s%s}", i ? "," : "",
                      R.pts[i].x, R.pts[i].y, R.pts[i].z, R.width, (double)R.pts[i].bank, jk ? ", \"jump\": \"" : "", jk ? JUMP_NAMES[jk] : "", jk ? "\"" : "",
                      R.pts[i].tunnel && !jk ? ", \"tunnel\": true" : "", ek == 1 ? ", \"edge\": \"open\"" : ek == 2 ? ", \"edge\": \"walls\"" : "",
@@ -857,6 +965,9 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
             if (any) { char tb[160]; snprintf(tb, sizeof tb, ", \"tex_size\": [[%.3f, %.3f], [%.3f, %.3f], [%.3f, %.3f]]", R.tsize[0][0], R.tsize[0][1],
                                               R.tsize[1][0], R.tsize[1][1], R.tsize[2][0], R.tsize[2][1]); s += tb; } }
         if (R.tex_stretch) s += ", \"tex_stretch\": true";
+        {   bool any = false; for (auto& q : R.tmove) any |= q[0] != 0 || q[1] != 0 || q[2] != 0;
+            if (any) { char tb[200]; snprintf(tb, sizeof tb, ", \"tex_move\": [[%.4f, %.4f, %.2f], [%.4f, %.4f, %.2f], [%.4f, %.4f, %.2f]]", R.tmove[0][0], R.tmove[0][1], R.tmove[0][2],
+                                              R.tmove[1][0], R.tmove[1][1], R.tmove[1][2], R.tmove[2][0], R.tmove[2][1], R.tmove[2][2]); s += tb; } }
         if (R.tlink[0] || R.tlink[1] || R.tlink[2]) {
             char tb[240]; snprintf(tb, sizeof tb, ", \"tex_link\": [%d, %d, %d], \"tex_size_free\": [[%.3f, %.3f], [%.3f, %.3f], [%.3f, %.3f]]",
                                    (int)R.tlink[0], (int)R.tlink[1], (int)R.tlink[2], R.tfree[0][0], R.tfree[0][1], R.tfree[1][0], R.tfree[1][1], R.tfree[2][0], R.tfree[2][1]);
@@ -897,16 +1008,16 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                     s += "]";
                 }
                 if (!h.wall_tex.empty()) s += ", \"wall_tex\": " + json_quote(h.wall_tex);
-                size2("wall_size", h.wall_sz);
+                size2("wall_size", h.wall_sz); s += mv_json("wall_move", h.wall_mv);
                 if (h.bottom) { snprintf(b, sizeof b, ", \"bottom\": true, \"bottom_depth\": %.2f", h.bottom_depth); s += b; }
                 if (!h.bottom_tex.empty()) s += ", \"bottom_tex\": " + json_quote(h.bottom_tex);
-                size2("bottom_size", h.bottom_sz);
+                size2("bottom_size", h.bottom_sz); s += mv_json("bottom_move", h.bottom_mv);
                 if (h.fog) { snprintf(b, sizeof b, ", \"fog\": true, \"fog_dark\": %.3f, \"fog_from\": %.2f", h.fog_dark, h.fog_from); s += b; }
                 if (h.wall_ln) s += ", \"wall_size_link\": true";
                 if (h.bottom_ln) s += ", \"bottom_size_link\": true";
             } else {
                 if (!h.tex.empty()) s += ", \"tex\": " + json_quote(h.tex);
-                size2("tex_size", h.tex_sz);
+                size2("tex_size", h.tex_sz); s += mv_json("tex_move", h.tex_mv);
                 if (h.tex_ln) s += ", \"tex_size_link\": true";
             }
             s += "}";
@@ -918,23 +1029,30 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
         for (size_t k = 0; k < t.zones.size(); k++) {
             const Zone& z = t.zones[k];
             snprintf(b, sizeof b, "%s\n  {\"kind\": \"%s\", \"x\": %.3f, \"y\": %.3f, \"z\": %.3f, \"w\": %.2f, \"d\": %.2f, \"yaw\": %.1f, \"shape\": \"%s\", \"depth\": %.2f",
-                     k ? "," : "", ZONE_KINDS[std::clamp(z.kind, 0, 2)], z.x, z.y, z.z, z.w, z.d, z.yaw, z.round ? "round" : "box", z.depth);
+                     k ? "," : "", ZONE_KINDS[std::clamp(z.kind, 0, 2)], z.x, z.y, z.z, z.w, z.d, z.yaw, zone_custom(z) ? "custom" : z.round ? "round" : "box", z.depth);
             s += b;
+            if (zone_custom(z)) {
+                s += ", \"outline\": [";
+                for (size_t q = 0; q < z.outline.size(); q++) { snprintf(b, sizeof b, "%s[%.3f, %.3f]", q ? ", " : "", z.outline[q][0], z.outline[q][1]); s += b; }
+                s += "]";
+            }
             if (z.deep && z.kind == 2) s += ", \"deep\": true";
             if (z.fill && z.kind == 2) s += ", \"fill\": true";
+            if (z.dig && z.kind != 0 && !(z.kind == 2 && z.fill)) s += ", \"dig\": true";
             if (!z.look.empty()) s += ", \"look\": " + json_quote(z.look);
             {   static const char* SHOW[4] = {"none", "water", "lava", "custom"};
-                snprintf(b, sizeof b, ", \"act\": \"%s\", \"show\": \"%s\"", z.act ? "water" : "respawn", SHOW[std::clamp(z.show, 0, 3)]); s += b;
+                snprintf(b, sizeof b, ", \"act\": \"%s\", \"show\": \"%s\"", z.act == 2 ? "none" : z.act ? "water" : "respawn", SHOW[std::clamp(z.show, 0, 3)]); s += b;
                 if (!z.tex.empty()) s += ", \"tex\": " + json_quote(z.tex);
                 if (z.tex_sz[0] != 1 || z.tex_sz[1] != 1) { snprintf(b, sizeof b, ", \"tex_size\": [%.3f, %.3f]", z.tex_sz[0], z.tex_sz[1]); s += b; }
                 if (z.tex_ln) s += ", \"tex_size_link\": true";
+                s += mv_json("tex_move", z.tex_mv);
                 if (z.speed != 1) { snprintf(b, sizeof b, ", \"speed\": %.3f", z.speed); s += b; }
             }
             s += "}";
         }
         s += "\n ]";
     }
-    if (!t.auto_items) s += ",\n \"auto_items\": false";
+    s += t.auto_items ? ",\n \"auto_items\": true" : ",\n \"auto_items\": false";   // (always written: the exporter still reads a missing one as on, for old projects)
     if (t.ground >= 0) s += std::string(",\n \"ground\": ") + (t.ground ? "true" : "false");
     if (!t.look.empty()) s += ",\n \"look\": " + json_quote(t.look);
     if (!t.ground_look.empty()) s += ",\n \"ground_look\": " + json_quote(t.ground_look);
@@ -993,6 +1111,11 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
     if (t.ground_soft) s += ",\n \"ground_soft\": true";
     if (t.ground_smooth) s += ",\n \"ground_smooth\": true";
     if (t.ground_border) s += ",\n \"ground_border\": \"smooth\"";
+    if (!t.ground_tex_move.empty()) {
+        s += ",\n \"ground_tex_move\": {"; bool first = true;
+        for (auto& [k, v] : t.ground_tex_move) { char b[96]; snprintf(b, sizeof b, ": [%.4f, %.4f, %.2f]", v[0], v[1], v[2]); s += (first ? "" : ", ") + json_quote(k) + b; first = false; }
+        s += "}";
+    }
     if (!t.ground_tex_size.empty()) {
         s += ",\n \"ground_tex_size\": {"; bool first = true;
         for (auto& [k, v] : t.ground_tex_size) { char b[96]; snprintf(b, sizeof b, ": [%.3f, %.3f, %d]", v[0], v[1], v[2] != 0 ? 1 : 0); s += (first ? "" : ", ") + json_quote(k) + b; first = false; }
@@ -1051,14 +1174,14 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
         s += ",\n \"objects\": [";
         for (size_t k = 0; k < t.objects.size(); k++) {
             const Obj& o = t.objects[k];
+            if (o.rep_copy) continue;                    // (a repeat's copies: shown only; they sit after every object)
             char c[400];
             snprintf(c, sizeof c, "%s\n  {\"type\": %s, \"x\": %.3f, \"y\": %.3f, \"z\": %.3f, \"yaw\": %.1f", k ? "," : "", json_quote(o.type).c_str(), o.x, o.y, o.z, o.yaw);
             s += c;
             if (o.type == "item" || o.type == "potion" || o.type == "row") { snprintf(c, sizeof c, ", \"force\": %d, \"respawn\": %d", o.force, o.respawn); s += c; }
             if (o.type == "row") { snprintf(c, sizeof c, ", \"count\": %d, \"spacing\": %.2f", o.count, o.spacing); s += c; }
             if (o.type == "boost" || o.type == "launch") { snprintf(c, sizeof c, ", \"size\": %.2f", o.size); s += c;
-                if (o.pad_hidden) s += ", \"hidden\": true";
-                if (o.pad_anydir) s += ", \"any_direction\": true"; }
+                if (o.pad_hidden) s += ", \"hidden\": true"; }
             if (o.type == "finish" || o.type == "checkpoint") { snprintf(c, sizeof c, ", \"width\": %.1f", o.cw); s += c; }
             if (o.type == "finish" || (o.type == "checkpoint" && o.ch > 0)) { snprintf(c, sizeof c, ", \"height\": %.1f", gate_high(o)); s += c; }   // (a finish line
                                          //  with "height" has its own size in the game: trackbuild.finish_size; without, the game's)
@@ -1069,7 +1192,7 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                 s += "]";
             }
             if (o.type == "breakable") s += ", \"model\": " + json_quote(o.model);
-            if (o.type == "creature" || o.type == "plant" || o.type == "sound" || o.type == "piece" || o.type == "mover" || o.type == "unused" || o.type == "shape" ||
+            if (o.type == "creature" || o.type == "plant" || o.type == "sound" || o.type == "effect" || o.type == "piece" || o.type == "mover" || o.type == "unused" || o.type == "shape" ||
                 (o.type == "sign" && !o.kind.empty())) s += ", \"kind\": " + json_quote(o.kind);
             if (o.type == "unused" && UNUSED_KINDS[unused_kind_of(o.kind)].area) { snprintf(c, sizeof c, ", \"size\": %.2f", o.size); s += c; }
             if (o.type == "mover") {
@@ -1119,10 +1242,35 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                 s += "]";
             }
             if (o.type == "piece" && o.rigid) s += ", \"rigid\": true";
+            if (o.type == "piece") {                      // (a plain piece's faces with a look of their own, as a shape's: 0 its
+                                                          //  top, 1 its left side, 2 its right side, 3 its end; sizes times
+                                                          //  PIECE_RETEX_TILE as "retex_size"; user 2026-12-10)
+                if (!o.sface.empty()) { s += ", \"face_tex\": {"; bool first = true;
+                    for (auto& [fi, tx] : o.sface) { s += (first ? "" : ", ") + json_quote(std::to_string(fi)) + ": " + json_quote(tx); first = false; } s += "}"; }
+                if (!o.sfmv.empty()) { s += ", \"face_move\": {"; bool first = true;
+                    for (auto& [fi, m] : o.sfmv) { snprintf(c, sizeof c, "%s\"%d\": [%.4f, %.4f, %.2f]", first ? "" : ", ", fi, m[0], m[1], m[2]); s += c; first = false; } s += "}"; }
+                if (!o.sftile.empty()) { s += ", \"face_tile\": {"; bool first = true;
+                    for (auto& [fi, t] : o.sftile) { snprintf(c, sizeof c, "%s\"%d\": [%.3f, %.3f]", first ? "" : ", ", fi, t[0], t[1]); s += c; first = false; } s += "}"; }
+            }
             if (o.type == "shape") {
                 snprintf(c, sizeof c, ", \"width\": %.2f, \"height\": %.2f, \"length\": %.2f, \"tile\": %.2f, \"color\": [%d, %d, %d]", o.pw, o.ph, o.pl, o.stile,
                          o.scol[0], o.scol[1], o.scol[2]); s += c;
                 if (!o.stex.empty()) s += ", \"texture\": " + json_quote(o.stex);
+                if (!o.sface.empty()) {
+                    s += ", \"face_tex\": {"; bool first = true;
+                    for (auto& [fi, tx] : o.sface) { s += (first ? "" : ", ") + json_quote(std::to_string(fi)) + ": " + json_quote(tx); first = false; }
+                    s += "}";
+                }
+                if (!o.sfmv.empty()) {
+                    s += ", \"face_move\": {"; bool first = true;
+                    for (auto& [fi, m] : o.sfmv) { snprintf(c, sizeof c, "%s\"%d\": [%.4f, %.4f, %.2f]", first ? "" : ", ", fi, m[0], m[1], m[2]); s += c; first = false; }
+                    s += "}";
+                }
+                if (!o.sftile.empty()) {
+                    s += ", \"face_tile\": {"; bool first = true;
+                    for (auto& [fi, t] : o.sftile) { snprintf(c, sizeof c, "%s\"%d\": [%.2f, %.2f]", first ? "" : ", ", fi, t[0], t[1]); s += c; first = false; }
+                    s += "}";
+                }
                 if (!o.ssurf.empty()) s += ", \"surface\": " + json_quote(o.ssurf);
                 if (!o.solid) s += ", \"solid\": false";
                 if (!o.stile_ln) { snprintf(c, sizeof c, ", \"tile_v\": %.2f, \"tile_link\": false", o.stile_v); s += c; }
@@ -1131,17 +1279,20 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                                                         o.tx, o.tz, o.aw, o.ad, o.ayaw); s += c; }
             if (o.type == "sound" && !o.variants) s += ", \"variants\": false";
             if (o.type == "sound" && o.variant_random) s += ", \"variant_order\": \"random\"";
+            if (o.type == "effect" && o.fx_off) s += ", \"start\": \"off\"";
+            if (o.type == "effect" && o.fx_every > 0) { snprintf(c, sizeof c, ", \"every\": %.2f", o.fx_every); s += c; }
             if (o.type == "house") { snprintf(c, sizeof c, ", \"w\": %.2f, \"d\": %.2f, \"floors\": %d, \"roof\": %.2f, \"wall_tex\": %d, \"roof_tex\": %d, \"window_tex\": %d",
                                               o.hw, o.hd, o.floors, o.roof, o.wall_tex, o.roof_tex, o.window_tex); s += c; }
             if (o.type == "plant") { snprintf(c, sizeof c, ", \"atomic\": %d, \"scale\": %.3f", o.atomic, o.scale); s += c;
                                      if (!o.level.empty() && o.level != "r04_suburbs") s += ", \"level\": " + json_quote(o.level); }
             if (o.autop) s += ", \"auto\": true";
             if (!o.layer.empty()) s += ", \"layer\": " + json_quote(o.layer);
+            if (o.link > 0) s += ", \"link\": " + std::to_string(o.link);
             if (!o.retex.empty()) {
                 s += ", \"retex\": {"; bool first = true;
                 for (auto& [k, v] : o.retex) { s += (first ? "" : ", ") + json_quote(k) + ": " + json_quote(v); first = false; }
                 s += "}";
-                if (o.type == "piece" && (o.rt_sz[0] != 1 || o.rt_sz[1] != 1 || !o.rt_ln)) {
+                if ((o.type == "piece" || (o.type != "house" && !o.retex.empty())) && (o.rt_sz[0] != 1 || o.rt_sz[1] != 1 || !o.rt_ln)) {
                     snprintf(c, sizeof c, ", \"retex_size\": [%.3f, %.3f]%s", o.rt_sz[0], o.rt_sz[1], o.rt_ln ? "" : ", \"retex_link\": false"); s += c; }
             }
             if (o.roll != 0 && obj_flippable(o)) { snprintf(c, sizeof c, ", \"roll\": %.1f", o.roll); s += c; }
@@ -1159,6 +1310,19 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                                      s += ", \"file\": " + json_quote(o.file) + c + json_quote(o.cmode); }
             if (o.odds >= 0) s += ", \"odds\": " + std::to_string(o.odds);
             if (obj_sizable(o) && o.scale != 1) { snprintf(c, sizeof c, ", \"scale\": %.3f", o.scale); s += c; }
+            if (o.type == "shape") s += mv_json("tex_move", o.st_mv);
+            if (!o.retex.empty()) s += mv_json("retex_move", o.rt_mv);
+            if (o.rep_on) { snprintf(c, sizeof c, ", \"repeat\": {\"n\": %d, \"dir\": %d, \"gap\": %.3f, \"step\": [%.4f, %.4f, %.4f]",
+                                        o.rep_n, o.rep_dir, o.rep_gap, o.rep_step[0], o.rep_step[1], o.rep_step[2]); s += c;
+                            if (o.rep_bend != 0 || o.rep_off[0] != 0 || o.rep_off[1] != 0) {
+                                snprintf(c, sizeof c, ", \"bend\": %.3f, \"off\": [%.3f, %.3f]", o.rep_bend, o.rep_off[0], o.rep_off[1]); s += c;
+                                if (!o.rep_at.empty()) { s += ", \"at\": [";
+                                    for (size_t i = 0; i < o.rep_at.size(); i++) { snprintf(c, sizeof c, "%s[%.4f, %.4f, %.4f, %.3f]", i ? ", " : "", o.rep_at[i][0], o.rep_at[i][1], o.rep_at[i][2], o.rep_at[i][3]); s += c; }
+                                    s += "]"; }
+                            }
+                            s += "}"; }
+            if ((o.type == "scenery" || o.type == "model") && (o.s3[0] != 1 || o.s3[1] != 1 || o.s3[2] != 1)) {
+                snprintf(c, sizeof c, ", \"size3\": [%.4f, %.4f, %.4f]", o.s3[0], o.s3[1], o.s3[2]); s += c; }
             if (!o.path.empty()) {
                 s += ", \"path\": [";
                 for (size_t q = 0; q < o.path.size(); q++) { snprintf(c, sizeof c, "%s[%.2f, %.2f]", q ? ", " : "", o.path[q].first, o.path[q].second); s += c; }
@@ -1206,6 +1370,7 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
             char b[160]; snprintf(b, sizeof b, "], \"width\": %.3f, \"soft\": %.3f, \"tile\": %.3f, \"tex\": ", p.width, p.soft, p.tile);
             s += b + json_quote(p.tex);
             if (!p.tile_ln) { snprintf(b, sizeof b, ", \"tile_w\": %.3f, \"tile_link\": false", p.tile_w); s += b; }
+            s += mv_json("tex_move", p.mv);
             s += p.surface ? "}" : ", \"surface\": false}";
         }
         s += "\n ]";
@@ -1240,6 +1405,9 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                     if (tf->a[q].kind == Json::Arr && tf->a[q].a.size() >= 2) for (int c = 0; c < 2; c++) R.tfree[q][c] = std::max(0.05f, (float)tf->a[q].a[c].n);
             if (const Json* sh = r.get("tex_size_link"); sh && sh->kind == Json::Arr)
                 for (int q = 0; q < 3 && q < (int)sh->a.size(); q++) R.tshare[q] = std::max(0.0f, (float)sh->a[q].n);
+            if (const Json* tm = r.get("tex_move"); tm && tm->kind == Json::Arr)
+                for (int q = 0; q < 3 && q < (int)tm->a.size(); q++)
+                    if (tm->a[q].kind == Json::Arr && tm->a[q].a.size() >= 3) for (int c = 0; c < 3; c++) R.tmove[q][c] = (float)tm->a[q].a[c].n;
             R.wall_in = std::max(0.0f, (float)r.num("wall_in", 0));
             const Json* ps = r.get("points");
             float w0 = 18;
@@ -1251,6 +1419,8 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                     std::string e = p.str("edge", ""); q.edge = e == "open" ? 1 : e == "walls" ? 2 : 0;
                     if (p.get("wall_style")) q.wstyle = wall_style_of(p.str("wall_style", "")) + 1;
                     q.bank = std::clamp((float)p.num("bank", 0), -30.0f, 30.0f);
+                    if (const Json* tn = p.get("tan"); tn && tn->kind == Json::Arr && tn->a.size() >= 3) { q.tan_on = true; q.tan = V3{(float)tn->a[0].n, (float)tn->a[1].n, (float)tn->a[2].n}; }
+                    q.dur = std::clamp((float)p.num("dur", 1), 0.01f, 100.0f);
                     R.pts.push_back(q);
                 }
                 if (!ps->a.empty()) w0 = (float)ps->a[0].num("width", 18);
@@ -1263,7 +1433,7 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
     if (rooms && rooms->kind == Json::Arr)
         for (const Json& r : rooms->a)
             n.rooms.push_back(Room{(float)r.num("x", 0), (float)r.num("y", 4), (float)r.num("z", 0), (float)r.num("radius", 60), (int)r.num("sides", 24)});
-    n.auto_items = j.boolean("auto_items", true);
+    n.auto_items = j.boolean("auto_items", false);   // (off unless the track turned them on; user 2026-12-10, "it also should be turned off by default")
     if (const Json* g = j.get("ground"); g && g->kind == Json::Bool) n.ground = g->b ? 1 : 0;
     n.look = j.str("look", ""); n.ground_look = j.str("ground_look", ""); n.ground_surface = j.str("ground_surface", "");
     n.play_margin = (float)j.num("play_margin", 150);
@@ -1288,6 +1458,9 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
     n.ground_soft = j.boolean("ground_soft", false);
     n.ground_smooth = j.boolean("ground_smooth", false);
     n.ground_border = j.str("ground_border", "") == "smooth";
+    if (const Json* gm = j.get("ground_tex_move"); gm && gm->kind == Json::Obj)
+        for (auto& kv : gm->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 3)
+            n.ground_tex_move[kv.first] = {(float)kv.second.a[0].n, (float)kv.second.a[1].n, (float)kv.second.a[2].n};
     if (const Json* gs = j.get("ground_tex_size"); gs && gs->kind == Json::Obj)
         for (auto& kv : gs->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 2 && !kv.first.empty())
             n.ground_tex_size[kv.first] = {std::clamp((float)kv.second.a[0].n, 0.05f, 20.0f), std::clamp((float)kv.second.a[1].n, 0.05f, 20.0f),
@@ -1322,7 +1495,7 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
             if (const Json* ps = e.get("pts"); ps && ps->kind == Json::Arr)
                 for (const Json& a : ps->a) if (a.kind == Json::Arr && a.a.size() >= 2) p.pts.push_back({(float)a.a[0].n, (float)a.a[1].n});
             p.width = (float)e.num("width", 6); p.soft = (float)e.num("soft", 0.35); p.tile = (float)e.num("tile", 6);
-            p.tile_ln = e.boolean("tile_link", true); p.tile_w = (float)e.num("tile_w", p.tile);
+            p.tile_ln = e.boolean("tile_link", true); p.tile_w = (float)e.num("tile_w", p.tile); mv_load(e, "tex_move", p.mv);
             p.tex = e.str("tex", ""); p.surface = e.boolean("surface", true);
             path_tidy(p);
             if (p.pts.size() >= 2 && !p.tex.empty()) n.ground_paths.push_back(p);
@@ -1379,6 +1552,15 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 for (auto& kv : rt->o) if (kv.second.kind == Json::Str && kv.second.s.find(':') != std::string::npos && !kv.first.empty()) q.retex[kv.first] = kv.second.s;
             if (const Json* a = o.get("retex_size"); a && a->kind == Json::Arr && a->a.size() >= 2)
                 for (int i = 0; i < 2; i++) q.rt_sz[i] = std::clamp((float)a->a[i].n, 0.05f, 20.0f);
+            if (const Json* rp = o.get("repeat"); rp && rp->kind == Json::Obj) {
+                q.rep_on = true; q.rep_n = std::clamp((int)rp->num("n", 1), 1, 200); q.rep_dir = std::clamp((int)rp->num("dir", 2), 0, 3);
+                q.rep_gap = (float)rp->num("gap", 0); q.rep_bend = std::clamp((float)rp->num("bend", 0), -90.0f, 90.0f);
+                if (const Json* of = rp->get("off"); of && of->kind == Json::Arr && of->a.size() >= 2) for (int i = 0; i < 2; i++) q.rep_off[i] = (float)of->a[i].n;
+                if (const Json* st = rp->get("step"); st && st->kind == Json::Arr && st->a.size() >= 3) for (int i = 0; i < 3; i++) q.rep_step[i] = (float)st->a[i].n;
+            }
+            mv_load(o, "tex_move", q.st_mv); mv_load(o, "retex_move", q.rt_mv);
+            if (const Json* a = o.get("size3"); a && a->kind == Json::Arr && a->a.size() >= 3)
+                for (int i = 0; i < 3; i++) q.s3[i] = std::clamp((float)a->a[i].n, 0.05f, 20.0f);
             q.rt_ln = o.boolean("retex_link", true);
             q.hw = (float)o.num("w", 24); q.hd = (float)o.num("d", 16); q.roof = (float)o.num("roof", 7); q.floors = (int)o.num("floors", 3);
             q.wall_tex = (int)o.num("wall_tex", 0); q.roof_tex = (int)o.num("roof_tex", 0); q.window_tex = (int)o.num("window_tex", 0);
@@ -1399,6 +1581,14 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 q.pl = std::clamp((float)o.num("length", 4), 0.5f, 400.0f); q.stile = std::clamp((float)o.num("tile", 8), 0.5f, 200.0f);
                 q.stile_ln = o.boolean("tile_link", true); q.stile_v = q.stile_ln ? q.stile : std::clamp((float)o.num("tile_v", q.stile), 0.5f, 200.0f);
                 q.stex = o.str("texture", ""); q.ssurf = o.str("surface", ""); q.solid = o.boolean("solid", true);
+                if (const Json* ft = o.get("face_tex"); ft && ft->kind == Json::Obj)
+                    for (auto& kv : ft->o) if (kv.second.kind == Json::Str && !kv.second.s.empty()) q.sface[atoi(kv.first.c_str())] = kv.second.s;
+                if (const Json* fm = o.get("face_move"); fm && fm->kind == Json::Obj)
+                    for (auto& kv : fm->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 3)
+                        q.sfmv[atoi(kv.first.c_str())] = {(float)kv.second.a[0].n, (float)kv.second.a[1].n, (float)kv.second.a[2].n};
+                if (const Json* fs = o.get("face_tile"); fs && fs->kind == Json::Obj)
+                    for (auto& kv : fs->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 2)
+                        q.sftile[atoi(kv.first.c_str())] = {std::clamp((float)kv.second.a[0].n, 0.5f, 200.0f), std::clamp((float)kv.second.a[1].n, 0.5f, 200.0f)};
                 if (const Json* a = o.get("color"); a && a->kind == Json::Arr) for (size_t i = 0; i < 3 && i < a->a.size(); i++) q.scol[i] = std::clamp((int)a->a[i].n, 0, 255);
             }
             if (q.type == "piece") {
@@ -1410,6 +1600,14 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 if (kd == PIECE_LOOP) q.pl = q.ph;
                 q.pstyle = o.str("style", ""); if (q.pstyle == "plain") q.pstyle.clear();
                 q.rigid = o.boolean("rigid", false);
+                if (const Json* ft = o.get("face_tex"); ft && ft->kind == Json::Obj)
+                    for (auto& kv : ft->o) if (kv.second.kind == Json::Str && !kv.second.s.empty()) q.sface[atoi(kv.first.c_str())] = kv.second.s;
+                if (const Json* fm = o.get("face_move"); fm && fm->kind == Json::Obj)
+                    for (auto& kv : fm->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 3)
+                        q.sfmv[atoi(kv.first.c_str())] = {(float)kv.second.a[0].n, (float)kv.second.a[1].n, (float)kv.second.a[2].n};
+                if (const Json* fs = o.get("face_tile"); fs && fs->kind == Json::Obj)
+                    for (auto& kv : fs->o) if (kv.second.kind == Json::Arr && kv.second.a.size() >= 2)
+                        q.sftile[atoi(kv.first.c_str())] = {std::clamp((float)kv.second.a[0].n, 0.05f, 20.0f), std::clamp((float)kv.second.a[1].n, 0.05f, 20.0f)};
                 q.phide.clear();
                 if (const Json* a = o.get("hide"); a && a->kind == Json::Arr)
                     for (int p = 0; p < PIECE_PART_N; p++)
@@ -1440,7 +1638,7 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 }
             }
             if (q.type != "mover") q.mid = (int)o.num("id", -1);
-            q.layer = o.str("layer", "");
+            q.layer = o.str("layer", ""); q.link = std::max(0, (int)o.num("link", 0));
             if (q.type == "sign") {
                 q.text = o.str("text", "Sign"); q.font = o.str("font", "bold"); q.cmode = o.str("collide", "none");
                 q.sgw = std::clamp((float)o.num("width", 24), 0.5f, 400.0f); q.sgh = std::clamp((float)o.num("height", 8), 0.5f, 400.0f);
@@ -1465,6 +1663,7 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 if (const Json* op = o.get("opens"); op && op->kind == Json::Arr) for (const Json& v : op->a) q.opens.push_back((int)v.n);
                 q.otime = (float)o.num("time", 5); q.aw = (float)o.num("aw", LEVER_AW); q.ad = (float)o.num("ad", LEVER_AD);
             }
+            q.fx_off = o.str("start", "") == "off"; q.fx_every = std::max(0.0f, (float)o.num("every", 0));
             q.area = o.str("start", "") == "enter"; q.variants = o.boolean("variants", true); q.variant_random = o.str("variant_order", "") == "random";
             if (const Json* ar = o.get("area"); ar && ar->kind == Json::Obj) {
                 q.tx = (float)ar->num("x", q.x); q.tz = (float)ar->num("z", q.z); q.aw = (float)ar->num("w", 20); q.ad = (float)ar->num("d", 20);
@@ -1503,13 +1702,13 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 if (const Json* ol = h.get("outline"); ol && ol->kind == Json::Arr)
                     for (const Json& p : ol->a) if (p.kind == Json::Arr && p.a.size() == 2) q.outline.push_back({(float)p.a[0].n, (float)p.a[1].n});
                 if (q.shape == 2 && q.outline.size() < 3) q.shape = 0;
-                q.wall_tex = h.str("wall_tex", ""); size2("wall_size", q.wall_sz);
+                q.wall_tex = h.str("wall_tex", ""); size2("wall_size", q.wall_sz); mv_load(h, "wall_move", q.wall_mv);
                 q.bottom = h.boolean("bottom", false); q.bottom_depth = (float)h.num("bottom_depth", q.depth);
-                q.bottom_tex = h.str("bottom_tex", ""); size2("bottom_size", q.bottom_sz);
+                q.bottom_tex = h.str("bottom_tex", ""); size2("bottom_size", q.bottom_sz); mv_load(h, "bottom_move", q.bottom_mv);
                 q.fog = h.boolean("fog", false); q.fog_dark = (float)h.num("fog_dark", 0.85); q.fog_from = (float)h.num("fog_from", 2);
                 q.wall_ln = h.boolean("wall_size_link", false); q.bottom_ln = h.boolean("bottom_size_link", false);
                 pit_sync(q);
-            } else { q.tex = h.str("tex", ""); size2("tex_size", q.tex_sz); q.tex_ln = h.boolean("tex_size_link", false); }
+            } else { q.tex = h.str("tex", ""); size2("tex_size", q.tex_sz); q.tex_ln = h.boolean("tex_size_link", false); mv_load(h, "tex_move", q.tex_mv); }
         }
     if (const Json* zs = j.get("zones"); zs && zs->kind == Json::Arr)
         for (const Json& e : zs->a) {
@@ -1518,15 +1717,21 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
             z.x = (float)e.num("x", 0); z.y = (float)e.num("y", 4); z.z = (float)e.num("z", 0);
             z.w = (float)e.num("w", 20); z.d = (float)e.num("d", 20); z.yaw = (float)e.num("yaw", 0);
             z.depth = (float)e.num("depth", z.kind == 0 ? 10 : z.kind == 2 ? 3 : 1); z.round = e.str("shape", "box") == "round";
+            if (e.str("shape", "") == "custom")
+                if (const Json* ol = e.get("outline"); ol && ol->kind == Json::Arr) {
+                    for (const Json& p : ol->a) if (p.kind == Json::Arr && p.a.size() >= 2) z.outline.push_back({(float)p.a[0].n, (float)p.a[1].n});
+                    z.custom = z.outline.size() >= 3;
+                }
             z.deep = e.boolean("deep", false) && z.kind == 2; z.look = e.str("look", "");
             z.fill = e.boolean("fill", false) && z.kind == 2;
+            z.dig = e.boolean("dig", false);
             {   static const char* SHOW[4] = {"none", "water", "lava", "custom"};
                 const std::string act = e.str("act", ""), show = e.str("show", "");
-                if (act == "respawn" || act == "water") {
-                    z.act = act == "water"; z.show = z.act ? 1 : 0;
+                if (act == "respawn" || act == "water" || act == "none") {
+                    z.act = act == "none" ? 2 : act == "water"; z.show = z.act ? 1 : 0;
                     for (int q = 0; q < 4; q++) if (show == SHOW[q]) z.show = q;
                 } else { z.act = z.kind == 2; z.show = z.kind == 0 ? 0 : z.kind == 1 ? 2 : 1; }
-                z.tex = e.str("tex", ""); z.speed = (float)e.num("speed", 1); z.tex_ln = e.boolean("tex_size_link", false);
+                z.tex = e.str("tex", ""); z.speed = (float)e.num("speed", 1); z.tex_ln = e.boolean("tex_size_link", false); mv_load(e, "tex_move", z.tex_mv);
                 if (const Json* s = e.get("tex_size"); s && s->kind == Json::Arr && s->a.size() == 2) { z.tex_sz[0] = std::max(0.05f, (float)s->a[0].n); z.tex_sz[1] = std::max(0.05f, (float)s->a[1].n); }
                 const bool deep = z.deep, fill = z.fill; zone_sync(z);
                 if (z.kind == 2) { z.deep = deep || (e.boolean("deep", false)); z.fill = fill || e.boolean("fill", false); }
@@ -1556,6 +1761,8 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
         if (const Json* a = ge->get("free"); a && a->kind == Json::Arr)
             for (const Json& e : a->a)
                 if (e.kind == Json::Arr && e.a.size() >= 2 && n.ground_edits.cells.count({(int)e.a[0].n, (int)e.a[1].n})) n.ground_edits.free.insert({(int)e.a[0].n, (int)e.a[1].n});
+        if (const Json* a = ge->get("unshape"); a && a->kind == Json::Arr)
+            for (const Json& e : a->a) if (e.kind == Json::Arr && e.a.size() >= 2) n.ground_edits.unshape.insert({(int)e.a[0].n, (int)e.a[1].n});
         if (const Json* a = ge->get("coarse"); a && a->kind == Json::Arr)
             for (const Json& e : a->a)
                 if (e.kind == Json::Arr && e.a.size() >= 3 && ((int)e.a[2].n == 2 || (int)e.a[2].n == 4)) n.ground_edits.coarse[{(int)e.a[0].n, (int)e.a[1].n}] = (int)e.a[2].n;
@@ -1645,12 +1852,48 @@ static inline std::vector<V3> resample_open(std::vector<V3> poly, float step) {
     }
     return out;
 }
+// a road's curve through its points (trackroads.road_curve): the usual Catmull-Rom, or where a point has its own
+// direction ("tan") or time ("dur"), Hermite pieces with each point's speed (its own, else (next - previous) / (the
+// times either side)) - the same curve when none has them
+static inline bool road_hermite(const std::vector<Pt>& P) { for (const Pt& p : P) if (p.tan_on || p.dur != 1.0f) return true; return false; }
+static inline float road_dur(const std::vector<Pt>& P, bool closed, int i) {
+    const int m = (int)P.size();
+    i = closed ? ((i % m) + m) % m : std::clamp(i, 0, std::max(0, m - 2));
+    return std::max(0.01f, P[i].dur);
+}
+static inline V3 road_vel(const std::vector<Pt>& P, bool closed, int k, bool own = true) {
+    const int m = (int)P.size();
+    if (own && P[k].tan_on) return P[k].tan;
+    V3 a, b; float h;
+    if (closed) { a = P[((k - 1) % m + m) % m]; b = P[(k + 1) % m]; h = road_dur(P, true, k - 1) + road_dur(P, true, k); }
+    else { a = P[std::max(0, k - 1)]; b = P[std::min(m - 1, k + 1)];
+           h = k == 0 ? 2 * road_dur(P, false, 0) : k == m - 1 ? 2 * road_dur(P, false, m - 2) : road_dur(P, false, k - 1) + road_dur(P, false, k); }
+    return V3{(b.x - a.x) / h, (b.y - a.y) / h, (b.z - a.z) / h};
+}
+// piece i (point i to the next) at t in 0..1; *d: its change per t
+static inline V3 road_seg(const std::vector<Pt>& P, bool closed, int i, float t, V3* d = nullptr) {
+    const int m = (int)P.size(), j = (i + 1) % m;
+    const float h = road_dur(P, closed, i), t2 = t * t, t3 = t2 * t;
+    const V3 v0 = road_vel(P, closed, i), v1 = road_vel(P, closed, j);
+    const float a = 2 * t3 - 3 * t2 + 1, b = (t3 - 2 * t2 + t) * h, c = -2 * t3 + 3 * t2, e = (t3 - t2) * h;
+    if (d) { const float da = 6 * t2 - 6 * t, db = (3 * t2 - 4 * t + 1) * h, dc = -6 * t2 + 6 * t, de = (3 * t2 - 2 * t) * h;
+             *d = V3{da * P[i].x + db * v0.x + dc * P[j].x + de * v1.x, da * P[i].y + db * v0.y + dc * P[j].y + de * v1.y, da * P[i].z + db * v0.z + dc * P[j].z + de * v1.z}; }
+    return V3{a * P[i].x + b * v0.x + c * P[j].x + e * v1.x, a * P[i].y + b * v0.y + c * P[j].y + e * v1.y, a * P[i].z + b * v0.z + c * P[j].z + e * v1.z};
+}
+static inline std::vector<V3> road_curve(const std::vector<Pt>& P, bool closed, int n = 24) {
+    if (P.size() < 2 || !road_hermite(P)) return catmull(std::vector<V3>(P.begin(), P.end()), closed, n);
+    std::vector<V3> out;
+    const int m = (int)P.size(), segs = closed ? m : m - 1;
+    for (int i = 0; i < segs; i++) for (int k = 0; k < n; k++) out.push_back(road_seg(P, closed, i, (float)k / n));
+    if (!closed) out.push_back(P.back());
+    return out;
+}
 static inline std::vector<V3> centre_line(const Road& r, float* len = nullptr) {
     if (len) *len = 0;
     std::vector<V3> P(r.pts.begin(), r.pts.end());
     if (P.size() < 2) return P;
-    if (r.closed && P.size() >= 3) return resample_closed(catmull(P, true), 6.0f, len);
-    std::vector<V3> c = resample_open(catmull(P, false), 6.0f);
+    if (r.closed && P.size() >= 3) return resample_closed(road_curve(r.pts, true), 6.0f, len);
+    std::vector<V3> c = resample_open(road_curve(r.pts, false), 6.0f);
     if (len) for (size_t i = 1; i < c.size(); i++) *len += dist_xz(c[i - 1], c[i]);
     return c;
 }
@@ -1684,15 +1927,47 @@ static const float LAVA_ABOVE = 1.5f, LAVA_BELOW = 10.0f;        // lava's respa
 static const float DEEP_BELOW = 5.0f, DEEP_SPAN = 12.0f;         // deep water: respawn this far under the surface
 static const float FILL_SPAN = 30.0f;                            // a deep water level's respawn box: this tall (trackroads)
 static const float KART_UP = 3.0f, ZONE_MARGIN = 5.0f;           // a kart's height over its road; the line's extra room
-struct ZoneG { float cx, cz, ux, uz, vx, vz, w, d; bool round; }; // a zone's frame: across (u), along (v)
+struct ZoneG { float cx, cz, ux, uz, vx, vz, w, d; bool round; const std::vector<std::array<float, 2>>* poly = nullptr; }; // a zone's frame: across (u), along (v); poly: a custom one's corners
 static inline ZoneG zone_frame(const Zone& z) {
     const float a = z.yaw * 0.01745329f;
-    return ZoneG{z.x, z.z, cosf(a), -sinf(a), sinf(a), cosf(a), std::clamp(z.w, ZONE_MIN, ZONE_MAX), std::clamp(z.d, ZONE_MIN, ZONE_MAX), z.round};
+    ZoneG g{z.x, z.z, cosf(a), -sinf(a), sinf(a), cosf(a), std::clamp(z.w, ZONE_MIN, ZONE_MAX), std::clamp(z.d, ZONE_MIN, ZONE_MAX), z.round && !zone_custom(z)};
+    if (zone_custom(z)) g.poly = &z.outline;
+    return g;
+}
+// its corners (u, v) counter-clockwise: a custom one's, a box's 4, an ellipse's n (trackroads.Zone.outline)
+static inline std::vector<std::array<float, 2>> zone_local_outline(const Zone& z, int n = 48) {
+    std::vector<std::array<float, 2>> out;
+    const float w = std::clamp(z.w, ZONE_MIN, ZONE_MAX), d = std::clamp(z.d, ZONE_MIN, ZONE_MAX);
+    if (zone_custom(z)) {
+        out = z.outline;
+        float ar = 0; for (size_t i = 0; i < out.size(); i++) { auto& p = out[i]; auto& q = out[(i + 1) % out.size()]; ar += p[0] * q[1] - q[0] * p[1]; }
+        if (ar < 0) std::reverse(out.begin(), out.end());
+    } else if (z.round) for (int q = 0; q < n; q++) out.push_back({w * cosf(6.2831853f * q / n), d * sinf(6.2831853f * q / n)});
+    else out = {{-w, -d}, {w, -d}, {w, d}, {-w, d}};
+    return out;
+}
+static inline void zone_fit(Zone& z) {                 // a custom one's w / d: its corners' reach across / along
+    if (!zone_custom(z)) return;
+    float w = 0, d = 0; for (auto& p : z.outline) { w = std::max(w, std::fabs(p[0])); d = std::max(d, std::fabs(p[1])); }
+    z.w = std::clamp(w, ZONE_MIN, ZONE_MAX); z.d = std::clamp(d, ZONE_MIN, ZONE_MAX);
 }
 static inline bool zone_inside(const ZoneG& g, float x, float z, float m = 0) {
     const float dx = x - g.cx, dz = z - g.cz, u = dx * g.ux + dz * g.uz, v = dx * g.vx + dz * g.vz;
+    if (g.poly) {                                      // (trackroads.Zone.inside: m > 0 within m of it, m < 0 that far in)
+        const bool in = poly_inside(*g.poly, u, v);
+        if (m > 0) return in || poly_dist(*g.poly, u, v) < m;
+        if (m < 0) return in && poly_dist(*g.poly, u, v) > -m;
+        return in;
+    }
     if (g.round) { const float a = u / (g.w + m), b = v / (g.d + m); return a * a + b * b <= 1.0f; }
     return std::fabs(u) <= g.w + m && std::fabs(v) <= g.d + m;
+}
+// how far (x, z) lies inside its edge (0 on it or outside; an ellipse: along its smaller half size; trackroads Zone.edge_in)
+static inline float zone_edge_in(const ZoneG& g, float x, float z) {
+    const float dx = x - g.cx, dz = z - g.cz, u = dx * g.ux + dz * g.uz, v = dx * g.vx + dz * g.vz;
+    if (g.poly) return poly_inside(*g.poly, u, v) ? poly_dist(*g.poly, u, v) : 0.0f;
+    if (g.round) return std::max(0.0f, (1.0f - std::hypot(u / g.w, v / g.d)) * std::min(g.w, g.d));
+    return std::max(0.0f, std::min(g.w - std::fabs(u), g.d - std::fabs(v)));
 }
 static inline V3 zone_world(const ZoneG& g, float u, float v, float y) { return V3{g.cx + u * g.ux + v * g.vx, y, g.cz + u * g.uz + v * g.vz}; }
 static inline bool zone_lethal(const Zone& z) { return z.kind == 0 || z.kind == 1 || (z.kind == 2 && z.deep); }
@@ -2058,7 +2333,7 @@ static inline Net build_net(const Track& t) {
         a.rd.assign(a.n, {a.road, a.road}); a.vg.assign(a.n, {a.verge, a.verge}); a.rise.assign(a.n, {1, 1}); a.raised.assign(a.n, 0);
         {   // jumps (trackroads.Road: control_samples, gaps, a ramp's lip)
             std::vector<V3> P(src.pts.begin(), src.pts.end());
-            std::vector<V3> dense = catmull(P, a.closed);
+            std::vector<V3> dense = road_curve(src.pts, a.closed);
             std::vector<float> cum{0};
             for (size_t i = 1; i < dense.size(); i++) cum.push_back(cum.back() + dist_xz(dense[i], dense[i - 1]));
             float total = cum.back() + (a.closed ? dist_xz(dense.back(), dense[0]) : 0);

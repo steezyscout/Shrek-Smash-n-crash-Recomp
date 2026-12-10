@@ -62,7 +62,7 @@ LIBS = ['-lwinmm', '-lpsapi', '-lgdi32', '-lws2_32', '-lcabinet', '-limm32', '-l
 SCRIPTS = [(os.path.join(HERE, 'patcher', 'patch.py'), 'patch.py'), (os.path.join(HERE, 'import_game.py'), 'import_game.py'),
            (os.path.join(HERE, 'packbuild.py'), 'packbuild.py'), (os.path.join(HERE, 'portui.py'), 'portui.py'),
            (os.path.join(HERE, 'class_fields.py'), 'class_fields.py'), (os.path.join(HERE, 'uiart.py'), 'uiart.py')] + \
-          [(os.path.join(DEV, m + '.py'), m + '.py') for m in ('gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex')] + \
+          [(os.path.join(DEV, m + '.py'), m + '.py') for m in ('gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex', 'diskmemo')] + \
           [(os.path.join(HERE, 'hudicons.py'), 'hudicons.py')] + \
           [(os.path.join(DEV, m + '.py'), m + '.py') for m in ('giantgingy_assets', 'trackmenu', 'mongoicon', 'mongoskin', 'trm2gltf',
                                                                'trmclips', 'rwgeom')]   # drop-in track / character packs (level editor W-1;

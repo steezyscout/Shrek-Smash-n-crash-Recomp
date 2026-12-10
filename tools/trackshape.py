@@ -45,6 +45,29 @@ def settings(o):
     s['roll'] = float(o.get('roll', 0.0) or 0.0)
     s['pitch'] = float(o.get('pitch', 0.0) or 0.0)       # (tipped forward after: about the line across, the editor's Rotation)
     s['solid'] = o.get('solid', True) is not False
+    s['tex_move'] = __import__('trackworld').mv_of(o.get('tex_move'))
+    s['faces'] = {}          # (faces with a texture of their own, "face_tex": {"<face>": "<level>:<name>"}; polys' order)
+    ft = o.get('face_tex')
+    if isinstance(ft, dict):
+        for k, v in ft.items():
+            try:
+                k = int(k)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(v, str) and ':' in v:
+                s['faces'][k] = v
+    s['face_move'], s['face_tile'] = {}, {}   # (a face's own Move / Turn and size in place of the shape's: "face_move"
+    for key, n in (('face_move', 3), ('face_tile', 2)):   #  {"<face>": [u, v, deg]}, "face_tile" {"<face>": [w, l]}; 2026-12-10)
+        d = o.get(key)
+        if not isinstance(d, dict):
+            continue
+        for k, v in d.items():
+            try:
+                k, v = int(k), [float(x) for x in v][:n]
+            except (TypeError, ValueError):
+                continue
+            if len(v) == n:
+                s[key][k] = __import__('trackworld').mv_of(v) if n == 3 else tuple(min(200.0, max(0.5, x)) for x in v)
     s['surface'] = str(o.get('surface') or '')
     return s
 
@@ -56,7 +79,7 @@ def polys(s):
     x0, x1, z0, z1 = -W / 2, W / 2, -L / 2, L / 2
     out = []
 
-    def side(pts):           # a face standing up: u along it (from its first point), v down from its top
+    def side(pts, T=T, TV=TV):   # a face standing up: u along it (from its first point), v down from its top
         n = len(pts)
         top = max(p[1] for p in pts)
         a = pts[0]
@@ -65,7 +88,7 @@ def polys(s):
         ln = math.hypot(dx, dz) or 1.0
         return [((((p[0] - a[0]) * dx + (p[2] - a[2]) * dz) / ln) / T, (top - p[1]) / TV) for p in pts[:n]]
 
-    def flat(pts):           # a face lying down: u along x, v along z
+    def flat(pts, T=T, TV=TV):   # a face lying down: u along x, v along z
         return [(p[0] / T, -p[2] / TV) for p in pts]
     k = s['kind']
     if k in ('box', 'wedge'):
@@ -117,9 +140,15 @@ def polys(s):
                     pts = [a, b, c, d]
                 out.append((pts[::-1], None))
     res = []
-    for pts, uv in out:
+    fmv, ftl = s.get('face_move') or {}, s.get('face_tile') or {}
+    for i, (pts, uv) in enumerate(out):
         n = newell(pts)
-        res.append((pts, uv or (flat(pts) if abs(n[1]) > 0.7 else side(pts))))
+        t = ftl.get(i, (T, TV))
+        uv = uv or (flat(pts, *t) if abs(n[1]) > 0.7 else side(pts, *t))
+        mv = fmv[i] if i in fmv else s.get('tex_move')
+        if mv:                   # (moved / turned: the editor's texture Move / Turn, trackworld.uv_move)
+            uv = [__import__('trackworld').uv_move(t, mv) for t in uv]
+        res.append((pts, uv))
     return res
 
 
@@ -175,8 +204,8 @@ def model(o):
     P, N = placer(o, s)
     m = PK.Model('shape')
     cols = []
-    for pts, uv in polys(s):
+    for i, (pts, uv) in enumerate(polys(s)):
         wp = [P(p) for p in pts]
-        m.poly(s['texture'], wp, uv, ao=[1.0] * len(wp))
+        m.poly(s['faces'].get(i, s['texture']), wp, uv, ao=[1.0] * len(wp))
         cols.append((wp[::-1], N(newell(pts))))
     return m, cols, s

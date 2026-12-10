@@ -59,6 +59,7 @@ def decode_cmpr(data, w, h):
 def build(game):
     """the art file's bytes from a game (get(path) -> bytes)"""
     import rwtex
+    import diskmemo
     st = game.get('gcn/textures/structure/structure.tex')
     tex = {n: (at, ln) for n, at, ln in rwtex.textures(st)}
     items = []
@@ -70,7 +71,8 @@ def build(game):
         w, h = struct.unpack_from('>HH', ch, 24 + 92)
         if ch[24 + 98] != 14:
             raise ValueError('%s: not CMPR' % name)
-        items.append((name, 1, w, h, decode_cmpr(ch[132:132 + w * h // 2], w, h)))
+        cm = ch[132:132 + w * h // 2]
+        items.append((name, 1, w, h, diskmemo.memo('uiart.cmpr', [w, h, cm], lambda cm=cm, w=w, h=h: decode_cmpr(cm, w, h))))
     for s in SPRITES:
         b = game.get('gcn/seap/%s.bin' % s)
         items.append((s, 2, 0, 0, b))

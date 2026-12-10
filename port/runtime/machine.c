@@ -345,6 +345,7 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x8004E12C) { bool respawn_copy_hook(CPUState*); return respawn_copy_hook(c); }
     if (a == 0x80085F78) { bool surfaces_drag_hook(CPUState*); return surfaces_drag_hook(c); }   /* a kart's drag: packs' Custom surfaces (surfaces.c) */
     if (a == 0x800856E4) { bool surfaces_engine_hook(CPUState*); return surfaces_engine_hook(c); }   /* a kart's engine: (surfaces.c) */
+    if (a == 0x80149AA4) { void packsizes_bones(CPUState*); packsizes_bones(c); return false; }   /* a model's world bones about to be made: packs' sizes (packsizes.c) */
     if (a == 0x8018B440) { bool respawn_locate_hook(CPUState*); return respawn_locate_hook(c); }   /* the racing-line lookup: a NaN position respawns instead of hanging (respawn.c) */   /* the respawn record's update: packs' surfaces that do not update it (respawn.c) */
     if (a == 0x8016CC00) { bool aigate_plan(CPUState*); return aigate_plan(c); }   /* an AI racer starts a route plan: its rolls at the racing line's splits (aigate.c) */
     if (a == 0x8018BDA4) { bool aigate_search(CPUState*); return aigate_search(c); }   /* a route search's step: racing-line splits (aigate.c) */
@@ -353,7 +354,8 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x8016B224 || a == 0x8016D0DC) { bool aigate_loose_restore(CPUState*); return aigate_loose_restore(c); }   /* (done: the line put back) */
     if (a == 0x80099F38 || a == 0x80099F88) { bool logiclog_hook(CPUState*, u32); logiclog_hook(c, a); bool aigate_anim(CPUState*, bool); return aigate_anim(c, a == 0x80099F38); }   /* a world animation resumes: packs' gates (aigate.c) */
     if (a == 0x8002C09C || a == 0x80099EFC || a == 0x800100D4 || a == 0x800100F4 || a == 0x8005B94C || a == 0x8005B9B4 || a == 0x8005B688 ||
-        a == 0x8015E5C8 || a == 0x8015E5E8 || a == 0x80166B10 || a == 0x80166B4C || a == 0x80166B90 || a == 0x801689CC || a == 0x80168A80 || a == 0x8004497C) {
+        a == 0x8015E5C8 || a == 0x8015E5E8 || a == 0x80166B10 || a == 0x80166B4C || a == 0x80166B90 || a == 0x801689CC || a == 0x80168A80 || a == 0x8004497C ||
+        a == 0x8003E008 || a == 0x8003E0AC) {
         bool logiclog_hook(CPUState*, u32); return logiclog_hook(c, a);   /* level logic inputs: SNC_LOGICLOG (logiclog.c) */
     }
     if (a == 0x8015DDCC) { bool netmgr_server_event(CPUState*); return netmgr_server_event(c); }   /* a server-only entity event (netmgr.c) */

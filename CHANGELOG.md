@@ -3,6 +3,140 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
+## 1.3.0 – 2026-12-10
+
+Game (`ShrekSnC_Patcher`):
+
+- **Fixed:**
+  - Turned and custom-shaped respawn zones respawn only inside their outline.
+  - The Swamp loop (and other whole stock pieces) are solid from the outside too.
+  - The giant frog's Size works in the game (it stayed its stock size), and its eyes and its tongue's hit box grow
+    and shrink with it (they stayed stock size). Creatures' bones follow their Size, so a troll's weapon hit box
+    grows with it too.
+- Test tracks: the game skips rebuilding a test track's pack when it came out the same, and builds it more than
+  twice as fast when it did not; the 3-2-1 countdown can be skipped (the editor's Test).
+- **Online:** everyone needs 1.3.0 (1.2.0 games can't join 1.3.0 games). Make your game again with the new patcher;
+  `memcard_a.raw` and `settings.txt` can be copied from the old game folder.
+
+Track editor (`ShrekSnC_Track_Editor`, still work in progress):
+
+- **Added:**
+  - Gates, trapdoors, drawbridges and levers can use other textures (Textures list).
+  - The giant frog has a Size setting.
+  - Water and lava: "Dig the ground under it" option.
+  - Water, lava and respawn zones can have a custom shape, drawn and edited like a pit's.
+  - Water and lava show their texture in the editor, with a "Preview flow" switch to see it move.
+  - Width / length / chain for swapped textures on gates, trapdoors, drawbridges, levers, breakables and scenery.
+  - Gates, trapdoors, drawbridges and levers show their game model in the editor.
+  - The rotation rings turn with the object, and grouped objects turn together.
+- **Changed:**
+  - Water and lava no longer change the ground unless "Dig the ground under it" is on. When it is, the ground no longer dips
+    around their edge.
+  - Ramps, kickers, bumps and table-tops no longer stretch down to a road far below them.
+  - Loops can be raised off the ground.
+  - Boost pads no longer have the "Works from any direction" option (they always work from any direction).
+  - Ground under a road is no longer hidden (it was in the way when making ground under roads and when stitching).
+  - Selection boxes turn with the object.
+- **Fixed:**
+  - Exported tracks no longer contain collision triangles with no area. Driving over one could break a kart's
+    position and respawn it.
+  - Ground under a bridge or overpass can be raised and lowered.
+  - Loops and ramps with their own textures, and themed ramps, are easier to click: their drawn shape is picked,
+    not a box round it.
+  - Split points follow the racing line when it is moved.
+  - Gates, trapdoors and drawbridges can be clicked on their model.
+  - A point added between two road points no longer moves the road.
+  - Checkpoint and finish trigger boxes stay visible with "Road outlines" off.
+  - Ground that a terrain shape brings can be removed, stitched and unstitched like placed ground.
+  - Ground brushes can be made much smaller (down to 0.25), to move single ground points.
+  - Water and lava zones keep their own flow speed, in the editor's preview and in the game, even when they share a texture.
+  - The Ground tool's Area rectangle lies square to the camera.
+  - Ctrl+drag starts a selection box even when an object is under the mouse.
+  - Undo and redo keep the picked object.
+  - Basic shapes have handles on their sides and top: drag them to change the width, length and height.
+  - Hold Ctrl while dragging a slider to move it slower.
+  - The move arrows turn with the object.
+  - Particle effects (Triggers tool > Effects): 48 of the game's own effects - fire, steam, smoke, mud geysers, water spray,
+    sparkles, fireworks and more. They start when the race loads, only by rule cards, or again every few seconds,
+    and can be turned, tipped or turned over to aim them.
+  - Faster Test: with nothing changed (also after restarting the editor, or after only moving the camera or picking
+    another test character) it goes straight into the game; the export itself is about 40% faster; and when the
+    track comes out the same, the game skips rebuilding its pack (track-only packs also build it twice as fast).
+  - Test starts sooner still: the editor builds the test in the background a second after your last change, so
+    pressing Test usually opens the game at once; the 3-2-1 countdown is skipped; and the game builds a test track's
+    pack more than twice as fast. Right-click the Test button to turn "Build ahead while editing" or "Skip the
+    countdown" off.
+  - Particle effects that use a track's own texture (fire, torch flames, lava blobs, mud geysers, gold sparkles,
+    fireworks) now show: their textures are copied into the track.
+  - Changing a particle effect keeps its other settings.
+  - Moving and turning pits, zones and triggers is smooth (the roads are no longer rebuilt while dragging).
+  - Pits and zones have the same Rotation field as objects (turn steps, Q / E, Turn 90).
+  - The blue selection box fits tipped and turned-over objects.
+  - Size handles get smaller when the object is far away, and never cover its "+" move dot.
+  - Dragging a Rotation value no longer jumps to an old value.
+  - Position and Rotation fields have small arrows to step a value (hold for more; Shift: a tenth).
+  - The arrow keys move the picked object (or group, pit, zone) 0.1 along the ground as seen from the camera; Shift: 1.
+  - The texture picker is a window of its own: move it, make it bigger, and set the texture size; nothing is cut off.
+  - Whole game-model pieces and themed ramps, kickers, bumps, table-tops, bridges, shacks and houses can be tipped and
+    turned over (rotate rings and the three Rotation values), in the game too.
+  - Ramps, kickers, houses, bridges, text signs and pictures have resize handles; other objects with a Size grow and
+    shrink in proportion from theirs. Hold Shift on a game model's handle to stretch it one way only (in the game too).
+  - "Repeat it" for any object: copies in a row (fences, walls ...), shown as you change them. Drag a side handle to add
+    or take away copies that way; set the count, the way and the gap in the panel.
+  - Textures can be moved and turned (Move / Turn under each texture size): roads, edges, walls, ground textures,
+    paths, shapes, pits, spin patches, zones and swapped game-model textures.
+  - "Pick a face in the view": click one face of a shape to give it a texture of its own, or a part of a game model or
+    themed piece to jump to its texture.
+  - Shapes have "Whole shape" and "One face" buttons above their texture. In One face, click faces of the shape: each
+    one's texture, texture size and Move / Turn are its own, so turning one face's texture leaves the others alone.
+  - The arrow keys move the picked object along one axis at a time (the one nearest the way you press).
+  - Changing the size of a tipped or turned-over shape no longer moves it up; it grows from its base, and its arrows sit
+    at its drawn box.
+  - "Split the road here" on a road point: the road ends there with no ramp, and the points after it become a road of their own (a loop opens there).
+  - Respawn zones that are not seen show their top and bottom in the editor.
+  - The giant frog no longer shows a second model inside it in the editor.
+  - The giant frog is drawn at its real in-game size (it was 2.5 times too big in the editor).
+  - Clicking above a turned or tipped object no longer picks it: picking uses its drawn faces. Objects stay pickable
+    when the camera is very close to them.
+  - Click anywhere inside a hazard or zone to pick it (the smallest one when they overlap; a hazard inside another can
+    be picked).
+  - The move arrows keep the same size on screen at any distance.
+  - Groups show the picked object's move arrows and rotate rings: they move and turn together. "Link them" in the
+    group panel links objects into one piece: a click on any of them picks them all.
+  - A tipped shape's size handles are all there (its middle dot sits at its middle), and holding Shift on a game
+    model's handle stretches it one way again.
+  - Plain ramps, kickers, table-tops and bumps have "Whole piece" and "One face": their top, each side and their end
+    can have a texture, size and Move / Turn of their own. Their side textures are no longer slanted.
+  - "Copy its look" / "Paste the look" carry one face's texture, size and Move / Turn to another face.
+  - The picked face is outlined only (no yellow fill).
+  - "Repeat it" has a Curve (each copy turned more than the one before: fences round a bend) and a Start shift (across
+    and up) to line copies up.
+  - Zones: "What it does" is now "Effect", with a "Nothing" choice (only its look); "Draw the shape" is now "Draw".
+  - Ctrl+V with the mouse on nothing pastes in front of the camera, not far away.
+  - Building ahead while editing is off by default (right-click Test to turn it on).
+  - The side panels' edges no longer draw over pop-ups and pickers.
+  - Zones and hazards: in the Hazards tool a click inside one picks it, not an object over or under it; from the object
+    tools, a click on one where no object is picks it. The picked one has x / y / z move arrows and a turn ring, and a
+    click on its middle dot no longer moves it (it moves once dragged). Only its middle dot drags it around; a click
+    elsewhere inside it just picks it.
+  - Hold Alt (as well as Ctrl) while dragging a slider to move it slower.
+  - The Game models list shows each model as the 3D view draws it, with its textures (they were flat-coloured
+    triangles). The pictures are drawn a few at a time as the list shows them and kept in the cache's thumbs_gl folder.
+  - "Automatic item rows" (the item boxes the game build adds along the race route, not shown in the editor) moved
+    from the Game models list to the Hazards tool, under Laps, and is now off by default, also for older tracks.
+  - A new object (placed or pasted) is the picked one, also on tracks with repeated objects (the one picked before
+    stayed picked).
+  - Texture and surface settings renamed: "Texture", "Full model" / "Pick face", "Texture size", "Reset faces",
+    "Color tint", "Surface" (each surface with its top speed in %; "Stone" is the default).
+  - Zones' and hazards' middle dots show in the Game models and Triggers tools too; clicking one picks it there (even
+    over an object) and opens the Hazards tool on it.
+  - The "?" button in the top bar lists every key and mouse control (camera, picking and moving, editing, ground
+    brushes, drawing outlines).
+  - Roads passing near and above another road no longer get a grey wall down from their edge (the deck under raised
+    parts is gone, in the game too).
+- **Removed:**
+  - "Copies along the road" (Repeat it with its Curve does rows now).
+
 ## 1.2.0 – 2026-12-09
 
 Game (`ShrekSnC_Patcher`):

@@ -295,6 +295,7 @@ int main(int argc, char** argv) {
     }
     { void settings_init(void); settings_init(); }    /* settings.txt (player runs) -> SNC_VI_HZ / SNC_WIDE / ... */
     { void mods_prepare(void); mods_prepare(); }      /* mods/ folder -> SNC_PACKS (builds the overlay if needed) */
+    if (getenv("SNC_PACKPREP")) return 0;             /* (the level editor's build-ahead: only the overlay made, no game) */
 #ifdef SNC_PLAYER
     { void toolhost_load(void); toolhost_load(); }    /* the SnC tool, when dropped into mods/ (toolhost.c) */
 #endif

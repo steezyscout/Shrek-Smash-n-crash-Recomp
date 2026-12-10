@@ -34,6 +34,7 @@ MIN_HALF = 1.0       # in a bend tighter than the road, the road's inside half n
 BEND_TAPER = 0.4     # ... and the narrowing changes by at most this much per unit along the road (an even inside edge)
 CUT_SLOPE = 1.2      # the ground under a raised part of the road rises from a road beneath at most this steeply
 DECK = 3.0           # a raised part's deck: this thick under the road, its sides 0.3 out from the walls
+DECKS_ON = False     # (decks made at all: off since 2026-12-10, the user did not want them)
 EASE = 0.12          # a road joining another at a different height eases to it at most this steeply (over 30 or more)
 STEP = 6.0           # centre-line samples every STEP units (testtrack's resample)
 FREE_PAD = 1e6       # a race route that follows the ground (Road.free): this far from every spot for the ground's
@@ -62,6 +63,10 @@ BANK_TURN = 3        # the turn's way at a point: from the samples this many eit
 BANK_FADE = 30.0     # the start grid stays flat (GRID_BACK .. GRID_AHEAD), the bank easing in over this beyond it
 KICK, KICK_LEN = 2.0, 4  # a ramp jump's lip: this much higher at the edge, over this many samples (~9 degrees there)
 ZONE_MIN, ZONE_MAX = 2.0, 600.0  # a zone's half width / half length
+ZONE_SHORE = 5.0    # the ground under a zone is dug down to its bed from this far inside its edge; nearer the edge less,
+                    # at the edge to the surface (user 2026-12-09: "if you add a water hazard inside ground, it deepens
+                    # the ground around it": the ground squares across the edge sloped from the bed up, under the water
+                    # line outside it); the editor's ground.h the same
 ZONE_DEPTH = {'respawn': 10.0, 'water': 3.0, 'lava': 0.0}   # default depth (respawn: the box's height under its top)
 LAVA_ABOVE, LAVA_BELOW = 1.5, 10.0   # lava's respawn box: from this far over its surface (a kart driving on a road
                      # level with the lava is caught) to this far under it
@@ -94,6 +99,48 @@ def catmull_open(P, n=24):
             out.append(tuple(0.5 * (2 * b + (-a + c) * t + (2 * a - 5 * b + 4 * c - d) * t2 + (-a + 3 * b - 3 * c + d) * t3)
                              for a, b, c, d in zip(p0, p1, p2, p3)))
     out.append(tuple(P[-1]))
+    return out
+
+
+def road_curve(spec_points, pts, closed, TT):
+    """A road's curve through its points (24 steps a piece): the usual Catmull-Rom (testtrack.catmull / catmull_open),
+    or where a point has its own direction ("tan": its speed) or time to the next point ("dur", 1 as usual; the editor
+    sets them on a point added between two others so the road stays where it was, user 2026-12-09), Hermite pieces
+    with each point's speed (its own, else (next - previous) / (the times either side)): the same curve without them."""
+    tans = [sp.get('tan') if isinstance(sp.get('tan'), (list, tuple)) and len(sp.get('tan')) >= 3 else None for sp in spec_points]
+    durs = []
+    for sp in spec_points:
+        try:
+            durs.append(max(0.01, min(100.0, float(sp.get('dur', 1.0)))))
+        except (TypeError, ValueError):
+            durs.append(1.0)
+    if len(pts) < 2 or (all(t is None for t in tans) and all(d == 1.0 for d in durs)):
+        return TT.catmull(pts) if closed else catmull_open(pts)
+    m = len(pts)
+
+    def dur(i):
+        return durs[i % m] if closed else durs[max(0, min(m - 2, i))]
+
+    def vel(k):
+        if tans[k] is not None:
+            return tuple(float(v) for v in tans[k][:3])
+        if closed:
+            a, b, h = pts[(k - 1) % m], pts[(k + 1) % m], dur(k - 1) + dur(k)
+        else:
+            a, b = pts[max(0, k - 1)], pts[min(m - 1, k + 1)]
+            h = 2 * dur(0) if k == 0 else 2 * dur(m - 2) if k == m - 1 else dur(k - 1) + dur(k)
+        return tuple((y - x) / h for x, y in zip(a, b))
+    out = []
+    for i in range(m if closed else m - 1):
+        j = (i + 1) % m
+        h, v0, v1 = dur(i), vel(i), vel(j)
+        for k in range(24):
+            t = k / 24
+            t2, t3 = t * t, t * t * t
+            a, b, c, e = 2 * t3 - 3 * t2 + 1, (t3 - 2 * t2 + t) * h, -2 * t3 + 3 * t2, (t3 - t2) * h
+            out.append(tuple(a * pts[i][q] + b * v0[q] + c * pts[j][q] + e * v1[q] for q in range(3)))
+    if not closed:
+        out.append(tuple(pts[-1]))
     return out
 
 
@@ -214,10 +261,11 @@ class Road:
         self.win = max(0.0, min(float(spec.get('wall_in', 0.0) or 0.0), self.verge - WALL_IN_KEEP))
         self.closed = bool(spec.get('closed', False)) and len(pts) >= 3
         self.ai = str(spec.get('ai', 'sometimes'))       # a branch: how often the AI takes it (AI_ODDS; RE-E7)
+        self._spts = spec['points']                       # (road_curve: the points' own directions / times)
         if self.closed:
-            c, self.length = TT.resample(TT.catmull(pts), STEP)
+            c, self.length = TT.resample(road_curve(self._spts, pts, True, TT), STEP)
         else:
-            c, self.length = resample_open(catmull_open(pts), STEP)
+            c, self.length = resample_open(road_curve(self._spts, pts, False, TT), STEP)
         self.c = [list(p) for p in c]
         self.n = len(self.c)
         self.segs = self.n if self.closed else self.n - 1
@@ -351,7 +399,7 @@ class Road:
         """The sample of each control point: its share of the way along the Catmull-Rom curve (control point k is
         the curve's point 24 k) gives the sample (the resampling is even along the way), then the nearest of the
         samples around it."""
-        dense = TT.catmull(pts) if self.closed else catmull_open(pts)
+        dense = road_curve(self._spts, pts, self.closed, TT)
         cum = [0.0]
         for i in range(1, len(dense)):
             cum.append(cum[-1] + math.dist((dense[i][0], dense[i][2]), (dense[i - 1][0], dense[i - 1][2])))
@@ -481,6 +529,7 @@ class Hazard:
             self.r = PS.reach(self.x, self.z, self.pts)      # (its reach: the checks and the racing line round it)
         self.spin_tex = str(spec.get('tex') or '') if self.kind == 'spin' else ''
         self.spin_size = PS._size(spec.get('tex_size') or (1, 1))
+        self.spin_move = __import__('trackworld').mv_of(spec.get('tex_move')) if self.kind == 'spin' else None   # (moved / turned: uv_move)
         self.id = int(spec['id']) if 'id' in spec else -1   # (levers, breakables, timers name a spin patch in "opens"; links name either)
         self.off = False             # a spin patch a lever or a breakable turns on: off, and not striped, until then (trackbuild)
 
@@ -505,12 +554,18 @@ class Zone:
         # stock texture's own). Kinds as before: water acts as water; respawn shown as nothing is the invisible box,
         # shown as anything a surface that respawns racers who touch it (as lava))
         act, show = spec.get('act'), spec.get('show')
+        self.inert = act == 'none'   # ("act" none: nothing happens there, only its look; 2026-12-10)
+        if self.inert:
+            if show not in ('water', 'lava', 'custom') or (show == 'custom' and ':' not in str(spec.get('tex') or '')):
+                show = 'water' if show == 'water' else 'lava' if show == 'lava' else 'water'
+            kind = 'water' if show == 'water' else 'lava'
+            act = 'water' if kind == 'water' else 'respawn'
         if act in ('respawn', 'water'):
             if show not in ('none', 'water', 'lava', 'custom'):
                 show = 'water' if act == 'water' else 'none'
             if show == 'custom' and ':' not in str(spec.get('tex') or ''):
                 show = 'water' if act == 'water' else 'lava'
-            kind = 'water' if act == 'water' else 'respawn' if show == 'none' else 'lava'
+            kind = ('water' if show == 'water' else 'lava') if self.inert else 'water' if act == 'water' else 'respawn' if show == 'none' else 'lava'
         self.kind = kind if kind in ('respawn', 'lava', 'water') else 'respawn'
         self.show = show if act in ('respawn', 'water') else {'respawn': 'none', 'lava': 'lava', 'water': 'water'}[self.kind]
         self.tex = str(spec.get('tex') or '')
@@ -519,6 +574,7 @@ class Zone:
             self.tex_size = (max(0.05, float(ts[0])), max(0.05, float(ts[1])))
         except (TypeError, ValueError, IndexError):
             self.tex_size = (1.0, 1.0)
+        self.tex_move = __import__('trackworld').mv_of(spec.get('tex_move'))   # (its texture moved / turned: uv_move)
         try:
             self.speed = max(0.0, min(20.0, float(spec.get('speed', 1.0))))
         except (TypeError, ValueError):
@@ -528,9 +584,29 @@ class Zone:
         self.d = max(ZONE_MIN, min(ZONE_MAX, float(spec.get('d', 20.0))))
         self.yaw = float(spec.get('yaw', 0.0))
         self.round = spec.get('shape') == 'round'
+        # a shape of its own (shape "custom", "outline" [[u, v], ...] its corners across / along its middle, before the
+        # turn, as a custom pit's; user 2026-12-09: "Allow shaping of water/lava zone the same way as pits"): w / d
+        # its corners' reach
+        self.poly = None
+        if spec.get('shape') == 'custom':
+            import pitshape as PS
+            try:
+                pts = [(float(p[0]), float(p[1])) for p in spec.get('outline') or ()]
+            except (TypeError, ValueError, IndexError):
+                pts = []
+            if len(pts) >= 3:
+                if PS.area2(pts) < 0:
+                    pts.reverse()
+                self.poly = pts
+                self.w = max(ZONE_MIN, min(ZONE_MAX, max(abs(u) for u, _ in pts)))
+                self.d = max(ZONE_MIN, min(ZONE_MAX, max(abs(v) for _, v in pts)))
         self.depth = max(0.5, float(spec.get('depth', ZONE_DEPTH[self.kind] or 1.0)))
-        self.deep = bool(spec.get('deep', False)) and self.kind == 'water'
-        self.fill = bool(spec.get('fill', False)) and self.kind == 'water'
+        self.deep = bool(spec.get('deep', False)) and self.kind == 'water' and not self.inert
+        self.fill = bool(spec.get('fill', False)) and self.kind == 'water' and not self.inert
+        # "dig": the ground under it dug down to its bed (ground_cut; a shore at its edge, ZONE_SHORE). Off: the ground
+        # stays as it is (user 2026-12-09: "Make the water, lava hazards to not change the ground at all. You can add
+        # that as an option")
+        self.dig = bool(spec.get('dig', False)) and self.kind != 'respawn' and not self.fill
         self.fill_depth = None       # (a water level: how far its deepest ground lies under it; trackbuild.fill_surface)
         self.look = spec.get('look') or ''
         a = math.radians(self.yaw)
@@ -544,18 +620,38 @@ class Zone:
     def world(self, u, v):
         return self.x + u * self.U[0] + v * self.V[0], self.z + u * self.U[1] + v * self.V[1]
 
+    def edge_in(self, x, z):
+        """How far (x, z) lies inside its edge (0 on it or outside; an ellipse: along its smaller half size)."""
+        u, v = self.local(x, z)
+        if self.poly:
+            import pitshape as PS
+            return PS.dist(self.poly, u, v) if PS.inside(self.poly, u, v) else 0.0
+        if self.round:
+            return max(0.0, (1.0 - math.hypot(u / self.w, v / self.d)) * min(self.w, self.d))
+        return max(0.0, min(self.w - abs(u), self.d - abs(v)))
+
     def inside(self, x, z, margin=0.0):
         u, v = self.local(x, z)
+        if self.poly:                                   # (margin > 0: within it of the edge; < 0: that far in)
+            import pitshape as PS
+            ins = PS.inside(self.poly, u, v)
+            if margin > 0:
+                return ins or PS.dist(self.poly, u, v) < margin
+            if margin < 0:
+                return ins and PS.dist(self.poly, u, v) > -margin
+            return ins
         if self.round:
             return (u / (self.w + margin)) ** 2 + (v / (self.d + margin)) ** 2 <= 1.0
         return abs(u) <= self.w + margin and abs(v) <= self.d + margin
 
     @property
     def lethal(self):
-        return self.kind in ('respawn', 'lava') or self.deep
+        return not self.inert and (self.kind in ('respawn', 'lava') or self.deep)
 
     def span(self):
-        """(bottom, top) of its respawn box, or None (shallow water)."""
+        """(bottom, top) of its respawn box, or None (shallow water, a zone that does nothing)."""
+        if self.inert:
+            return None
         if self.kind == 'respawn':
             return self.y - self.depth, self.y
         if self.kind == 'lava':
@@ -578,7 +674,25 @@ class Zone:
 
     def boxes(self):
         """Boxes [(cx, cz, half u, half v)] (in its own axes) covering it: the box itself, or strips across an ellipse
-        (each as wide as the ellipse at the strip's middle)."""
+        (each as wide as the ellipse at the strip's middle; a custom one: as wide as each span across it there)."""
+        if self.poly:
+            v0s, v1s = min(v for _, v in self.poly), max(v for _, v in self.poly)
+            n = max(3, min(15, int((v1s - v0s) / 10.0) | 1))
+            out = []
+            for k in range(n):
+                v0, v1 = v0s + (v1s - v0s) * k / n, v0s + (v1s - v0s) * (k + 1) / n
+                vm = (v0 + v1) / 2
+                us = []
+                for i in range(len(self.poly)):
+                    (au, av), (bu, bv) = self.poly[i], self.poly[i - 1]
+                    if (av > vm) != (bv > vm):
+                        us.append(au + (vm - av) * (bu - au) / (bv - av))
+                us.sort()
+                for a, b in zip(us[0::2], us[1::2]):
+                    if b - a > 1.0:
+                        cx, cz = self.world((a + b) / 2, vm)
+                        out.append((cx, cz, (b - a) / 2, (v1 - v0) / 2))
+            return out
         if not self.round:
             return [(self.x, self.z, self.w, self.d)]
         n = max(3, min(15, int(self.d / 5.0) | 1))
@@ -592,15 +706,67 @@ class Zone:
                 out.append((cx, cz, hu, (v1 - v0) / 2))
         return out
 
+    def world_boxes(self, step=3.0, most=80):
+        """Boxes [(cx, cz, half x, half z)] square to the world, inside its edge (strips along world z, each only as
+        wide as the zone is all along the strip): a respawn zone's triggers that need no turned box (user 2026-12-10:
+        "it can still respawn me even when I'm clearly not close enough" - a turned zone's turned strips, each as wide as
+        the zone at its middle line)."""
+        P = self.outline(48)
+        z0, z1 = min(p[1] for p in P), max(p[1] for p in P)
+        n = max(1, min(most, int(math.ceil((z1 - z0) / step))))
+
+        def spans(zz):
+            xs = []
+            for i in range(len(P)):
+                (ax, az), (bx, bz) = P[i], P[i - 1]
+                if (az > zz) != (bz > zz):
+                    xs.append(ax + (zz - az) * (bx - ax) / (bz - az))
+            xs.sort()
+            return list(zip(xs[0::2], xs[1::2]))
+        out = []
+        for k in range(n):
+            a, b = z0 + (z1 - z0) * k / n, z0 + (z1 - z0) * (k + 1) / n
+            S = [spans(a + (b - a) * 1e-3), spans((a + b) / 2), spans(b - (b - a) * 1e-3)]
+            if len(S[0]) == len(S[1]) == len(S[2]):
+                ss = [(max(s[i][0] for s in S), min(s[i][1] for s in S)) for i in range(len(S[1]))]
+            else:                                    # (a corner inside the strip: its middle line, a little in)
+                ss = [(l + 0.5, r - 0.5) for l, r in S[1]]
+            for l, r in ss:
+                if r - l > 0.5:
+                    out.append(((l + r) / 2, (a + b) / 2, (r - l) / 2, (b - a) / 2))
+        return out
+
     def outline(self, n=48):
         """Its edge [(x, z)], counter-clockwise in (u, v)."""
+        if self.poly:
+            return [self.world(u, v) for u, v in self.poly]
         if self.round:
             return [self.world(self.w * math.cos(2 * math.pi * k / n), self.d * math.sin(2 * math.pi * k / n)) for k in range(n)]
         return [self.world(u, v) for u, v in ((-self.w, -self.d), (self.w, -self.d), (self.w, self.d), (-self.w, self.d))]
 
     def surface_quads(self, cell):
-        """Its surface as quads of (u, v) corners (a polar grid for round, cells for a box)."""
+        """Its surface as quads of (u, v) corners (a polar grid for round, cells for a box; a custom one: cells cut along
+        its outline, pitshape's way)."""
         out = []
+        if self.poly:
+            import pitshape as PS
+            parts = PS.convex_parts(self.poly)
+            u0s, u1s = min(u for u, _ in self.poly), max(u for u, _ in self.poly)
+            v0s, v1s = min(v for _, v in self.poly), max(v for _, v in self.poly)
+            nu, nv = max(1, min(60, int(math.ceil((u1s - u0s) / cell)))), max(1, min(60, int(math.ceil((v1s - v0s) / cell))))
+            for i in range(nu):
+                for j in range(nv):
+                    a0, a1 = u0s + (u1s - u0s) * i / nu, u0s + (u1s - u0s) * (i + 1) / nu
+                    b0, b1 = v0s + (v1s - v0s) * j / nv, v0s + (v1s - v0s) * (j + 1) / nv
+                    for pt in parts:
+                        pc = [(a0, b0, 0.0, 0.0), (a1, b0, 0.0, 0.0), (a1, b1, 0.0, 0.0), (a0, b1, 0.0, 0.0)]
+                        for e in range(len(pt)):
+                            pc = PS._clip(pc, pt[e], pt[(e + 1) % len(pt)], True)
+                            if len(pc) < 3:
+                                break
+                        if len(pc) >= 3 and abs(PS._area2_any(pc)) > 1e-4:
+                            out += [tuple((p[0], p[1]) for p in q) for q in PS.as_quads(pc)]
+            return out
         if self.round:
             segs = max(16, min(64, int(2 * math.pi * max(self.w, self.d) / cell)))
             rings = max(2, min(24, int(max(self.w, self.d) / cell)))
@@ -778,7 +944,8 @@ def loop_frame(o, ground):
     kind, W, L, H = piece_size(o)
     x, z = float(o.get('x', 0.0)), float(o.get('z', 0.0))
     yaw = math.radians(float(o.get('yaw', 0.0)))
-    return x, ground(x, z) + PIECE_LIFT, z, math.sin(yaw), math.cos(yaw), H / 2, W, W + LOOP_GAP
+    y = float(o['y']) if (o.get('rigid') and 'y' in o) else ground(x, z)   # (at its own height: it can be lifted - user
+    return x, y + PIECE_LIFT, z, math.sin(yaw), math.cos(yaw), H / 2, W, W + LOOP_GAP   # 2026-12-09, "Loop shape can't be lifted up in the air")
 
 
 def loop_quads(o, ground):
@@ -793,7 +960,7 @@ def loop_quads(o, ground):
     yaw = math.radians(float(o.get('yaw', 0.0)))
     fx, fz = math.sin(yaw), math.cos(yaw)
     rx, rz = fz, -fx
-    y0 = ground(x, z) + PIECE_LIFT
+    y0 = loop_frame(o, ground)[1]                         # (rigid: its own height)
     D = W + LOOP_GAP
 
     def P(th, w, up=0.0):
@@ -857,9 +1024,27 @@ def piece_profile(kind, t, H):
     return H * (1.0 - math.cos(2 * math.pi * t)) / 2      # bump
 
 
+PIECE_REACH = 4.0      # a piece's corners follow surfaces at most this far under its own height (its middle's): a lower
+                       # road under its end is not reached (user 2026-12-09: "ramps that go off the road stretch downwards
+                       # if there's a road below them. Disable the stretching of the ramps, kickers, bumps, table-tops")
+
+
+def piece_ground(o, ground):
+    """ground(x, z) for a piece: the surface there, or its own height (rigid: its y, else the surface under its middle)
+    where that lies more than PIECE_REACH lower."""
+    x, z = float(o.get('x', 0.0)), float(o.get('z', 0.0))
+    ref = float(o['y']) if (o.get('rigid') and 'y' in o) else ground(x, z)
+
+    def g(px, pz):
+        v = ground(px, pz)
+        return ref if v < ref - PIECE_REACH else v
+    return g
+
+
 def piece_quads(o, ground):
     """A "piece" object's quads: (top, sides, drop), each [(quad, uvs)] (uvs in world units), every quad facing out.
     ground(x, z) -> the surface height there."""
+    ground = piece_ground(o, ground)
     kind, W, L, H = piece_size(o)
     x, z = float(o.get('x', 0.0)), float(o.get('z', 0.0))
     yaw = math.radians(float(o.get('yaw', 0.0)))
@@ -886,6 +1071,9 @@ def piece_quads(o, ground):
         base.append(rb)
         top.append(rt)
     tops, sides, drop = [], [], []
+    ymax = max(p[1] for r in top for p in r)                  # (its sides' / end's v: down from its highest point, upright
+    #                                                           on the wall - was the next column's height, sheared; user
+    #                                                           2026-12-10: "Ramp side texture messed up")
     for i in range(ns):
         for j in range(nw):
             q = (top[i][j], top[i + 1][j], top[i + 1][j + 1], top[i][j + 1])
@@ -893,14 +1081,13 @@ def piece_quads(o, ground):
         for j, sg in ((0, -1.0), (nw, 1.0)):                  # the sides (down under the surface: no gap on a slope)
             a, b, c, d = base[i][j], base[i + 1][j], top[i + 1][j], top[i][j]
             q = ((a[0], a[1] - 0.5, a[2]), (b[0], b[1] - 0.5, b[2]), c, d)
-            ha, hb = c[1] - b[1] + 0.5, d[1] - a[1] + 0.5
             up = max(c[1] - b[1], d[1] - a[1]) - PIECE_LIFT
-            sides.append((_facing(q, ((S[i], ha), (S[i + 1], hb), (S[i + 1], 0.0), (S[i], 0.0)), (rx * sg, 0.0, rz * sg)), up))
+            sides.append((_facing(q, tuple((s_, ymax - p[1]) for s_, p in zip((S[i], S[i + 1], S[i + 1], S[i]), q)), (rx * sg, 0.0, rz * sg)), up))
     if kind in ('kicker', 'ramp'):                            # the drop at its end
         for j in range(nw):
             a, b, c, d = base[ns][j], base[ns][j + 1], top[ns][j + 1], top[ns][j]
             q = ((a[0], a[1] - 0.5, a[2]), (b[0], b[1] - 0.5, b[2]), c, d)
-            drop.append(_facing(q, ((Wk[j], H + 0.5), (Wk[j + 1], H + 0.5), (Wk[j + 1], 0.0), (Wk[j], 0.0)), (fx, 0.0, fz)))
+            drop.append(_facing(q, tuple((w_, ymax - p[1]) for w_, p in zip((Wk[j], Wk[j + 1], Wk[j + 1], Wk[j]), q)), (fx, 0.0, fz)))
     return tops, sides, drop
 
 
@@ -1188,9 +1375,14 @@ class Network:
                 ps = [r.outer[i][0], r.outer[i][1], r.outer[j][0], r.outer[j][1]]
                 x0, x1 = min(p[0] for p in ps), max(p[0] for p in ps)
                 z0, z1 = min(p[2] for p in ps), max(p[2] for p in ps)
+                # (its box round every point of its quads, 1 over: surface() skips it when the point is outside -
+                #  the same answers, fewer quad tests; 2026-12-09, faster exports)
+                qs = ps + [r.c[i], r.c[j], r.edge[i][0], r.edge[i][1], r.edge[j][0], r.edge[j][1]]
+                bx0, bx1 = min(p[0] for p in qs) - 1.0, max(p[0] for p in qs) + 1.0
+                bz0, bz1 = min(p[2] for p in qs) - 1.0, max(p[2] for p in qs) + 1.0
                 for gx in range(int(x0 // GRID), int(x1 // GRID) + 1):
                     for gz in range(int(z0 // GRID), int(z1 // GRID) + 1):
-                        self.sgrid.setdefault((gx, gz), []).append((r, i))
+                        self.sgrid.setdefault((gx, gz), []).append((r, i, bx0, bx1, bz0, bz1))
 
     def surface(self, x, z, eps=0.05):
         """[(road, segment, 'road' / 'verge', surface height)] of every footprint the point lies in."""
@@ -1198,7 +1390,9 @@ class Network:
         for rm in self.rooms:
             if rm.inside(x, z, eps):
                 out.append((rm, 0, 'road', rm.y))
-        for r, i in self.sgrid.get((int(x // GRID), int(z // GRID)), ()):
+        for r, i, bx0, bx1, bz0, bz1 in self.sgrid.get((int(x // GRID), int(z // GRID)), ()):
+            if x < bx0 or x > bx1 or z < bz0 or z > bz1:
+                continue
             j = r.seg_end(i)
             ci, cj = r.c[i], r.c[j]
             sx, sz = cj[0] - ci[0], cj[2] - ci[2]
@@ -1510,10 +1704,11 @@ class Network:
                 tl += [(b, b + 1, b + 2), (b, b + 2, b + 3)]
         y = zn.y + 0.05
         top = []
-        uu, uv2 = uv if isinstance(uv, tuple) else (uv, uv)
+        uu, uv2 = uv[:2] if isinstance(uv, tuple) else (uv, uv)
+        mvf = __import__('trackworld').uv_move
         for q in zn.surface_quads(10.0 if zn.kind == 'water' else 12.0):
             P = [zn.world(u, v) for u, v in q]
-            top.append(([(x, y, z) for x, z in P], [tuple(colour)] * 4, [(x / uu, z / uv2) for x, z in P]))
+            top.append(([(x, y, z) for x, z in P], [tuple(colour)] * 4, [mvf((x / uu, z / uv2), getattr(zn, 'tex_move', None)) for x, z in P]))
         add(tex, top)
         low = zn.y - (zn.depth if zn.kind == 'water' and not zn.deep else 8.0)
         edge = zn.outline(48)
@@ -1940,8 +2135,8 @@ class Network:
         the walls, wall top down to the deck's bottom) and the caps on the walls (visual only)."""
         if a.gap[i]:
             return []
-        if not a.raised[i]:
-            return self.roof(a, i)
+        if not a.raised[i] or not DECKS_ON:              # (no decks: user 2026-12-10, "Roads have an odd grey side wall
+            return self.roof(a, i)                       #  that goes down from the road's edge" - "Remove it")
         TT = self.TT
         j = a.seg_end(i)
         u0 = a.arc[i] / 20.0
@@ -2172,8 +2367,9 @@ class Network:
                 if hz.kind == 'pit' and floor < lim and math.hypot(x - hz.x, z - hz.z) < hz.r + 3.0 and _pit_near(hz, x, z, 3.0):
                     return (floor, True)
             for zn in self.zones:                             # under water / lava: below its surface (its bed)
-                if zn.kind != 'respawn' and not zn.fill and zn.inside(x, z):
+                if zn.kind != 'respawn' and not zn.fill and zn.dig and zn.inside(x, z):
                     v = zn.y - (zn.depth + 0.5 if zn.kind == 'water' and not zn.deep else 3.0 if zn.kind == 'lava' else DEEP_BELOW + 4.0)
+                    v = zn.y - (zn.y - v) * min(1.0, zn.edge_in(x, z) / ZONE_SHORE)   # (a shore: no dip outside the edge)
                     if v < lim:
                         lim, out = v, (v, True)
             if getattr(a0, 'is_room', False):

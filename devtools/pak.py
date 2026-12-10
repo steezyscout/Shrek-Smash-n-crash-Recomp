@@ -23,6 +23,8 @@ import struct
 import sys
 import zlib
 
+LEVEL = 9     # zlib level of what is put in (packbuild: 1 for the level editor's Test, SNC_PACKFAST)
+
 
 class Pak:
     def __init__(self, path):
@@ -69,7 +71,7 @@ class Pak:
         """Replace a file: the new data goes at the end of the pack; entry size and slot offset updated."""
         e, size, flag, slot = self.files[p]
         if compress:
-            data = b'!CMP' + struct.pack('<I', len(data)) + zlib.compress(data, 9)
+            data = b'!CMP' + struct.pack('<I', len(data)) + zlib.compress(data, LEVEL)
         self.f.seek(0, 2)
         end = self.f.tell()
         at = (end + 31) & ~31

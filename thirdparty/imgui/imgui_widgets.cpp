@@ -2982,6 +2982,8 @@ TYPE ImGui::ScaleValueFromRatioT(ImGuiDataType data_type, float t, TYPE v_min, T
 }
 
 // FIXME: Try to move more of the code into shared SliderBehavior()
+// (SnC editor, 2026-12-09: Ctrl held while dragging a slider moves it this much slower; 0 = off, the editor sets it)
+float GImGuiSliderCtrlSlow = 0.0f;
 template<typename TYPE, typename SIGNEDTYPE, typename FLOATTYPE>
 bool ImGui::SliderBehaviorT(const ImRect& bb, ImGuiID id, ImGuiDataType data_type, TYPE* v, const TYPE v_min, const TYPE v_max, const char* format, ImGuiSliderFlags flags, ImRect* out_grab_bb)
 {
@@ -3038,8 +3040,26 @@ bool ImGui::SliderBehaviorT(const ImRect& bb, ImGuiID id, ImGuiDataType data_typ
                     const bool clicked_around_grab = (mouse_abs_pos >= grab_pos - grab_sz * 0.5f - 1.0f) && (mouse_abs_pos <= grab_pos + grab_sz * 0.5f + 1.0f); // No harm being extra generous here.
                     g.SliderGrabClickOffset = (clicked_around_grab && is_floating_point) ? mouse_abs_pos - grab_pos : 0.0f;
                 }
-                if (slider_usable_sz > 0.0f)
-                    clicked_t = ImSaturate((mouse_abs_pos - g.SliderGrabClickOffset - slider_usable_pos_min) / slider_usable_sz);
+                static ImGuiID slow_id = 0; static float slow_t = 0.0f;   // (SnC: Ctrl slow drag - its own unrounded place)
+                if (GImGuiSliderCtrlSlow > 0.0f && (g.IO.KeyCtrl || g.IO.KeyAlt) && !g.ActiveIdIsJustActivated && slider_usable_sz > 0.0f)   // (SnC: Alt too, 2026-12-10)
+                {
+                    if (slow_id != id)
+                    {
+                        slow_id = id;
+                        slow_t = ScaleRatioFromValueT<TYPE, SIGNEDTYPE, FLOATTYPE>(data_type, *v, v_min, v_max, is_logarithmic, logarithmic_zero_epsilon, zero_deadzone_halfsize);
+                        if (axis == ImGuiAxis_Y)
+                            slow_t = 1.0f - slow_t;
+                    }
+                    slow_t = ImSaturate(slow_t + g.IO.MouseDelta[axis] * GImGuiSliderCtrlSlow / slider_usable_sz);
+                    clicked_t = slow_t;
+                    g.SliderGrabClickOffset = mouse_abs_pos - ImLerp(slider_usable_pos_min, slider_usable_pos_max, slow_t);   // (no jump when Ctrl is let go)
+                }
+                else
+                {
+                    slow_id = 0;
+                    if (slider_usable_sz > 0.0f)
+                        clicked_t = ImSaturate((mouse_abs_pos - g.SliderGrabClickOffset - slider_usable_pos_min) / slider_usable_sz);
+                }
                 if (axis == ImGuiAxis_Y)
                     clicked_t = 1.0f - clicked_t;
                 set_new_value = true;

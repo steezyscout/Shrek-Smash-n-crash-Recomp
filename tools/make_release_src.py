@@ -72,7 +72,7 @@ FILES = [
     # third-party sources (licences inside)
     ('snc_pc/thirdparty/imgui', 'thirdparty/imgui'),
 ] + [('shrek_collision_tools/devtools/%s.py' % m, 'devtools/%s.py' % m) for m in (
-    'gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex', 'giantgingy_assets', 'trackmenu', 'mongoicon',
+    'gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex', 'diskmemo', 'giantgingy_assets', 'trackmenu', 'mongoicon',
     'mongoskin', 'trm2gltf', 'trmclips', 'rwgeom') + EDITOR_DEVTOOLS]                     # the pack builder (the patcher ships them)
 
 DOLRECOMP = 'snc_pc/thirdparty/DolRecomp'                               # git checkout: tracked files + our changes

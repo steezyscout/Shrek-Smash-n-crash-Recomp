@@ -102,10 +102,82 @@ def _same_winding(a, b):
     return b in ((a[0], a[1], a[2]), (a[1], a[2], a[0]), (a[2], a[0], a[1]))
 
 
+_STRIPS = {}                     # (stripify's answers this run: geometry_chunk asks twice for each mesh)
+_KEPT = None                     # strips_keep: [file, {digest: strips} read from it, {digest: strips} asked for this run]
+
+
+def strips_keep(path):
+    """Keep stripify's answers in the file `path` between runs (2026-12-09, the level editor's Test, user: "speed up
+    the testing and loading the custom track from editor": 0.7 of an export's 6 s; most meshes of a track are the same
+    from one test to the next). An answer is found by the triangles' digest and the stripper's own code (a changed
+    _stripify asks nothing of old files), so a run with the file gives what a run without it gives. strips_save()
+    writes the file at the end: the answers this run asked for, the others dropped."""
+    global _KEPT
+    import json
+    have = {}
+    try:
+        with open(path, 'r') as f:
+            have = json.load(f)
+        if not isinstance(have, dict):
+            have = {}
+    except Exception:                                    # (no file yet, cut short, another version's)
+        have = {}
+    _KEPT = [path, have, {}]
+
+
+def strips_save():
+    import json
+    import os
+    if _KEPT is None or (_KEPT[2].keys() == _KEPT[1].keys()):
+        return
+    try:
+        os.makedirs(os.path.dirname(_KEPT[0]) or '.', exist_ok=True)
+        tmp = _KEPT[0] + '.tmp%d' % os.getpid()
+        with open(tmp, 'w') as f:
+            json.dump(_KEPT[2], f, separators=(',', ':'))
+        os.replace(tmp, _KEPT[0])
+    except OSError:
+        pass
+
+
+_CODE_SIG = None
+
+
+def _code_sig(c):
+    """A code object's bytes and constants, the same from run to run (a nested code object's repr has its address)."""
+    return b'|'.join([c.co_code] + [_code_sig(k) if hasattr(k, 'co_code') else repr(k).encode() for k in c.co_consts])
+
+
+def _strips_digest(tris):
+    import hashlib
+    global _CODE_SIG
+    if _CODE_SIG is None:
+        _CODE_SIG = hashlib.sha1(_code_sig(_stripify.__code__)).digest()
+    return hashlib.sha1(_CODE_SIG + repr(tris).encode()).hexdigest()
+
+
 def stripify(tris):
     """Greedy triangle strips with GX winding (strip triangle i = (v[i], v[i+1], v[i+2]) for even i,
     (v[i+1], v[i], v[i+2]) for odd i; trm2gltf.native_mesh reads them back that way). Returns vertex lists."""
     tris = [tuple(t) for t in tris]
+    key = tuple(tris)
+    if key in _STRIPS:
+        return [list(s) for s in _STRIPS[key]]
+    if len(_STRIPS) > 4000:
+        _STRIPS.clear()
+    dk = _strips_digest(tris) if _KEPT is not None else None
+    strips = _KEPT[1].get(dk) if dk else None
+    if strips is not None and not (isinstance(strips, list) and all(isinstance(s, list) for s in strips)):
+        strips = None                                    # (not a strips list: made anew)
+    if strips is None:
+        strips = _stripify(tris)
+    if dk:
+        _KEPT[2][dk] = strips
+    _STRIPS[key] = [list(s) for s in strips]
+    return [list(s) for s in strips]
+
+
+def _stripify(tris):
     by_edge = {}
     for k, (a, b, c) in enumerate(tris):
         for e in ((a, b), (b, c), (c, a)):
@@ -232,6 +304,83 @@ def retexture(d, names):
             out += c
         return out
     return walk(0, len(d))
+
+
+def scale_uvs(d, names, size):
+    """A chunk (an atomic or a geometry, bytes) with the UVs its materials of the textures `names` (any case) draw with
+    divided by size (w, l): those textures look that many times larger (SnC Track Editor: an object's own textures'
+    size, "retex_size", user 2026-12-09). Display list k draws material k (checked on the stock movers and lever); a
+    UV the other materials share is scaled too. Floats only (8-byte UVs); anything else is left as it is."""
+    low = {str(n).lower() for n in (names or ())}
+    su, sv = float(size[0]), float(size[1])
+    mv = tuple(float(x) for x in size[2:5]) if len(size) >= 5 and any(size[2:5]) else None   # (then turned + moved: uv_move)
+    if not low or (su == 1.0 and sv == 1.0 and not mv) or su <= 0 or sv <= 0:
+        return d
+    d = bytearray(d)
+
+    def mesh(pl, mats):
+        hs, ds = struct.unpack_from('<2I', d, pl + 4)
+        na, = struct.unpack_from('>I', d, pl + 20)
+        tabs = [struct.unpack_from('>IBBBB', d, pl + 24 + 8 * i) for i in range(na)]
+        nd = (hs - 12 - 8 * na) // 8
+        dls = [struct.unpack_from('>II', d, pl + 24 + 8 * na + 8 * i) for i in range(nd)]
+        base = pl + 12 + hs
+        if any(it not in (2, 3) for _, _, _, it, _ in tabs):
+            return
+        widths = [1 if it == 2 else 2 for _, _, _, it, _ in tabs]
+        k_uv = next((i for i, t in enumerate(tabs) if t[1] == 13), None)
+        if k_uv is None or tabs[k_uv][2] != 8:
+            return
+        used = set()
+        for m, (o, ln) in enumerate(dls):
+            if m >= len(mats) or (mats[m] or '').lower() not in low:
+                continue
+            p, e = base + o, base + o + ln
+            while p < e:
+                op = d[p]
+                if op in (0x90, 0x98, 0xA0) or (op & 0xF8) in (0x90, 0x98, 0xA0):
+                    n, = struct.unpack_from('>H', d, p + 1)
+                    p += 3
+                    for _ in range(n):
+                        q = p
+                        for i, w in enumerate(widths):
+                            if i == k_uv:
+                                used.add(d[q] if w == 1 else struct.unpack_from('>H', d, q)[0])
+                            q += w
+                        p = q
+                else:
+                    p += 1                                   # (0: padding)
+        starts = sorted([t[0] for t in tabs] + [o for o, _ in dls] + [ds])
+        o = tabs[k_uv][0]
+        end = min(v for v in starts if v > o)
+        for i in used:
+            a = base + o + 8 * i
+            if a + 8 <= base + end:
+                u, v = struct.unpack_from('>2f', d, a)
+                u, v = u / su, v / sv
+                if mv:
+                    r = math.radians(mv[2])
+                    u, v = math.cos(r) * u - math.sin(r) * v + mv[0], math.sin(r) * u + math.cos(r) * v + mv[1]
+                struct.pack_into('>2f', d, a, u, v)
+
+    def walk(a, e):
+        for t, at, s in X.rw_chunks(bytes(d), a, e):
+            if t == 0x0F:
+                mats = [texture_name(m) for m in materials_of(bytes(d[at:at + 12 + s]))]
+                for t2, x2, y2 in X.rw_chunks(bytes(d), at + 12, at + 12 + s):
+                    if t2 == 3:
+                        for t3, x3, y3 in X.rw_chunks(bytes(d), x2 + 12, x2 + 12 + y2):
+                            if t3 == 0x510:
+                                for t4, x4, y4 in X.rw_chunks(bytes(d), x3 + 12, x3 + 12 + y3):
+                                    if t4 == 1:
+                                        mesh(x4 + 12, mats)
+            elif t == 0x14:
+                walk(at + 12, at + 12 + s)
+    if struct.unpack_from('<I', d, 0)[0] == 0x0F:
+        walk(0, len(d))
+    else:
+        walk(12, len(d))
+    return bytes(d)
 
 
 def materials_of(atomic):

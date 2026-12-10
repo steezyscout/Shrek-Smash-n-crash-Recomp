@@ -317,12 +317,50 @@ def collision(fr, hs, extra=(), houses=(), drive=((), ())):
     plane = plane if _down(plane) else plane[::-1]
     w.polys.append((MAT_GRASS, [v(p) for p in plane]))
     w.src.append('w')                                     # (the catch plane: under a respawn box)
+    _drop_degenerate(w)
     w.extra = sum(len(ids) for _, ids in w.polys)
     w.raw_header = None
     w.set_bounds()
     w.grid_inv = (1.0 / 6.0, 1.0 / 6.0)
     w.build_cells('box')
     return w, y0
+
+
+def _drop_degenerate(w):
+    """Polygons with no area are left out of the collision, and a corner given twice is given once (a quad with two
+    corners on one point is a triangle). The game's own normal of such a polygon is 0 / 0: a kart touching it goes
+    NaN (user 2026-12-09: "on camera position 653 56 -110 on my track, playing as donkey, I respawn when I go over
+    that spot" - placed ground's triangle (652.69, 54.04, -109.25) twice + (650, 53.16, -105): a corner joined onto
+    the road's edge landed on its neighbour, both rounded to one vertex). Same test as the objects' slivers
+    (trackbuild): area normal under 1e-4, an edge under 0.01, or under 0.01 across."""
+    import math
+    keep_p, keep_s, dropped = [], [], 0
+    src = getattr(w, 'src', None)
+    for k, (mat, ids) in enumerate(w.polys):
+        q = [i for j, i in enumerate(ids) if i != ids[j - 1]] if len(ids) > 1 else list(ids)
+        ok = len(set(q)) >= 3
+        if ok:
+            vs = [w.verts[i] for i in q]
+            n = [0.0, 0.0, 0.0]
+            for j in range(len(vs)):
+                a, b = vs[j], vs[(j + 1) % len(vs)]
+                n[0] += (a[1] - b[1]) * (a[2] + b[2])
+                n[1] += (a[2] - b[2]) * (a[0] + b[0])
+                n[2] += (a[0] - b[0]) * (a[1] + b[1])
+            L = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2])
+            es = [math.dist(vs[j], vs[(j + 1) % len(vs)]) for j in range(len(vs))]
+            ok = not (L < 1e-4 or min(es) < 0.01 or L / max(es) < 0.01)
+        if ok:
+            keep_p.append((mat, q))
+            if src is not None and k < len(src):
+                keep_s.append(src[k])
+        else:
+            dropped += 1
+    if dropped:
+        w.polys = keep_p
+        if src is not None:
+            w.src = keep_s
+    w.degenerate_dropped = dropped
 
 
 def textures():
@@ -474,7 +512,8 @@ def level_model(stock, fr, extra=(), houses=(), world=None):
                               # world (stock Suburbs: visual vertices match the .wcol only with x negated;
                               # 2026-11-15 the unmirrored first build was drawn across x = 0 from its collision)
                               pos.append((-pp[0], pp[1], pp[2]))
-                              uv.append(tt if lu is None else (tt[0] * lu[m][0], tt[1] * lu[m][1]))
+                              uv.append(tt if lu is None else (tt[0] * lu[m][0], tt[1] * lu[m][1]) if len(lu[m]) < 5 else
+                                        __import__('trackworld').uv_move((tt[0] * lu[m][0], tt[1] * lu[m][1]), lu[m][2:5]))
                               col.append(cc)
                           for tri in ((0, 1, 2), (0, 2, 3)):
                               tris.append(tuple(base + j for j in tri))

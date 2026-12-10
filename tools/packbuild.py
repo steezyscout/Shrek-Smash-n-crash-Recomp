@@ -374,6 +374,11 @@ def main(a):
             online = False; i += 1
         else:
             folders.append(a[i]); i += 1
+    import diskmemo
+    diskmemo.DIR = os.path.join(out, 'memo')         # (the menu pages' decoded pictures: the same from run to run)
+    if os.environ.get('SNC_PACKFAST') == '1':        # (the level editor's Test: light compression - 0.9 s of level 9
+        import pak as _pak                           #  on a 17 MB test track; the game reads any level)
+        _pak.LEVEL = 1
     # no pack folders: the overlay still carries the port's own menus (tools/portui.py)
     chars = [f for f in folders if C.load(f)['kind'] == 'character']
     tracks = [f for f in folders if C.load(f)['kind'] == 'track']
@@ -397,7 +402,7 @@ def main(a):
     ext = ((disc_end - poff + 0x100000) + 0xFFFFF) & ~0xFFFFF        # past the disc end, 1 MB aligned
     vf = VFile(pak_file, pak_base, psize, ext)
     P = VPak(vf)
-    offsets = field_offsets(dol)
+    offsets = field_offsets(dol) if chars else {}    # (only characters need them: 1.7 s of reading main.dol)
     reg = ['# registry manifest from tools/packbuild.py (port/runtime/registry.c)']
     import portui
     portui.install(P, online=online)                 # Options > Video (the port's settings)
