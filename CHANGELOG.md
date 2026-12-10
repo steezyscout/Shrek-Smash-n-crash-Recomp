@@ -3,6 +3,17 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
+## 1.3.1 – 2026-12-10
+
+Track editor hot fix (`ShrekSnC_Track_Editor` only; the 1.3.0 patcher and games stay as they are, and online
+works with 1.3.0):
+
+- **Fixed:**
+  - Item boxes, potions, item rows, knights, trolls and the giant frog could only be picked by clicking right on
+    their middle (a box select worked).
+  - Linked objects (and Ctrl-picked groups) moved apart when dragged by the picked one's middle dot; the dot and the
+    arrows now move them all together. The orange group dot is gone.
+
 ## 1.3.0 – 2026-12-10
 
 Game (`ShrekSnC_Patcher`):

@@ -4995,9 +4995,10 @@ static bool obj_box(const Obj& o, V3 c[8]) {
     } else if (const Mesh* me = real_mesh(o)) {           // (Full Models: the game model as the 3D pass draws it - the item barrel
         from(me);                                         //  3 up, a row across; user 2026-12-04: it was picked by an unseen box under it)
         const bool fc = fixed_creature(o), pick = o.type == "item" || o.type == "potion" || o.type == "row";
-        const float k = fc ? (o.kind == "frog" ? 8.0f * o.scale : 1.0f) : o.scale;   // (the frog: its bones are 8 x its body's mesh;
-        m.m[0] = cs * k;                                  //  the game draws it by its bones, not its Transform's 20 - user 2026-12-10,
-                                                          //  "Frogs are the wrong size in the race than in the editor") m.m[2] = -sn * k; m.m[5] = k; m.m[8] = sn * k; m.m[10] = cs * k;
+        // (the frog: its bones are 8 x its body's mesh; the game draws it by its bones, not its Transform's 20 - user
+        //  2026-12-10, "Frogs are the wrong size in the race than in the editor")
+        const float k = fc ? (o.kind == "frog" ? 8.0f * o.scale : 1.0f) : o.scale;
+        m.m[0] = cs * k; m.m[2] = -sn * k; m.m[5] = k; m.m[8] = sn * k; m.m[10] = cs * k;
         m.m[13] += (pick ? 3 * o.scale : 0.0f) - (fc && o.kind == "frog" ? 5.0f * o.scale : 0.0f);
         if (o.type == "row") { const float w = (std::clamp(o.count, 2, 6) - 1) / 2.0f * o.spacing / std::max(0.01f, k); lo[0] -= w; hi[0] += w; }
     } else return false;
@@ -8556,16 +8557,6 @@ int main(int argc, char** argv) {
                 return;
             }
         }
-        if (g_multi.size() >= 2 && g_view.handles && obj_tool(tool)) {   // the group's middle dot: drags them all (user 2026-12-04
-            const V3 c = multi_centre(E.trk.objects, g_multi); ImVec2 cs;   //  "Can't move objects in group select")
-            if (to_screen(V3{c.x, c.y + 0.5f, c.z}, &cs) && hypotf(cs.x - mx, cs.y - my) < GIZ_MID) {
-                const int k0 = in_multi(E.obj) ? E.obj : g_multi[0]; const Obj& o = E.trk.objects[k0]; V3 g0;
-                g_grab_off[0] = g_grab_off[1] = 0;
-                if (ray_plane(mx, my, o.y, &g0) && hypotf(o.x - g0.x, o.z - g0.z) < 2000) { g_grab_off[0] = o.x - g0.x; g_grab_off[1] = o.z - g0.z; }
-                if (drag) { g_group_drag = true; g_group_k = k0; E.drag_before = track_to_json(E.trk); }
-                return;
-            }
-        }
         if (E.obj >= 0 && E.obj < (int)E.trk.objects.size() && (g_multi.size() < 2 || in_multi(E.obj)) && g_view.handles && obj_tool(tool) && view_shows(E.trk.objects[E.obj]) && !obj_locked(E.trk.objects[E.obj])) {
             const Obj& o = E.trk.objects[E.obj];
             const int h = giz_under(o, mx, my);              // an arrow (height, x, z: a drag along it) or the turn handle
@@ -8603,7 +8594,9 @@ int main(int argc, char** argv) {
             if (h == 5) {                                    // the middle dot: dragged freely along the ground (user 2026-12-04)
                 V3 g0; g_grab_off[0] = g_grab_off[1] = 0;
                 if (ray_plane(mx, my, o.y, &g0) && hypotf(o.x - g0.x, o.z - g0.z) < 400) { g_grab_off[0] = o.x - g0.x; g_grab_off[1] = o.z - g0.z; }
-                if (drag) { E.obj_drag = true; E.drag_before = track_to_json(E.trk); }
+                // (a group - linked, or Ctrl-picked: they all move with it, as with its arrows; user 2026-12-10, "when objects
+                //  are linked together, the XYZ arrow handles only move one of the linked objects")
+                if (drag) { E.obj_drag = true; E.drag_before = track_to_json(E.trk); grot_begin(o); }
                 g_dot_cycle = drag && hypotf(mx - g_last_click[0], my - g_last_click[1]) < 5;   // (let go without moving it: the next one under it)
                 g_last_click[0] = mx; g_last_click[1] = my;
                 return;
@@ -8647,7 +8640,7 @@ int main(int argc, char** argv) {
             const bool giz = g_view.handles && view_shows(o) && !obj_locked(o);
             if (giz && E.obj != best) g_status = "Picked. Drag the dot in its middle to move it, an arrow to move it one way.";
             E.obj = best;
-            if (drag && !giz) { E.obj_drag = true; E.drag_before = track_to_json(E.trk); }   // (no gizmo shown: as before)
+            if (drag && !giz) { E.obj_drag = true; E.drag_before = track_to_json(E.trk); grot_begin(o); }   // (no gizmo shown: as before)
             return;
         }
         E.obj = -1;                                         // (a click on nothing: nothing picked)
@@ -8696,7 +8689,7 @@ int main(int argc, char** argv) {
         }
         multi_set(v);
         if (!g_multi.empty() && !in_multi(E.obj)) E.obj = g_multi.back();
-        g_status = "Group: " + std::to_string(g_multi.size()) + ". Drag the dot in its middle (or one of them) to move them.";
+        g_status = "Group: " + std::to_string(g_multi.size()) + ". Drag one of them, or the picked one's arrows or middle dot, to move them.";
     };
     auto focus_on = [&](const V3& c, float r) {
         float f[3]; cam.fwd(f);
@@ -8807,6 +8800,7 @@ int main(int argc, char** argv) {
                 if (obj_box(o, c8)) { m = V3{0, 0, 0}; for (auto& q : c8) { m.x += q.x / 8; m.y += q.y / 8; m.z += q.z / 8; } }
                 if (g_gizdrag_from == 1) { const float a = obj_face(o) * 0.01745329f, r = giz_radius(o); m = V3{o.x + sinf(a) * r, o.y + 0.5f, o.z + cosf(a) * r}; }
                 if (g_gizdrag_from >= 6 && g_gizdrag_from <= 9) { V3 c; float R; if (giz_roll(o, &c, &R)) m = ring_pt(c, R, g_gizdrag_from, 0.7853982f); }   // (--gizdragring: 45 degrees round)
+                if (g_gizdrag_from == 5) { const V3 f = giz_foot(o); m = V3{f.x, f.y + 0.5f, f.z}; }   // (--gizdragring k,5,..: its middle dot)
                 if (g_gizdrag_from == 3 || g_gizdrag_from == 4) { float wx, wz; giz_way(o, g_gizdrag_from, &wx, &wz); const float L = giz_arm(giz_radius(o)) * 0.7f; m = V3{o.x + wx * L, o.y + 0.5f, o.z + wz * L}; }   // (--gizdragring k,3|4,..: the x / z arrow)
                 if (to_screen(m, &sp)) { g_gizdrag_arg[2] += sp.x - vp_x; g_gizdrag_arg[3] += sp.y - vp_y; g_gizdrag_arg[0] = sp.x - vp_x; g_gizdrag_arg[1] = sp.y - vp_y; }
                 fprintf(stderr, "gizdragobj: object %d (%s) on screen %.0f, %.0f%c", g_gizdrag_obj, o.type.c_str(), g_gizdrag_arg[0], g_gizdrag_arg[1], 10);
@@ -9238,7 +9232,7 @@ int main(int argc, char** argv) {
                     if (E.target_drag && o.type == "launch" && g_land_drag > 0 && g_land_drag <= (int)o.lands.size()) {
                         auto& L = o.lands[g_land_drag - 1]; L[0] = grid_snap(g.x); L[2] = grid_snap(g.z); L[1] = obj_height(L[0], L[2]); }
                     else if (E.target_drag) { o.tx = grid_snap(g.x); o.tz = grid_snap(g.z); o.ty = obj_height(o.tx, o.tz); }
-                    else obj_drag_to(E.obj, g.x + g_grab_off[0], g.z + g_grab_off[1]);
+                    else { obj_drag_to(E.obj, g.x + g_grab_off[0], g.z + g_grab_off[1]); gmove_apply(o); }   // (a group: the others follow)
                     E.geo_dirty = true; E.dirty = true;
                 }
             }
@@ -13220,21 +13214,6 @@ int main(int argc, char** argv) {
                     dl->AddCircleFilled(cm, cr + 1.5f, IM_COL32(15, 20, 25, 200));
                     dl->AddCircleFilled(cm, cr, hot ? IM_COL32(255, 230, 90, 255) : IM_COL32(235, 240, 245, 235));
                     const float k = cr * 0.55f; const ImU32 kc = IM_COL32(30, 40, 50, 230);   // (a little cross: it moves any way)
-                    dl->AddLine(ImVec2(cm.x - k, cm.y), ImVec2(cm.x + k, cm.y), kc, 1.5f);
-                    dl->AddLine(ImVec2(cm.x, cm.y - k), ImVec2(cm.x, cm.y + k), kc, 1.5f);
-                }
-            }
-            if (obj_tool(tool) && g_multi.size() >= 2 && g_view.handles) {   // the group: a dot in its middle to drag it by
-                const V3 c = multi_centre(E.trk.objects, g_multi); ImVec2 cm;
-                if (to_screen(V3{c.x, c.y + 0.5f, c.z}, &cm)) {
-                    const ImVec2 ms = ImGui::GetMousePos();
-                    const bool hot = g_group_drag || (!ImGui::GetIO().WantCaptureMouse && ms.x >= vp_x && ms.x < vp_x + vp_w && ms.y >= vp_y && ms.y < vp_y + vp_h && hypotf(ms.x - cm.x, ms.y - cm.y) < GIZ_MID);
-                    if (hot) ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
-                    for (int k : g_multi) { const Obj& m = E.trk.objects[k]; ImVec2 sp; if (to_screen(V3{m.x, m.y + 0.5f, m.z}, &sp)) dl->AddLine(cm, sp, IM_COL32(255, 165, 50, 110), 1.5f); }
-                    const float cr = hot ? 9.0f : 7.0f;
-                    dl->AddCircleFilled(cm, cr + 1.5f, IM_COL32(15, 20, 25, 200));
-                    dl->AddCircleFilled(cm, cr, hot ? IM_COL32(255, 230, 90, 255) : IM_COL32(255, 165, 50, 240));
-                    const float k = cr * 0.55f; const ImU32 kc = IM_COL32(30, 40, 50, 230);
                     dl->AddLine(ImVec2(cm.x - k, cm.y), ImVec2(cm.x + k, cm.y), kc, 1.5f);
                     dl->AddLine(ImVec2(cm.x, cm.y - k), ImVec2(cm.x, cm.y + k), kc, 1.5f);
                 }
