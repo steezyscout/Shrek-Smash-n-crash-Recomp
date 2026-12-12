@@ -287,6 +287,17 @@ bool natdraw_hook(CPUState* c) {
         g_mode = !e ? ND_ON : !strcmp(e, "verify") ? ND_VERIFY : atoi(e) ? ND_ON : ND_OFF;
         if ((e = getenv("SNC_NATDRAW_EVERY")) && atoi(e) > 0) g_every = (u32)atoi(e);
     }
+    {   /* (tests) SNC_TICKPROBE: every object drawn (any pipeline): its atomic's world matrix (frame +80) */
+        static int tp = -1; if (tp < 0) tp = getenv("SNC_TICKPROBE") != NULL;
+        g_ram = c->ram;
+        const u32 E = (u32)c->gpr[4];
+        if (tp && okp(E)) { u32 A = ld32(E + 40); u32 fr = okp(A) ? ld32(A + 4) : 0;
+            if (okp(fr) && okp(fr + 144)) {
+                void tickprobe(int kind, u32 key, u64 h, const float* pos);
+                u64 h = 1469598103934665603ull; float q[3];
+                for (u32 i = 0; i < 64; i += 4) h = (h ^ ld32(fr + 80 + i)) * 1099511628211ull;
+                for (int k = 0; k < 3; k++) { u32 v = ld32(fr + 128 + 4 * k); memcpy(&q[k], &v, 4); }
+                tickprobe(2 + (ld32(A + 72) != 0x80112B34u), A, h, q); } } }
     if (!g_mode || g_inside) return false;
     st_calls++;
     if (g_mode == ND_VERIFY && st_calls % g_every == 0) {

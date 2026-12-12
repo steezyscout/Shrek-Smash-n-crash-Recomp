@@ -148,9 +148,38 @@ static void mix_add(int* out, const s16* in, u32 n, u16* vol, u16* delta, u16* d
 }
 
 static u64 st_ax_pbs, st_ax_voices, st_ax_calls, st_ax_ns;
+static u32 g_cur_pb;   /* (SNC_VOICESTART) the guest address of the block being mixed */
 static void process_voice(u16* pb, int ms, u32 mctrl) {
     if (pb[PB_RUNNING] != 1) return;
     st_ax_voices++;
+    {   /* (tests) SNC_VOICESTART=1: every voice that starts (not running in the last list, or new sample data): its
+           sample's start / end in ARAM - which clip played */
+        static int on = -1; static u32 seen_pb[256]; static u32 seen_end[256]; static u64 seen_list[256];
+        extern u64 g_ax_lists;
+        if (on < 0) on = getenv("SNC_VOICESTART") != NULL;
+        if (on) {
+            const u32 st = hilo(pb, PB_CUR_HI) & 0x3FFFFFFF, en = hilo(pb, PB_END_HI) & 0x3FFFFFFF;
+            int k = -1, fr = -1;
+            for (int i = 0; i < 256; i++) { if (seen_pb[i] == g_cur_pb) { k = i; break; } if (fr < 0 && !seen_pb[i]) fr = i; }
+            const bool fresh = k < 0 || seen_list[k] + 1 < g_ax_lists || seen_end[k] != en;
+            if (k < 0) k = fr >= 0 ? fr : 0;
+            if (fresh) fprintf(stderr, "voicestart: field %llu pb %08X sample %08X-%08X (%u samples) ratio %08X format %X%c", (unsigned long long)vi_fields(), g_cur_pb, st, en,
+                               (en - st) * 14 / 16, hilo(pb, PB_RATIO_HI), pb[PB_FORMAT], 10);
+            if (fresh && pb[PB_FORMAT] == 0x0A) {        /* (PCM16: the first bytes in ARAM, to check their order) */
+                const u8* ar = dsp_aram(); u32 b0 = (st * 2) & 0xFFFFFF;
+                fprintf(stderr, "voicestart:   pcm16 bytes %02X %02X %02X %02X %02X %02X %02X %02X%c", ar[b0], ar[b0+1], ar[b0+2], ar[b0+3], ar[b0+4], ar[b0+5], ar[b0+6], ar[b0+7], 10);
+            }
+            seen_pb[k] = g_cur_pb; seen_end[k] = en; seen_list[k] = g_ax_lists;
+        }
+    }
+    {   /* (tests) SNC_LOOPLOG=n: every n lists (200 = 1 s), each running LOOPING voice: its loop start (which sound),
+           pitch ratio, volume and main mix L/R - to compare engine / skid sounds between refresh rates */
+        static int ll = -1; extern u64 g_ax_lists;
+        if (ll < 0) { const char* e = getenv("SNC_LOOPLOG"); ll = e ? (atoi(e) > 0 ? atoi(e) : 20) : 0; }
+        if (ll && pb[PB_LOOPING] && g_ax_lists % (u64)ll == 0)
+            fprintf(stderr, "looplog: list %llu pb %08X loop %08X ratio %08X vol %04X mix %04X %04X%c", (unsigned long long)g_ax_lists, g_cur_pb,
+                    hilo(pb, PB_LOOP_HI) & 0x3FFFFFFF, hilo(pb, PB_RATIO_HI), pb[PB_VOL], pb[PB_MIXER], pb[PB_MIXER + 2], 10);
+    }
     s16 samples[32];
     Acc a = {0};
     a.pb = pb;
@@ -252,6 +281,7 @@ static void process_pb_list(u32 addr) {
     while (addr && guard++ < 256) {
         /* the block and its updates by direct big-endian copies (a call per word was most of the list's time) */
         const u8* src = ram_at(addr);
+        g_cur_pb = addr;
         for (int i = 0; i < PB_WORDS; i++) pb[i] = (u16)(src[2 * i] << 8 | src[2 * i + 1]);
         st_ax_pbs++;
         u32 upd = hilo(pb, PB_UPD_HI);
@@ -290,15 +320,30 @@ void ax_stat_report(void) {
 }
 static void ax_command_list_body(u32 addr, u16 size);
 void ax_command_list(u32 addr, u16 size) {
-    static int on = -1;
+    static int on = -1, vl = -1;
     if (on < 0) { on = getenv("SNC_AXSTAT") != NULL; if (on) atexit(ax_stat_report); }
+    if (vl < 0) { const char* e = getenv("SNC_VOICELOG"); vl = e ? (atoi(e) > 1 ? atoi(e) : 200) : 0; }   /* (=n: every n lists) */
+    if (vl) {   /* (tests) SNC_VOICELOG: each second of sound (200 lists), the parameter blocks mixed and the voices running */
+        static u64 n, pb0, v0, mix;
+        u64 t = SDL_GetTicksNS();
+        ax_command_list_body(addr, size);
+        mix += SDL_GetTicksNS() - t;
+        if (++n % (u64)vl == 0) {
+            fprintf(stderr, "voicelog: list %llu field %llu: %.1f blocks, %.1f running a list, mixing %.3f ms a list%c", (unsigned long long)n, (unsigned long long)vi_fields(),
+                    (st_ax_pbs - pb0) / (double)vl, (st_ax_voices - v0) / (double)vl, mix / 1e6 / vl, 10);
+            pb0 = st_ax_pbs; v0 = st_ax_voices; mix = 0;
+        }
+        return;
+    }
     if (!on) { ax_command_list_body(addr, size); return; }
     u64 t0 = SDL_GetTicksNS();
     ax_command_list_body(addr, size);
     st_ax_ns += SDL_GetTicksNS() - t0;
     st_ax_calls++;
 }
+u64 g_ax_lists;   /* (SNC_VOICESTART) command lists mixed */
 static void ax_command_list_body(u32 addr, u16 size) {
+    g_ax_lists++;
     copy_cmdlist(addr, size);
     u32 i = 0, pb_addr = 0;
     for (int guard = 0; guard < 4096; guard++) {

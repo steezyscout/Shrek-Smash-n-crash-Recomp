@@ -3,6 +3,67 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
+## 1.4.0 – 2026-12-12
+
+Game (`ShrekSnC_Patcher`):
+
+- **Added:**
+  - Bots on custom tracks take the racing line's splits by the odds set in the editor (one pick per split and lap).
+  - Bots on custom tracks drive through loops: inside a loop the game gives them full gas and keeps them on the
+    loop's road (most bots got stuck or fell off before).
+  - The racing line's Looseness band works again: bots drift from side to side inside it, as set in the editor.
+  - On custom tracks with splits or loops, a bot that stays wedged against something with the gas down is respawned.
+- **Fixed:**
+  - Above 60 Hz bots could respawn over and over (for example after the finish line).
+  - Above 60 Hz the Chicken Bomb, Frog Balloon and Dwarf Tossa moved choppily.
+  - Above 60 Hz a dropped pumpkin bomb's sound played at odd times.
+  - Voice lines (for example Shrek's boost line) stayed where they started instead of following the racer.
+- **Online:** everyone needs 1.4.0 (1.3.x games can't join 1.4.0 games). Make your game again with the new patcher;
+  `memcard_a.raw` and `settings.txt` can be copied from the old game folder.
+
+Track editor (`ShrekSnC_Track_Editor`, still work in progress):
+
+- **Added:**
+  - Walls tool: invisible walls placed and shaped by hand. Place a wall with one click, then drag its corners, its
+    top, bottom and sides; move it with its arrows, sphere and turn ring (or the arrow keys). Each corner can have its
+    own top and bottom height. Add corners (switch or right-click), Extend the wall from its first or last corner,
+    Loop, Split walls, Mirror (end to end / side to side), wall groups (Shift+click), copy and paste, and Top /
+    Bottom collision so a wall's top can be driven on. Walls are drawn see-through (View > Invisible walls).
+  - Collision > Edit faces: click a collision face to switch it off, Shift+click to put it back.
+  - Ground tool "Edges" mode: walls, fences or rocks along the sides of placed ground, each side with its own style
+    and height.
+  - Cut corners brush: cut or square the ground's corners by hand (also on ground shapes).
+  - Ground shapes have move arrows, a move sphere and rotation rings, and can be tipped and turned over (past 60
+    degrees they become a piece of their own). Drawn areas wait for Apply (Enter) and can be moved and turned first.
+  - Texture tint, and "Colour only" paint: a see-through colour layer over the painted ground.
+  - Soft edges between textures can be painted per texture ("Soft edges between textures").
+  - Magnifier buttons in the object lists, and a Hazards list at the bottom: the camera goes to the object.
+  - Repeat it: "Rise" makes the row climb or dip.
+  - Patrol paths: click the path's line to add a point there.
+  - A bottom size handle on shapes and other resizable objects.
+  - Arrow key step setting in the Snap menu (default 0.02, Shift = ten steps). Position fields show two decimals.
+  - Hold Alt while dragging anything to move it five times slower.
+  - Sliders: right-click puts one back to its default, double-click types a number.
+  - Saving is safe: a save that fails says so and keeps your changes; the editor asks before saving over a track
+    that another editor changed, and before closing with changes not saved. The title shows when the track was saved.
+- **Changed:**
+  - Arrow keys move an object along its own move arrows.
+  - New ground placed beside other ground takes the height of the ground next to it.
+  - Ctrl+D is gone (it clashed with Ctrl+W/A/S/D moving the camera slowly); copy with Ctrl+C / Ctrl+V or Duplicate.
+  - Steep ground takes its texture from the side, so a wall of ground is no longer one stretched strip.
+  - Test no longer writes its copy of the track over your track file.
+- **Fixed:**
+  - Invisible walls stood at the wrong height in the game (under raised roads, or a little low on roads); they now
+    stand where the editor draws them.
+  - The loop (and other whole stock pieces) had thin walls under its road and in its rails that could hold a kart in
+    place.
+  - Houses stood about 2 lower in the game than in the editor.
+  - Respawn points inside a loop are left out (racers respawned there could get stuck).
+  - Ground brushes no longer land on ground far behind what the mouse is over.
+  - Ground under the road's edge can be raised, lowered and flattened.
+  - Themed pieces no longer flicker where two faces met.
+  - Stitch outlines are only drawn over ground that is shown.
+
 ## 1.3.1 – 2026-12-10
 
 Track editor hot fix (`ShrekSnC_Track_Editor` only; the 1.3.0 patcher and games stay as they are, and online

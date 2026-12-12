@@ -33,7 +33,7 @@ SNC = R.SNC
 TC = os.path.join(SNC, 'toolchain')
 PATCHER = os.path.join(R.ROOT, 'snc_patcher', 'ShrekSnC_Patcher', 'patcher')
 LICENSES = ('Python.txt', 'Pillow.txt', 'SDL3-LICENSE.txt', 'llvm-mingw.txt', 'mingw-w64.txt')
-PACKBUILD = ('packbuild', 'class_fields', 'hudicons', 'portui', 'uiart')   # (trackbuild loads packbuild by file)
+PACKBUILD = ('packbuild', 'class_fields', 'hudicons', 'portui', 'uiart', 'usavoices')   # (trackbuild loads packbuild by file)
 NOWIN = 0x08000000                         # CREATE_NO_WINDOW
 
 
@@ -100,7 +100,7 @@ def import_check(st):
             '    m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n'
             'import trackbuild, trackroads, trackworld, trackdeco, trackbake, piecekit, piecesets, modelimport, tracksign\n'
             'import trackshape, colfile, wcol, testtrack, scenegroups, contentpack, trmclips, trm2gltf, rwtex\n'
-            'import packbuild, class_fields, hudicons, portui, uiart, trackpopulate, assetcache\n'
+            'import packbuild, class_fields, hudicons, portui, uiart, usavoices, trackpopulate, assetcache\n'
             'print("imports ok")\n')
     scripts = [os.path.join(st, 'scripts', 'editor', 'tools', 'assetcache.py')] + [
         os.path.join(st, 'scripts', 'tools', m + '.py') for m in ('trackbuild', 'trackpopulate', 'modelimport')]

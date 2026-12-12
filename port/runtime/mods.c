@@ -177,6 +177,10 @@ void mods_prepare(void) {
         h = fnv(h, packs[i], strlen(packs[i]) + 1);
         h = hash_tree(h, dir, "");
     }
+    FILE* uv = fopen("game/usa_voices/list.txt", "rb");
+    if (uv) fclose(uv);
+    if (uv)                                               /* USA voice lines put back (tools/usavoices.py import): rebuild when imported */
+        h = hash_tree(h, "game/usa_voices", "");
     char cache[1024], state_path[1024], want[64], have[64] = "";
     snprintf(cache, sizeof cache, "%s/.cache", root);
     snprintf(state_path, sizeof state_path, "%s/state.txt", cache);
@@ -238,8 +242,9 @@ void mods_prepare(void) {
         fprintf(stderr, "mods:   %s\n", packs[i]);
         char dir[1024]; snprintf(dir, sizeof dir, "%s/%s", root, packs[i]);
         void itemodds_load(const char*); itemodds_load(dir);    /* a track pack's item odds (itemodds.c) */
-        void ailoop_load(const char*); ailoop_load(dir);        /* its loops: the AI racers keep the throttle on (ailoop.c) */
-        void aigate_load(const char*); aigate_load(dir);        /* its gates: the AI racers go round them shut (aigate.c) */
+        void botroute_load(const char*); botroute_load(dir);    /* its racing-line splits (botroute.c) */
+        void botloose_load(const char*); botloose_load(dir);    /* its racing line's looseness (botloose.c) */
+        void botloop_load(const char*); botloop_load(dir);      /* its loops (botloop.c) */
         void packsizes_load(const char*); packsizes_load(dir);  /* its sizes and walking trolls (packsizes.c) */
         void respawn_load(const char*); respawn_load(dir);      /* its respawn points and surfaces (respawn.c) */
         void surfaces_load(const char*); surfaces_load(dir);    /* its Custom surfaces (surfaces.c) */

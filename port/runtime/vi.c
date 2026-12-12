@@ -30,6 +30,7 @@ static u32 half_lines_odd(void) { return 3 * equ() + prb(0x0C) + 2 * acv() + psb
 static u32 half_lines_even(void) { return 3 * equ() + prb(0x10) + 2 * acv() + psb(0x10); }
 /* SNC_VI_HZ=n (experiment): the video beam runs n/60 times as fast (fields at n Hz for an NTSC mode) */
 static u32 g_vi_hz = 60;
+u64 g_spk_disc_ns, g_spk_disc_bytes; u32 g_spk_disc_n;   /* (SNC_SPIKELOG: disc reads since the last field, di.c) */
 static u64 ticks_per_half_line(void) {
     u32 clock = (r[0x6C >> 1] & 1) ? 54 : 27;        /* VI_CLOCK: 27 or 54 MHz */
     u64 t = (u64)(2 * 486 / clock) * hlw();
@@ -97,6 +98,54 @@ static void half_line(u64 now, u32 arg) {
         { void settings_hud_tick(void); settings_hud_tick(); }   /* the FPS counter / ping (settings.c) */
         { void ui_op_tick(void); ui_op_tick(); }               /* the online pause's pages (ui.c) */
         { void quickrace_tick(void); quickrace_tick(); }       /* SNC_QUICKRACE: straight into a race (quickrace.c) */
+        {   /* (tests) SNC_SPIKELOG=ms[,file]: every gap between fields longer than ms, with the wall clock (to match a
+               player's "it stuttered just now"), into the file (default stutter_log.txt) as it happens; every 10 s
+               a summary (fields, the worst gap, gaps over the limit, the audio queue and its aim, the first racer: changes when a race loads or ends) */
+            static u64 last, t10, n10, over10, worst10; static u32 lv0;
+            double lim; FILE* spikelog_file(double*); FILE* sf = spikelog_file(&lim); const int sl = sf != NULL;
+            if (sl) {
+                struct timespec ts; timespec_get(&ts, TIME_UTC);
+                u64 now = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+                time_t tt = (time_t)ts.tv_sec; struct tm lt; localtime_s(&lt, &tt);
+                char clk[32]; snprintf(clk, sizeof clk, "%02d:%02d:%02d.%03d", lt.tm_hour, lt.tm_min, lt.tm_sec, (int)(ts.tv_nsec / 1000000));
+                if (last) {
+                    u64 d = now - last; n10++; if (d > worst10) worst10 = d;
+                    if (d > (u64)(lim * 1e6)) {
+                        over10++; fprintf(sf, "%s GAP %.1f ms at field %llu", clk, d / 1e6, (unsigned long long)g_fields);
+                        if (g_spk_disc_n) fprintf(sf, " - disc reads %u, %.1f KB, %.1f ms", g_spk_disc_n, g_spk_disc_bytes / 1024.0, g_spk_disc_ns / 1e6);
+                        fprintf(sf, "%c", 10); fflush(sf);
+                    }
+                }
+                g_spk_disc_ns = g_spk_disc_bytes = 0; g_spk_disc_n = 0;
+                last = now;
+                const u8* r = ram_at(0x802B8980u); u32 b = (u32)r[0] << 24 | (u32)r[1] << 16 | (u32)r[2] << 8 | r[3], lv = 0;
+                if (b >= 0x80000000u && b < SNC_GRAM_END - 0x100) { r = ram_at(b + 0xE8); lv = (u32)r[0] << 24 | (u32)r[1] << 16 | (u32)r[2] << 8 | r[3]; }
+                if (lv != lv0) { fprintf(sf, "%s racers %08X -> %08X (field %llu: a race loading or ending)%c", clk, lv0, lv, (unsigned long long)g_fields, 10); fflush(sf); lv0 = lv; }
+                if (!t10) t10 = now;
+                if (now - t10 >= 10000000000ull) {
+                    int q, aim; void audio_stat(int*, int*); audio_stat(&q, &aim);
+                    fprintf(sf, "%s 10 s: %llu fields (%.1f a second), worst gap %.1f ms, %llu over, audio queue %d ms (aim %d)%c", clk,
+                            (unsigned long long)n10, n10 / ((now - t10) / 1e9), worst10 / 1e6, (unsigned long long)over10, q, aim, 10);
+                    fflush(sf); t10 = now; n10 = over10 = worst10 = 0;
+                }
+            }
+        }
+        {   /* (tests) SNC_FIELDTIME=n: every n fields, the host time a field took (mean, worst) and the guest heap level */
+            static int ft = -1; static u64 last, sum, worst; static u32 cnt;
+            if (ft < 0) { const char* e = getenv("SNC_FIELDTIME"); ft = e ? atoi(e) : 0; }
+            if (ft > 0) {
+                struct timespec ts; timespec_get(&ts, TIME_UTC);
+                u64 now = (u64)ts.tv_sec * 1000000000ull + (u64)ts.tv_nsec;
+                if (last) { u64 d = now - last; sum += d; if (d > worst) worst = d; cnt++; }
+                last = now;
+                if (cnt >= (u32)ft) {
+                    const u8* r = ram_at(0x802B8980u); u32 b = (u32)r[0] << 24 | (u32)r[1] << 16 | (u32)r[2] << 8 | r[3], lv = 0;
+                    if (b >= 0x80000000u && b < SNC_GRAM_END - 0x100) { r = ram_at(b + 0xE8); lv = (u32)r[0] << 24 | (u32)r[1] << 16 | (u32)r[2] << 8 | r[3]; }
+                    fprintf(stderr, "fieldtime: field %llu: %.3f ms a field, worst %.2f ms, level %08X%c", (unsigned long long)g_fields, sum / 1e6 / cnt, worst / 1e6, lv, 10);
+                    sum = worst = 0; cnt = 0;
+                }
+            }
+        }
         { void logiclog_watch_tick(void); logiclog_watch_tick(); }   /* SNC_LOGICWATCH: logic objects' state (logiclog.c) */
         {   static int ll = -1; if (ll < 0) ll = getenv("SNC_LEVELLOG") != NULL;   /* (tests: the level's states) */
             if (ll) { void netmgr_level_log(void); netmgr_level_log(); } }
@@ -296,4 +345,17 @@ void vi_write16(u32 off, u16 v) {
 #include "snap.h"
 void vi_snap(Snap* s) {
     SNAP(s, r); SNAP(s, g_half_line); SNAP(s, g_line_start); SNAP(s, g_fields); SNAP(s, g_next_si_poll);
+}
+
+/* (tests) SNC_SPIKELOG's file (NULL: off) and its limit in ms; gfx_gl.c's gfx_poll writes its gap breakdowns there too */
+FILE* spikelog_file(double* lim_ms) {
+    static int sl = -1; static double lim; static FILE* sf;
+    if (sl < 0) {
+        const char* e = getenv("SNC_SPIKELOG"); sl = e && *e;
+        if (sl) { lim = atof(e); if (lim <= 0) lim = 12; const char* c = strchr(e, ',');
+                  sf = fopen(c ? c + 1 : "stutter_log.txt", "a"); if (!sf) sl = 0;
+                  else { fprintf(sf, "---- spike log: gaps over %.1f ms, %u Hz%c", lim, g_vi_hz, 10); fflush(sf); } }
+    }
+    *lim_ms = lim;
+    return sl ? sf : NULL;
 }

@@ -533,8 +533,10 @@ def level_model(stock, fr, extra=(), houses=(), world=None):
                                W.join_move if getattr(W, 'JOIN_MOVE', None) else None, verges)
             fringe_slots.append(s)
         else:
+            tint = getattr(W, 'TINT', None)                     # (SnC Track Editor: painted textures' tints)
             g = _house_geometry(G, B, bk, base_mat, [(nm, q, W.tex_uv(nm, t), None,
-                                                     'ground' if near else 'ground_far') for q, t, near in tiles[k]
+                                                     'ground' if near else 'ground_far', tint(q) if tint else None)
+                                                     for q, t, near in tiles[k]
                                                      for nm in [(W.PAINT(q) if W.PAINT else None) or W.GRASS]], s + 1, smooth,
                                 W.join_move if getattr(W, 'JOIN_MOVE', None) else None)
         gen[s] = g
@@ -585,7 +587,9 @@ def _house_geometry(G, B, bk, base_mat, faces, serial, smooth=None, move=None):
     the terrain tiles: with smooth = trackworld.smooth_normals the ground is lit with a normal per corner.)"""
     texs = sorted({f[0] for f in faces})
     pos, col, uv, lists = [], [], [], [[] for _ in texs]
-    for tex, q0, t0, n_out, kind in faces:
+    for f in faces:
+        tex, q0, t0, n_out, kind = f[:5]
+        tint = f[5] if len(f) > 5 else None                   # (an optional tint (r, g, b): multiplied into the colours)
         nrm = tuple(smooth[round(p[0], 2), round(p[2], 2)] for p in q0) if smooth else B.normal(q0)
         for q1, t1 in (B.subdivide(q0, t0) if not kind.startswith('ground') else [(q0, t0)]):
           for q, t, cs in bk.refine(q1, t1, nrm, kind not in ('roof', 'ground', 'ground_far'),
@@ -599,7 +603,7 @@ def _house_geometry(G, B, bk, base_mat, faces, serial, smooth=None, move=None):
             for p, tt, cc in zip(q, t, cs):
                 pos.append((-p[0], p[1], p[2]))               # level models are X-mirrored (see level_model)
                 uv.append(tt)
-                col.append(cc)
+                col.append(cc if not tint else (cc[0] * tint[0] // 255, cc[1] * tint[1] // 255, cc[2] * tint[2] // 255) + tuple(cc[3:]))
             for tri in split:
                 lists[texs.index(tex)].append(tuple(base + j for j in tri))
                 if not kind.startswith('ground'):
@@ -618,7 +622,10 @@ def _fringe_geometry(G, B, bk, base_mat, faces, serial, lift, smooth=None, move=
     (the later ones lie over the earlier ones); one face, as the ground."""
     texs = sorted({f[0] for f in faces})
     pos, col, uv, lists = [], [], [], [[] for _ in texs]
-    for tex, q0, t0, al, near in faces:
+    for f in faces:
+        tex, q0, t0, al, near = f[:5]
+        tint = f[5] if len(f) > 5 else None                   # (SnC Track Editor: a tint, or the colour-only paint's colour)
+        dl = 0.03 if tex == 'zz_colour' else 0.0              # (the colour-only paint: over the soft edges)
         t0 = __import__('trackworld').tex_uv(tex, t0)    # (its size: trackworld.TEX_UV)
         nrm = tuple(smooth[round(p[0], 2), round(p[2], 2)] for p in q0) if smooth else B.normal(q0)
         x0, x1 = min(p[0] for p in q0), max(p[0] for p in q0)
@@ -636,8 +643,10 @@ def _fringe_geometry(G, B, bk, base_mat, faces, serial, lift, smooth=None, move=
                      A.get((False, True), 0.0) * (1 - fx) * fz + A.get((True, True), 0.0) * fx * fz)
                 if move:
                     p = move(p)
-                pos.append((-p[0], p[1] + lift, p[2]))        # level models are X-mirrored (see level_model)
+                pos.append((-p[0], p[1] + lift + dl, p[2]))   # level models are X-mirrored (see level_model)
                 uv.append(tt)
+                if tint:
+                    cc = (cc[0] * tint[0] // 255, cc[1] * tint[1] // 255, cc[2] * tint[2] // 255)
                 col.append((cc[0], cc[1], cc[2], max(0, min(255, int(round(255 * a))))))
             for tri in split:
                 lists[texs.index(tex)].append(tuple(base + j for j in tri))

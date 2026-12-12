@@ -134,6 +134,22 @@ static void qr_log(u32 gc) {
         }
         fprintf(stderr, "%c", 10);
     }
+    {   /* (tests, reads only) SNC_BOTLOG=n: every racer every n fields - "bot: field racer char lap state x y z vx vy vz
+           up.y fwd.x fwd.z steer throttle brake grounded section>target" (E:/snc_budget/bots/bench.py reads them) */
+        static int bl = -1; if (bl < 0) { const char* e = getenv("SNC_BOTLOG"); bl = e ? (atoi(e) > 0 ? atoi(e) : 4) : 0; }
+        if (bl && lv && lv == lv_seen && fld() % (u64)bl == 0)
+            for (int k = 0; k < 8; k++) {
+                const u32 e = rd32(lv + 616 + 4u * (u32)k);
+                if (!okp(e + 0xB00) || rd32(e) != 0x802B05D0u) continue;
+                const u32 kart = kart_of(e), rec = rd32(e + 0xC4);
+                if (!kart || !okp(kart + 0x5C8)) continue;
+                if (fld() % 600 < (u64)bl) fprintf(stderr, "botid: %d %08X%c", k, e, 10);
+                fprintf(stderr, "bot: %llu %d %u %u %u %.1f %.1f %.1f %.1f %.1f %.1f %.2f %.2f %.2f %.2f %.2f %.2f %u %u>%u%c", (unsigned long long)fld(), k,
+                        rd32(e + 0xA94), rd32(e + 0xAD4), rd32(e + 0xAA0), rdf(kart + 0x1F0), rdf(kart + 0x1F4), rdf(kart + 0x1F8),
+                        rdf(kart + 0x210), rdf(kart + 0x214), rdf(kart + 0x218), rdf(kart + 0x74), rdf(kart + 0x80), rdf(kart + 0x88),
+                        rdf(kart + 0x5BC), rdf(kart + 0x5C0), rdf(kart + 0x5C4), rd32(kart + 0x570) ? 1u : 0u, rec >> 24, rec & 0xFFu, 10);
+            }
+    }
     if (lv && lv == lv_seen && fld() == lv_at + 180) {
         for (int k = 0; k < 8; k++) {
             const u32 e = rd32(lv + 616 + 4u * (u32)k);
@@ -302,6 +318,7 @@ void quickrace_tick(void) {
                 else if (!strcasecmp(t, "tt")) mode = 3;
                 else if (!strcasecmp(t, "race")) mode = 2;
                 else if (!strncasecmp(t, "char=", 5)) chr = atoi(t + 5);
+                else if (!strncasecmp(t, "mode=", 5)) mode = atoi(t + 5);   /* (tests: another game type, game database +0x10) */
             }
             state = 1;
             fprintf(stderr, "qr: quick race to %s (%s, character %d)%c", lvl, mode == 3 ? "time trial" : "quick race", chr, 10);

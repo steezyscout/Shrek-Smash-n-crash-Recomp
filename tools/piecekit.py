@@ -68,6 +68,8 @@ class Model:
     def __init__(self, name):
         self.name, self.parts, self.floors, self.walls = name, {}, [], []
 
+    TWO_GAP = 0.03
+
     def poly(self, tex, pts, uvs, two=False, ao=None, coll=None):
         """A convex polygon (counter-clockwise seen from the front). ao: per point (1 lit .. 0 dark), default by height
         above the ground; coll: 'floor' / 'wall' (also a collision polygon)."""
@@ -77,11 +79,15 @@ class Model:
         n = newell(pts)
         if ao is None:
             ao = [foot_ao(q, n) for q in pts]
+        ln = math.sqrt(sum(c * c for c in n)) or 1.0
         for side in ((1,) if not two else (1, -1)):
             base = len(p['pos'])
             seq = list(range(len(pts))) if side > 0 else list(range(len(pts)))[::-1]
+            # (two-sided: each side TWO_GAP out along its own facing - back to back at one spot they fought over the
+            #  depth and flickered, user 2026-12-10: "2D geometry such as fences, bushes, flicker")
+            off = tuple(c / ln * self.TWO_GAP * side for c in n) if two else (0.0, 0.0, 0.0)
             for k in seq:
-                p['pos'].append(tuple(pts[k]))
+                p['pos'].append((pts[k][0] + off[0], pts[k][1] + off[1], pts[k][2] + off[2]))
                 p['uv'].append(tuple(uvs[k]))
                 p['nrm'].append(tuple(c * side for c in n))
                 p['ao'].append(ao[k])

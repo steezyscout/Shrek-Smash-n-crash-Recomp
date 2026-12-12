@@ -2593,8 +2593,33 @@ bool ImGui::DragBehavior(ImGuiID id, ImGuiDataType data_type, void* p_v, float v
 
 // Note: p_data, p_min and p_max are _pointers_ to a memory address holding the data. For a Drag widget, p_min and p_max are optional.
 // Read code of e.g. DragFloat(), DragInt() etc. or examples in 'Demo->Widgets->Data Types' to understand how to use this function directly.
+// (SnC editor, 2026-12-11: user "Right click on sliders. for either reset or double click for typing number") the next
+// slider / drag's default (SetNextItemDefault; GSncDefK: the component a Slider/DragScalarN is at), its right-click:
+// reset to it, or (none) a number typed; a slider's double-click types a number (its first click's jump taken back)
+static float GSncDef[4]; static int GSncDefN = 0, GSncDefK = -1;
+void ImGui::SetNextItemDefault(const float* v, int n) { GSncDefN = ImClamp(n, 0, 4); for (int k = 0; k < GSncDefN; k++) GSncDef[k] = v[k]; }
+static bool (*GSncFinder)(const void*, int, float*) = NULL;
+void ImGui::SetItemDefaultFinder(bool (*fn)(const void*, int, float*)) { GSncFinder = fn; }
+static bool SncDefault(float* out, const void* p, ImGuiDataType t)   // (this item's default; taken: the next item has none)
+{
+    const int k = GSncDefK >= 0 ? GSncDefK : 0;
+    bool has = k < GSncDefN;
+    if (has) *out = GSncDef[k];
+    if (GSncDefK < 0) GSncDefN = 0;
+    if (!has && GSncFinder) has = GSncFinder(p, (int)t, out);
+    return has;
+}
+static bool SncSetValue(ImGuiDataType t, void* p, float v, const void* mn, const void* mx)
+{
+    if (t == ImGuiDataType_Float) { float f = v; if (mn && mx && *(const float*)mn < *(const float*)mx) f = ImClamp(f, *(const float*)mn, *(const float*)mx); if (*(float*)p == f) return false; *(float*)p = f; return true; }
+    if (t == ImGuiDataType_Double) { double d = v; if (*(double*)p == d) return false; *(double*)p = d; return true; }
+    if (t == ImGuiDataType_S32) { int i = (int)ImFloor(v + 0.5f); if (mn && mx && *(const int*)mn < *(const int*)mx) i = ImClamp(i, *(const int*)mn, *(const int*)mx); if (*(int*)p == i) return false; *(int*)p = i; return true; }
+    return false;
+}
+
 bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data, float v_speed, const void* p_min, const void* p_max, const char* format, ImGuiSliderFlags flags)
 {
+    float snc_def = 0.0f; const bool snc_has = SncDefault(&snc_def, p_data, data_type);   // (SnC)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
@@ -2619,6 +2644,12 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
 
     const bool hovered = ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
     bool temp_input_is_active = temp_input_allowed && TempInputIsActive(id);
+    bool snc_reset = false;
+    if (!temp_input_is_active && hovered && g.ActiveId != id && IsMouseClicked(1))   // (SnC: right-click)
+    {
+        if (snc_has) { snc_reset = SncSetValue(data_type, p_data, snc_def, p_min, p_max); if (snc_reset) MarkItemEdited(id); }
+        else if (temp_input_allowed) { g.NavActivateId = id; g.NavActivateFlags = ImGuiActivateFlags_PreferInput; temp_input_is_active = true; }
+    }
     if (!temp_input_is_active)
     {
         // Tabbing or CTRL-clicking on Drag turns it into an InputText
@@ -2674,7 +2705,7 @@ bool ImGui::DragScalar(const char* label, ImGuiDataType data_type, void* p_data,
     RenderFrame(frame_bb.Min, frame_bb.Max, frame_col, true, style.FrameRounding);
 
     // Drag behavior
-    const bool value_changed = DragBehavior(id, data_type, p_data, v_speed, p_min, p_max, format, flags);
+    const bool value_changed = DragBehavior(id, data_type, p_data, v_speed, p_min, p_max, format, flags) || snc_reset;
     if (value_changed)
         MarkItemEdited(id);
 
@@ -2696,7 +2727,10 @@ bool ImGui::DragScalarN(const char* label, ImGuiDataType data_type, void* p_data
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+    {
+        GSncDefN = 0;   // (SnC)
         return false;
+    }
 
     ImGuiContext& g = *GImGui;
     bool value_changed = false;
@@ -2709,7 +2743,9 @@ bool ImGui::DragScalarN(const char* label, ImGuiDataType data_type, void* p_data
         PushID(i);
         if (i > 0)
             SameLine(0, g.Style.ItemInnerSpacing.x);
+        GSncDefK = i;
         value_changed |= DragScalar("", data_type, p_data, v_speed, p_min, p_max, format, flags);
+        GSncDefK = -1; if (i == components - 1) GSncDefN = 0;
         PopID();
         PopItemWidth();
         p_data = (void*)((char*)p_data + type_size);
@@ -3219,6 +3255,7 @@ bool ImGui::SliderBehavior(const ImRect& bb, ImGuiID id, ImGuiDataType data_type
 // Read code of e.g. SliderFloat(), SliderInt() etc. or examples in 'Demo->Widgets->Data Types' to understand how to use this function directly.
 bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_data, const void* p_min, const void* p_max, const char* format, ImGuiSliderFlags flags)
 {
+    float snc_def = 0.0f; const bool snc_has = SncDefault(&snc_def, p_data, data_type);   // (SnC)
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
         return false;
@@ -3243,13 +3280,30 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
 
     const bool hovered = ItemHoverable(frame_bb, id, g.LastItemData.ItemFlags);
     bool temp_input_is_active = temp_input_allowed && TempInputIsActive(id);
+    bool snc_reset = false;
+    if (!temp_input_is_active && hovered && g.ActiveId != id && IsMouseClicked(1))   // (SnC: right-click)
+    {
+        if (snc_has) { snc_reset = SncSetValue(data_type, p_data, snc_def, p_min, p_max); if (snc_reset) MarkItemEdited(id); }
+        else if (temp_input_allowed) { g.NavActivateId = id; g.NavActivateFlags = ImGuiActivateFlags_PreferInput; temp_input_is_active = true; }
+    }
+    static ImGuiID snc_click_id = 0; static ImGuiDataTypeStorage snc_click_val;   // (SnC: the value before a first click's jump)
     if (!temp_input_is_active)
     {
         // Tabbing or CTRL-clicking on Slider turns it into an input box
         const bool clicked = hovered && IsMouseClicked(0, ImGuiInputFlags_None, id);
+        const bool double_clicked = clicked && g.IO.MouseClickedCount[0] == 2;      // (SnC: a double-click types a number)
         const bool make_active = (clicked || g.NavActivateId == id);
         if (make_active && clicked)
             SetKeyOwner(ImGuiKey_MouseLeft, id);
+        if (double_clicked && temp_input_allowed)
+        {
+            if (snc_click_id == id) { memcpy(p_data, &snc_click_val, DataTypeGetInfo(data_type)->Size); snc_reset = true; MarkItemEdited(id); }
+            temp_input_is_active = true;
+        }
+        else if (clicked)
+        {
+            snc_click_id = id; memcpy(&snc_click_val, p_data, DataTypeGetInfo(data_type)->Size);
+        }
         if (make_active && temp_input_allowed)
             if ((clicked && g.IO.KeyCtrl) || (g.NavActivateId == id && (g.NavActivateFlags & ImGuiActivateFlags_PreferInput)))
                 temp_input_is_active = true;
@@ -3271,7 +3325,7 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
     {
         // Only clamp CTRL+Click input when ImGuiSliderFlags_ClampOnInput is set (generally via ImGuiSliderFlags_AlwaysClamp)
         const bool clamp_enabled = (flags & ImGuiSliderFlags_ClampOnInput) != 0;
-        return TempInputScalar(frame_bb, id, label, data_type, p_data, format, clamp_enabled ? p_min : NULL, clamp_enabled ? p_max : NULL);
+        return TempInputScalar(frame_bb, id, label, data_type, p_data, format, clamp_enabled ? p_min : NULL, clamp_enabled ? p_max : NULL) || snc_reset;
     }
 
     // Draw frame
@@ -3281,7 +3335,7 @@ bool ImGui::SliderScalar(const char* label, ImGuiDataType data_type, void* p_dat
 
     // Slider behavior
     ImRect grab_bb;
-    const bool value_changed = SliderBehavior(frame_bb, id, data_type, p_data, p_min, p_max, format, flags, &grab_bb);
+    const bool value_changed = SliderBehavior(frame_bb, id, data_type, p_data, p_min, p_max, format, flags, &grab_bb) || snc_reset;
     if (value_changed)
         MarkItemEdited(id);
 
@@ -3308,7 +3362,10 @@ bool ImGui::SliderScalarN(const char* label, ImGuiDataType data_type, void* v, i
 {
     ImGuiWindow* window = GetCurrentWindow();
     if (window->SkipItems)
+    {
+        GSncDefN = 0;   // (SnC)
         return false;
+    }
 
     ImGuiContext& g = *GImGui;
     bool value_changed = false;
@@ -3321,7 +3378,9 @@ bool ImGui::SliderScalarN(const char* label, ImGuiDataType data_type, void* v, i
         PushID(i);
         if (i > 0)
             SameLine(0, g.Style.ItemInnerSpacing.x);
+        GSncDefK = i;
         value_changed |= SliderScalar("", data_type, v, v_min, v_max, format, flags);
+        GSncDefK = -1; if (i == components - 1) GSncDefN = 0;
         PopID();
         PopItemWidth();
         v = (void*)((char*)v + type_size);

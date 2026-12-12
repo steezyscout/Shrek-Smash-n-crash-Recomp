@@ -340,19 +340,26 @@ bool snc_hook(CPUState* c, u32 a) {
         bool itemodds_hook(CPUState*); return itemodds_hook(c);   /* track packs' item odds (itemodds.c) */
     }
     if (a == 0x80054D8C || a == 0x80054F84) { bool itemodds_give_hook(CPUState*, u32); return itemodds_give_hook(c, a); }   /* an item given: Clobberin' Time with one throw (itemodds.c) */
-    if (a == 0x80092500) { bool ailoop_hook(CPUState*); return ailoop_hook(c); }   /* a racer's controls: AI racers in packs' loops (ailoop.c) */
     if (a == 0x800462B0) { bool respawn_build_hook(CPUState*); return respawn_build_hook(c); }   /* the respawn candidates: packs' own respawn points (respawn.c) */
     if (a == 0x8004E12C) { bool respawn_copy_hook(CPUState*); return respawn_copy_hook(c); }
     if (a == 0x80085F78) { bool surfaces_drag_hook(CPUState*); return surfaces_drag_hook(c); }   /* a kart's drag: packs' Custom surfaces (surfaces.c) */
     if (a == 0x800856E4) { bool surfaces_engine_hook(CPUState*); return surfaces_engine_hook(c); }   /* a kart's engine: (surfaces.c) */
+    if (a == 0x80049C7C) { bool smooth_voice_follow(CPUState*); return smooth_voice_follow(c); }   /* voice lines follow their racer (smooth.c) */
+    if (a == 0x8007FDCC) { bool smooth_statelog(CPUState*); return smooth_statelog(c); }   /* (tests) sound state changes (smooth.c) */
+    if (a == 0x8007EB78) { bool smooth_picklog(CPUState*); return smooth_picklog(c); }   /* (tests) sound script random picks (smooth.c) */
+    if (a == 0x80034C88) { bool smooth_mine_update(CPUState*); return smooth_mine_update(c); }   /* a set-off pumpkin's update: its time (smooth.c) */
+    if (a == 0x80034CB4) { bool smooth_mine_sound(CPUState*); return smooth_mine_sound(c); }     /* ... its sound: once a 60th above 60 Hz */
+    if (a == 0x8008B7E8) { bool smooth_visual_hook(CPUState*); return smooth_visual_hook(c); }   /* a physics object's drawn matrix: thrown items between steps (smooth.c) */
     if (a == 0x80149AA4) { void packsizes_bones(CPUState*); packsizes_bones(c); return false; }   /* a model's world bones about to be made: packs' sizes (packsizes.c) */
-    if (a == 0x8018B440) { bool respawn_locate_hook(CPUState*); return respawn_locate_hook(c); }   /* the racing-line lookup: a NaN position respawns instead of hanging (respawn.c) */   /* the respawn record's update: packs' surfaces that do not update it (respawn.c) */
-    if (a == 0x8016CC00) { bool aigate_plan(CPUState*); return aigate_plan(c); }   /* an AI racer starts a route plan: its rolls at the racing line's splits (aigate.c) */
-    if (a == 0x8018BDA4) { bool aigate_search(CPUState*); return aigate_search(c); }   /* a route search's step: racing-line splits (aigate.c) */
-    if (a == 0x8000C880) { bool aigate_ai(CPUState*); return aigate_ai(c); }   /* an AI racer's update: packs' gates (aigate.c) */
-    if (a == 0x8016AD48 || a == 0x8016CD50) { bool aigate_loose_shift(CPUState*); return aigate_loose_shift(c); }   /* an AI racer looks ahead: packs' loose racing line (aigate.c) */
-    if (a == 0x8016B224 || a == 0x8016D0DC) { bool aigate_loose_restore(CPUState*); return aigate_loose_restore(c); }   /* (done: the line put back) */
-    if (a == 0x80099F38 || a == 0x80099F88) { bool logiclog_hook(CPUState*, u32); logiclog_hook(c, a); bool aigate_anim(CPUState*, bool); return aigate_anim(c, a == 0x80099F38); }   /* a world animation resumes: packs' gates (aigate.c) */
+    if (a == 0x80092500) { bool botloop_controls(CPUState*); return botloop_controls(c); }   /* a racer's controls: AI racers on packs' loops (botloop.c) */
+    if (a == 0x8018B440) { bool botroute_locate(CPUState*); bool respawn_locate_hook(CPUState*); if (botroute_locate(c)) return true; return respawn_locate_hook(c); }   /* the racing-line lookup: a NaN position respawns instead of hanging (respawn.c) */   /* the respawn record's update: packs' surfaces that do not update it (respawn.c) */
+
+    if (a == 0x8016D024) { bool botloose_target(CPUState*); return botloose_target(c); }  /* an AI racer's steering point is found: its drift across the line (botloose.c) */
+    if (a == 0x8016CC00) { bool botroute_plan(CPUState*); return botroute_plan(c); }      /* an AI racer starts a route plan: its ways at the splits (botroute.c) */
+    if (a == 0x8018BDA4) { bool botroute_search(CPUState*); return botroute_search(c); }  /* a route search's step: that racer's ways (botroute.c) */
+    if (a == 0x8000C880) { void botloose_ai(CPUState*); bool botroute_ai(CPUState*); botloose_ai(c); return botroute_ai(c); }          /* an AI racer's update: its ways (botroute.c) */
+    if (a == 0x8016B418) { bool aigate_progress_mean(CPUState*); return aigate_progress_mean(c); }   /* an AI's progress mean above 60 Hz: per time, not per field (aigate.c) */
+    if (a == 0x80099F38 || a == 0x80099F88) { bool logiclog_hook(CPUState*, u32); logiclog_hook(c, a); return false; }   /* a world animation resumes (logged) */
     if (a == 0x8002C09C || a == 0x80099EFC || a == 0x800100D4 || a == 0x800100F4 || a == 0x8005B94C || a == 0x8005B9B4 || a == 0x8005B688 ||
         a == 0x8015E5C8 || a == 0x8015E5E8 || a == 0x80166B10 || a == 0x80166B4C || a == 0x80166B90 || a == 0x801689CC || a == 0x80168A80 || a == 0x8004497C ||
         a == 0x8003E008 || a == 0x8003E0AC) {

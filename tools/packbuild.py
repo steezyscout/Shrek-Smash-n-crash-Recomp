@@ -406,6 +406,8 @@ def main(a):
     reg = ['# registry manifest from tools/packbuild.py (port/runtime/registry.c)']
     import portui
     portui.install(P, online=online)                 # Options > Video (the port's settings)
+    import usavoices
+    usavoices.install(P, None if iso else gamedir)   # USA voice lines the EU disc dropped (if imported once)
     icon_sets = []
     for k, f in enumerate(chars):
         lines, icons = install_character(P, game, f, offsets, k)

@@ -234,6 +234,18 @@ bool respawn_build_hook(CPUState* c) {
     if (g_log && okp(rec)) log_racer(rec - 0xC0, where, sizeof where);
     if (g_log && okp(rec) && (!P || !P->npt))                           /* (the game's own: logged to compare) */
         fprintf(stderr, "respawn: racer %08X node %d: the game's own (%s)%c", rec - 0xC0, (int)(r32(rec) >> 8 & 0xFF), where, 10);
+    if (g_log > 1) {                                                    /* (logs) who asked: LR + the stack's return addresses */
+        char ch[200]; int o = snprintf(ch, sizeof ch, "respawn:   called from %08X", c->lr);
+        u32 sp = (u32)c->gpr[1];
+        for (int d = 0; d < 8 && okp(sp) && o < (int)sizeof ch - 12; d++) { const u32 nx = r32(sp); if (!okp(nx + 4) || nx <= sp) break; o += snprintf(ch + o, sizeof ch - (size_t)o, " < %08X", r32(nx + 4)); sp = nx; }
+        fprintf(stderr, "%s%c", ch, 10);
+        const u32 in = (u32)c->gpr[30];                                  /* (8000CF08's caller still has its input object in r30) */
+        if (c->lr == 0x800465F8u && okp(in + 0x40)) {
+            fprintf(stderr, "respawn:   input %08X (racer +B28 %08X):", in, okp(rec - 0xC0 + 0xB28) ? r32(rec - 0xC0 + 0xB28) : 0);
+            for (u32 o = 0; o < 0x40; o += 4) fprintf(stderr, " %08X", r32(in + o));
+            fprintf(stderr, "%c", 10);
+        }
+    }
     if (!P || !P->npt || r32(GAMEMODE) == 4) return false;
     if (!okp(rec) || !okp(out) || max == 0 || max > 16) return false;
     const int node = (int)(r32(rec) >> 8 & 0xFF);                     /* byte 2: the current node */

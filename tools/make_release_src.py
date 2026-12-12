@@ -58,6 +58,7 @@ FILES = [
     ('snc_pc/tools/portui.py', 'tools/portui.py'),
     ('snc_pc/tools/class_fields.py', 'tools/class_fields.py'),
     ('snc_pc/tools/uiart.py', 'tools/uiart.py'),
+    ('snc_pc/tools/usavoices.py', 'tools/usavoices.py'),
     ('snc_pc/tools/hudicons.py', 'tools/hudicons.py'),
     # the track editor (work in progress, 2026-12-06): the program and the scripts it runs
     ('snc_pc/editor/CMakeLists.txt', 'editor/CMakeLists.txt'),

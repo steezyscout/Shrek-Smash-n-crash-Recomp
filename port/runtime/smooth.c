@@ -1,0 +1,164 @@
+/* SMOOTH THROWN ITEMS (user 2026-12-10: "Birds, frogs and possibly gnomes are not moving on the same fps/refresh rate
+   as the game" - the Chicken Bomb, Frog Balloon and Dwarf Tossa looked choppy / steppy above 60 Hz, online and offline).
+
+   The game steps its physics at a fixed 60 a second (0x8009ADFC: the time left over in [0x80303F6C], the last step's
+   length in [0x80303F68]) and draws every display field. A physics object's drawn matrix comes from 0x8008B7E8(object
+   r3, out r4): its rigid body [object + 276] keeps the matrix before the last step at +224 and the one after it at
+   +96 (the step 0x801C0C48 copies +96 to +224, then the new one in), and the function draws cur + (cur - prev) x
+   left over / last step - the karts move every field that way. The thrown creatures' code sets their body's matrix
+   after each step with 0x801B9A90 (a body's "set transform": +96, +160 and +224 all the same matrix), so prev = cur,
+   the blend gives cur, and they moved only on the 60 steps a second (measured at 240 Hz, SNC_TICKPROBE: 97% of a
+   frog balloon's motion on the step fields, 3 units at a time, still in between).
+
+   Hook 0x8008B7E8: when a body's previous matrix is exactly its current one (set, not stepped) and time is left over,
+   the drawn matrix is its current one moved on by its velocity (+528, units a second) x the time left over - the same
+   thing the function itself does when there was no last step (its own branch at 0x8008B884). A body left alone by the
+   item code keeps the game's own blend, one at rest has no velocity. Above 60 Hz only: at 60 there is a step every
+   field and the time left over is rounding (it still reached gameplay: the matrix is also what the object answers
+   when logic asks where it is - message handler 0x8008A440 - so 60 Hz stays stock to the bit). The physics is not
+   touched; as with the karts' own blend, where an item is between steps can depend on the refresh rate.
+   SNC_ITEMSMOOTH=0 (tests): the game's own way. */
+#include "machine.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static u8* ram(u32 a) { return g_m.cpu->ram + (a - 0x80000000u); }
+static bool okp(u32 a) { return a >= 0x80000000u && a < SNC_GRAM_END - 0x400u; }
+static u32 r32(u32 a) { const u8* p = ram(a); return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
+static void w32(u32 a, u32 v) { u8* p = ram(a); p[0] = (u8)(v >> 24); p[1] = (u8)(v >> 16); p[2] = (u8)(v >> 8); p[3] = (u8)v; }
+static float rfl(u32 a) { u32 v = r32(a); float f; memcpy(&f, &v, 4); return f; }
+static void wfl(u32 a, float f) { u32 v; memcpy(&v, &f, 4); w32(a, v); }
+
+extern u8 g_snc_hook_goto;
+
+bool smooth_visual_hook(CPUState* c) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SNC_ITEMSMOOTH"); on = !(e && !strcmp(e, "0")); }
+    u32 vi_get_hz(void);
+    if (!on || vi_get_hz() <= 60) return false;                    /* (60 Hz: a step a field, stock to the bit) */
+    const u32 obj = (u32)c->gpr[3], out = (u32)c->gpr[4];
+    if (!okp(obj) || !okp(out)) return false;
+    const u32 body = r32(obj + 276);
+    if (!okp(body)) return false;
+    const float left = rfl(0x80303F6Cu), last = rfl(0x80303F68u);
+    if (!(left > 0.0f && last > 0.0f)) return false;              /* (the game's own branches) */
+    if (memcmp(ram(body + 96), ram(body + 224), 64)) return false; /* stepped: the game's own blend */
+    const float v[3] = {rfl(body + 528), rfl(body + 532), rfl(body + 536)};
+    if (v[0] == 0.0f && v[1] == 0.0f && v[2] == 0.0f) return false;
+    memmove(ram(out), ram(body + 96), 64);                        /* 0x800B37F4(out, cur) */
+    for (int k = 0; k < 3; k++) {                                  /* + velocity x left over (fmuls, fadds) */
+        const float d = v[k] * left;
+        wfl(out + 48 + 4 * k, rfl(out + 48 + 4 * k) + d);
+    }
+    wfl(out + 44, 0.0f); wfl(out + 60, 1.0f); wfl(out + 12, 0.0f); wfl(out + 28, 0.0f);   /* (its tail, 0x8008B8F0) */
+    c->pc = c->lr;                                                 /* blr: back to the caller */
+    g_snc_hook_goto = 1;
+    return true;
+}
+
+/* PUMPKIN BOMB SOUND ABOVE 60 Hz (2026-12-11, user: the bump sound "playing at odd times"; pumpkins are dropped very
+   often). A set-off pumpkin (EntityMine 0x802AECD0, its second state's update 0x80034C88, called every drawn field
+   with that field's dt) starts its sound (bank 00040003 sound 0, the karts' bump sound) on every update: 16 times
+   in its quarter second at 60 Hz, 61 at 240 Hz. Above 60 Hz it is started once per 60th of a second of its game time
+   instead (its own updates' dt added up), as at 60 Hz; at 60 Hz the game's code runs. SNC_MINESOUND=0 turns it off
+   (tests). Hooks: 0x80034C88 (r4 = the pumpkin, f1 = dt: adds the time) and 0x80034CB4 (the sound part: skipped
+   until a 60th has gone by). */
+static struct { u32 mine; float acc; u32 seen; bool play; } g_ms[32];
+static u32 g_ms_clock;
+static bool mine_sound_on(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SNC_MINESOUND"); on = !(e && !strcmp(e, "0")); }
+    u32 vi_get_hz(void);
+    return on && vi_get_hz() > 60;
+}
+bool smooth_mine_update(CPUState* c) {
+    if (!mine_sound_on()) return false;
+    const u32 mine = (u32)c->gpr[4];
+    const float dt = (float)c->fpr[1];
+    g_ms_clock++;
+    int k = -1, old = 0;
+    for (int i = 0; i < 32; i++) {
+        if (g_ms[i].mine == mine) { k = i; break; }
+        if (g_ms[i].seen < g_ms[old].seen) old = i;
+    }
+    if (k < 0 || g_ms_clock - g_ms[k].seen > 600) {               /* new (or not updated for a while): plays at once */
+        if (k < 0) k = old;
+        g_ms[k].mine = mine; g_ms[k].acc = 1.0f / 60.0f;
+    } else if (dt > 0.0f && dt < 0.1f) g_ms[k].acc += dt;
+    g_ms[k].seen = g_ms_clock;
+    g_ms[k].play = g_ms[k].acc >= 1.0f / 60.0f - 1e-4f;
+    if (g_ms[k].play) g_ms[k].acc -= 1.0f / 60.0f;
+    if (g_ms[k].acc > 1.0f / 60.0f) g_ms[k].acc = 0.0f;           /* (a long field: no catching up) */
+    return false;                                                  /* the update runs on */
+}
+bool smooth_mine_sound(CPUState* c) {
+    if (!mine_sound_on()) return false;
+    const u32 mine = (u32)c->gpr[31];                              /* (the update keeps the pumpkin in r31) */
+    for (int i = 0; i < 32; i++)
+        if (g_ms[i].mine == mine) {
+            if (g_ms[i].play) return false;                        /* its 60th: the sound starts */
+            c->pc = 0x80034CD4u; g_snc_hook_goto = 1;              /* not yet: past the sound's start */
+            return true;
+        }
+    return false;
+}
+
+/* (tests) SNC_PICKLOG=1: the sound scripts' "one of n, not the last" pick (0x8007EB78, after the random draw):
+   n, the draw, the list, its last, the random state - logged only */
+bool smooth_picklog(CPUState* c) {
+    static int on = -1; if (on < 0) on = getenv("SNC_PICKLOG") != NULL;
+    if (!on) return false;
+    u32 vi_fields32(void);
+    const u32 n = (u32)c->gpr[30], lst = (u32)c->gpr[28];
+    char b[64] = ""; int o = 0;
+    for (u32 i = 0; i <= n && i < 12 && okp(lst + i); i++) o += snprintf(b + o, sizeof b - (size_t)o, "%u ", *ram(lst + i));
+    extern u64 g_ax_lists;
+    fprintf(stderr, "pick: lists %llu n %u draw %u list [%s] slot %d state %08X lr %08X%c", (unsigned long long)g_ax_lists, n, (u32)c->gpr[3], b, (int)(s32)c->gpr[26],
+            r32(0x80303F88u), c->lr, 10);
+    return false;
+}
+
+/* (tests) SNC_PICKLOG=1: sound state changes (0x8007FDCC: profile r3, old r5, new r6) */
+bool smooth_statelog(CPUState* c) {
+    static int on = -1; if (on < 0) on = getenv("SNC_PICKLOG") != NULL;
+    if (!on) return false;
+    extern u64 vi_fields(void);
+    fprintf(stderr, "sndstate: field %llu profile %08X %d -> %d lr %08X%c", (unsigned long long)vi_fields(), (u32)c->gpr[3], (int)(s32)c->gpr[5], (int)(s32)c->gpr[6], c->lr, 10);
+    return false;
+}
+
+/* VOICE LINES FOLLOW THEIR RACER (user 2026-12-11: "shrek's boost voice line can get left behind. Happens most on
+   swamp" - also in the original game). A character's voice line (0x8007099C) is put at the kart's position once, when
+   it starts (0x8006D7D8 -> 0x801EABF0, velocity zero), and nothing moves it after: the kart's engine / effect sounds
+   are moved every frame (0x80049BEC, its 6 channels at kart +0xA38..), the voice is not. Driving fast (a boost: the
+   line is 1-2 s long) the kart leaves its own line behind. At the end of 0x80049BEC (0x80049C7C, r31 = the kart)
+   the kart's voice channel (the voice table *(r13-32440), slot kart +0xA90) gets the same move (0x8006F114: only
+   while that channel still plays). SNC_VOICEFOLLOW=0: the original behaviour. Sound only (no game state). */
+bool smooth_voice_follow(CPUState* c) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SNC_VOICEFOLLOW"); on = !(e && e[0] == '0'); if (e && e[0] == '2') on = 2; }
+    if (!on) return false;
+    const u32 kart = (u32)c->gpr[31], sda = (u32)c->gpr[13];
+    if (!okp(kart) || !r32(sda - 32436)) return false;          /* (voices not set up) */
+    const u32 table = r32(sda - 32440), slot = r32(kart + 0xA90);
+    if (!okp(table) || slot >= 64) return false;
+    const u32 h = r32(table + 4 * slot);
+    if (h == 0xFFFFFFFFu) return false;
+    u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;   /* (a call with every register kept:
+                                                                                       the player build has no tool.c) */
+    f64 fpr[32], ps1[32];
+    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    c->gpr[3] = h; c->gpr[4] = kart;
+    void m_call_guest(CPUState*, u32);
+    m_call_guest(c, 0x8006F114u);
+    memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);
+    c->cr = cr; c->lr = lr; c->ctr = ctr; c->xer = xer; c->pc = pc;
+    if (on == 2) {                                               /* (tests) SNC_VOICEFOLLOW=2: log each move */
+        extern u64 vi_fields(void);
+        fprintf(stderr, "voicefollow: field %llu kart %08X slot %u channel %08X%c", (unsigned long long)vi_fields(), kart, slot, h, 10);
+    }
+    return false;
+}
+

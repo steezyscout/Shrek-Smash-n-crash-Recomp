@@ -1349,6 +1349,18 @@ static void classlog(void) {
         if (c != cnt[k]) { cnt[k] = c; fprintf(stderr, "classlog: field %llu class %08X: %d (first %08X)%c", (unsigned long long)vi_fields(), cls[k], c, first, 10); }
         if (!first) { who[k] = 0; continue; }
         bool fresh = who[k] != first; who[k] = first;
+        {   /* (tests) SNC_CLASSLOG_DEREF=off,...: the objects the instance's pointers at those offsets name, their words too */
+            static int nd = -1; static u32 offs[4]; static u32 dsnap[4][4][64], dwho[4][4];
+            if (nd < 0) { nd = 0; const char* d = getenv("SNC_CLASSLOG_DEREF"); if (d) { char t[100]; snprintf(t, sizeof t, "%s", d); for (char* it = strtok(t, ","); it && nd < 4; it = strtok(NULL, ",")) offs[nd++] = (u32)strtoul(it, NULL, 16); } }
+            for (int q = 0; q < nd; q++) {
+                u32 o = rd32(first + offs[q]);
+                if (o < 0x80000000u || o >= SNC_GRAM_END - 256) continue;
+                bool fr = dwho[k][q] != o; dwho[k][q] = o;
+                for (int w = 0; w < 64; w++) { u32 v = rd32(o + 4u * w);
+                    if (!fr && v != dsnap[k][q][w]) fprintf(stderr, "classlog: field %llu [+%X] %08X +%X %08X -> %08X%c", (unsigned long long)vi_fields(), offs[q], o, w * 4, dsnap[k][q][w], v, 10);
+                    dsnap[k][q][w] = v; }
+            }
+        }
         for (int w = 1; w < 128; w++) { u32 v = rd32(first + 4u * w);
             if (!fresh && v != snap[k][w]) fprintf(stderr, "classlog: field %llu %08X +%X %08X -> %08X%c", (unsigned long long)vi_fields(), first, w * 4, snap[k][w], v, 10);
             snap[k][w] = v; }
@@ -1465,6 +1477,7 @@ static void hud_hats_tick(bool off) {
     const u64 now = SDL_GetTicksNS();
     if (shown && now - last_ns < 16000000ull) return;
     last_ns = now;
+    static int ut = -1; if (ut < 0) ut = getenv("SNC_UITIME") != NULL;   /* (tests) */
     float gfx_ui_wide(void); void gfx_ui_overlay_full(const u8* bgra, int w, int h, bool on);
     const int W = (int)(640.0f * gfx_ui_wide() + 0.5f) * S, H = 480 * S;
     if (!uid_begin(W, H)) return;
@@ -1484,6 +1497,7 @@ static void hud_hats_tick(bool off) {
     }
     gfx_ui_overlay_full(uid_end(), W, H, true);
     shown = true; sig_shown = sig;
+    if (ut) fprintf(stderr, "uitime: hud hats field %llu %.3f ms%c", (unsigned long long)vi_fields(), (SDL_GetTicksNS() - now) / 1e6, 10);
 }
 void ui_op_tick(void) {
     classlog(); classdiff(); boot_skip(); op_volume_apply_tick();

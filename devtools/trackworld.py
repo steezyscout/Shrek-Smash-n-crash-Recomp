@@ -154,6 +154,12 @@ BORDER_SMOOTH = False   # (SnC Track Editor, "ground_border": "smooth"; UX 13, u
 #                     staircase edge becomes 45-degree lines. Its quad keeps 4 points: the cut corner on the diagonal's middle
 #                     (BORDER_CUT: {(i, j): the grid corner cut}; trackbuild drops that point from the floor, the edge follows the cut)
 BORDER_CUT = {}
+BORDER_MARK = {}   # (SnC Track Editor, the Ground tool's Cut corners brush; "corners") {(i, j): True cut / False square}: by
+                   # hand, the cells not in it follow BORDER_SMOOTH (== the editor's ground.h cut_wanted)
+
+
+def _cut_wanted(c):
+    return BORDER_MARK.get(c, BORDER_SMOOTH)
 ROAD_LEVEL = False  # (SnC Track Editor, "ground_road_level") placed ground made level with the nearest roads (their
 #                     distance-weighted height), not blending into the natural ground's height away from them; not by
 #                     a race route that follows the ground (its sections lie "1e6" away)
@@ -179,6 +185,7 @@ OPEN = None   # (SnC Track Editor) f(section index) -> True beside an open road 
 OVERPASS_CLEAR = 4.0  # (SnC Track Editor) ground this far under a raised part's bottom is beneath a bridge, not under the
 #                       road: its edits act on it (height)
 UNDER_OPEN = 0.6
+EDGE_BAND = 1.0   # under a road, less than this inside its verge's edge: the edits apply (the seam seen; == ground.h)
 JOIN = None   # (SnC Track Editor, "Join to the road's edge") (cells, f(x, z), free(x, z)): placed cells joined to the roads and
               # trackbuild.join_snap (a corner: 0 on no road, (x, y, z) moved onto a road's edge, 2 on a road, left)
 FREE = None   # (SnC Track Editor, the Ground tool's Stitch mode, Unstitch) placed cells {(i, j)} whose corners are never
@@ -229,7 +236,9 @@ FRINGE = None  # (SnC Track Editor, soft texture edges) f(terrain tiles, Track) 
                # 4 alphas 0 .. 1, near)]: see-through quads over the ground, where a texture fades into the cells
                # beside it
 FRINGE_TILES = None   # what FRINGE gave for this build (testtrack.build sets it, level_model draws it)
-FRINGE_LIFT = 0.03    # they lie this far over the ground
+FRINGE_LIFT = 0.03    # they lie this far over the ground (a 6th item, (r, g, b): their colours multiplied by it - a tint,
+                      # or the colour-only paint's colour, texture "zz_colour", 0.03 higher still)
+TINT = None   # (SnC Track Editor, "paint_tint") f(terrain quad) -> (r, g, b) multiplied into its colours, or None
 PATHS = None   # (SnC Track Editor, the Ground tool's Paths) [(texture name, ribbon triangles [((x, z, u, v, alpha) * 3)])]:
                # painted paths, laid on the ground as drawn (testtrack.level_model, _path_faces), PATH_LIFT over it
 PATH_LIFT = 0.06      # (over the soft edges too)
@@ -265,6 +274,8 @@ def height(tr, x, z, verge, rise, free=False):
                 if EDIT:
                     g = EDIT(x, z, g)
                 return min(g, y), max(d, verge + 1.0)
+        if EDIT and d > verge - EDGE_BAND:
+            y = EDIT(x, z, y)
     else:
         t = _smooth((d - verge) / BLEND)
         base = max(hw, h) + rise if d < verge + 10 and not (SIDE and tr.last_raised) else hw + rise
@@ -274,7 +285,8 @@ def height(tr, x, z, verge, rise, free=False):
         if EDIT:
             y = EDIT(x, z, y)
     if CUT:
-        c = CUT(tr, x, z, tr.last, y, True) if free else CUT(tr, x, z, tr.last, y)
+        band = verge - EDGE_BAND < d <= verge + 0.5       # (the seam: no cut from the road either, == ground.h)
+        c = CUT(tr, x, z, tr.last, y, True if free else 'band' if band else False)
         if c is not None and c[0] < y - 0.01:
             return c[0], (max(d, verge + 1.0) if c[1] else d)    # (shows: not under the road, drawn)
     return y, d
@@ -354,7 +366,7 @@ def terrain(fr, verge, rise):
                     continue
                 if not all((i + a, j + b) in H and ok((i + a, j + b)) for a in range(k + 1) for b in range(k + 1)):
                     continue
-                if BORDER_SMOOTH and any(sum(1 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))
+                if (BORDER_SMOOTH or BORDER_MARK) and any(_cut_wanted((ci, cj)) and sum(1 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))
                                              if not ({(ci + (1 if a else -1), cj), (ci, cj + (1 if b else -1)), (ci + (1 if a else -1), cj + (1 if b else -1))} & CELLS)) == 1
                                          for ci, cj in cells):
                     continue                              # (a cell of it would be cut: smooth border)
@@ -371,7 +383,7 @@ def terrain(fr, verge, rise):
             if (i, j) in merged:
                 k = merged[i, j]
                 P = [((i + a * k) * CELL, H[i + a * k, j + b * k], (j + b * k) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
-                uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
+                uv = ground_uv(P)
                 near = min(D[i + a, j + b] for a in (0, k) for b in (0, k)) < verge + NEAR
                 tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))
                 continue
@@ -380,17 +392,19 @@ def terrain(fr, verge, rise):
             if (i, j) in jc and all(js[i + a, j + b] != 0 for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))):
                 continue                                  # joined and all on a road (its corners moved onto the edge)
             P = [((i + a) * CELL, H[i + a, j + b], (j + b) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
-            if BORDER_SMOOTH and (i, j) not in jc:
+            if _cut_wanted((i, j)) and ((i, j) not in jc or BORDER_MARK.get((i, j)) is True):   # (painted: a joined cell too,
                 outer = [k for k, (a, b) in enumerate(((0, 0), (0, 1), (1, 1), (1, 0)))
                          if not ({(i + (1 if a else -1), j), (i, j + (1 if b else -1)), (i + (1 if a else -1), j + (1 if b else -1))} & CELLS)]
                 if len(outer) == 1:
                     k = outer[0]
                     a, b = ((0, 0), (0, 1), (1, 1), (1, 0))[k]
-                    if D[i + a, j + b] >= verge + CELL and (i + a, j + b) not in jf:   # (away from the roads)
+                    hand = BORDER_MARK.get((i, j)) is True          # (painted cut: past the verge's edge, unstitched too;
+                    moved = (i, j) in jc and js.get((i + a, j + b), 0) != 0   #  not a corner moved onto a road's edge)
+                    if D[i + a, j + b] >= verge + (0.5 if hand else CELL) and (hand or (i + a, j + b) not in jf) and not moved:
                         p0, p1 = P[k - 1], P[(k + 1) % 4]
                         P[k] = ((p0[0] + p1[0]) / 2, (p0[1] + p1[1]) / 2, (p0[2] + p1[2]) / 2)
                         BORDER_CUT[i, j] = (i + a, j + b)
-            uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
+            uv = ground_uv(P)
             near = min(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge + NEAR
             tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))
         under = {(round(i * CELL, 2), round(j * CELL, 2)) for (i, j), dd in D.items() if dd <= verge + 0.5}
@@ -412,10 +426,29 @@ def terrain(fr, verge, rise):
         for j in range(nz):
             # (a cell under the road ribbon is kept too, as above)
             P = [(x0 + (i + a) * CELL, H[i + a, j + b], z0 + (j + b) * CELL) for a, b in ((0, 0), (0, 1), (1, 1), (1, 0))]
-            uv = [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
+            uv = ground_uv(P)
             near = min(D[i, j], D[i + 1, j], D[i, j + 1], D[i + 1, j + 1]) < verge + NEAR
             tiles.setdefault((i // tn, j // tn), []).append((tuple(P), tuple(uv), near))
     return _up(tiles), tr, under
+
+
+STEEP_NY = 0.6   # a ground quad steeper than this (its normal's y under it: ~53 degrees) is textured as a wall is
+
+
+def ground_uv(P):
+    """A ground quad's uvs (GRASS_UV units a repeat): seen from above (x, z); a steep one - stitched up to a road far
+    above or below, a cliff - from its side, (z, -y) or (x, -y) by which way it faces, so its texture is not stretched
+    down the slope (user 2026-12-11: "Stitching when their is a big elevation difference stretches ground polygons
+    which makes the texture look stretched"). The editor's ground_uv_axis does the same."""
+    (x0, y0, z0), (x1, y1, z1), (x2, y2, z2), (x3, y3, z3) = P[:4]
+    ux, uy, uz, vx, vy, vz = x2 - x0, y2 - y0, z2 - z0, x3 - x1, y3 - y1, z3 - z1
+    nx, ny, nz = uy * vz - uz * vy, uz * vx - ux * vz, ux * vy - uy * vx
+    ln = math.sqrt(nx * nx + ny * ny + nz * nz)
+    if ln < 1e-9 or abs(ny) >= STEEP_NY * ln:
+        return [(p[0] / GRASS_UV, p[2] / GRASS_UV) for p in P]
+    if abs(nx) >= abs(nz):
+        return [(p[2] / GRASS_UV, -p[1] / GRASS_UV) for p in P]
+    return [(p[0] / GRASS_UV, -p[1] / GRASS_UV) for p in P]
 
 
 def join_move(p):

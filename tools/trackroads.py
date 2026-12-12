@@ -2384,7 +2384,8 @@ class Network:
                 if v < lim:
                     lim = v
                     out = (v, True)
-            for d in range(-3, 4) if not free else ():      # (free: a joined corner on no road, not under these)
+            for d in range(-3, 4) if not free else ():      # (free: a joined corner on no road, not under these; 'band':
+                                                            #  under the verge's edge, Wd.EDGE_BAND - the edits move it)
                 i = (i0 + d) % a0.n if a0.closed else i0 + d
                 if not 0 <= i < a0.n:
                     continue
@@ -2393,7 +2394,8 @@ class Network:
                 if math.hypot(c[0] - x, c[2] - z) <= vmax[g] + 0.5 and hs[g] - under[g] < lim:
                     lim = hs[g] - under[g]
                     out = (lim, False)
-            if not stacked or free:                      # (free: no cut from roads stacked over each other either;
+            if not stacked or (free and free != 'band'):  # (free: no cut from roads stacked over each other either -
+                                                         #  'band', the seam by a verge's edge: still these;
                 return out                               #  2026-12-09, == the editor's ground.h)
             c0 = fr[g0][0]
             cx, cz = int(x // 40), int(z // 40)

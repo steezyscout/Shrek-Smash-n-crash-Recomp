@@ -217,6 +217,10 @@ void packsizes_skin(u32 atomic, u8* ltm, u8* palette) {
    no scaling of its own. (Scaling the bones after they were made scaled the ones made from an already scaled parent
    twice: the game remakes only the bones from the first changed one on.) */
 void packsizes_bones(CPUState* c) {
+    {   static u32 tm = 1; if (tm == 1) { const char* e = getenv("SNC_MODELTRACE"); tm = e ? (u32)strtoul(e, NULL, 16) : 0; }   /* (tests) */
+        if (tm && c->gpr[27] == tm) { const u32 W = r32(tm + 0x44);
+            fprintf(stderr, "modeltrace: field %llu tick %u acc %.5f last %.5f lr %08X r4 %u pos %.3f %.3f %.3f%c", (unsigned long long)vi_fields(), r32(0x803EE16Cu),
+                    rfl(0x80303F6Cu), rfl(0x80303F68u), (u32)c->lr, (u32)c->gpr[26], rfl(W + 48), rfl(W + 52), rfl(W + 56), 10); } }
     static int en = -1; if (en < 0) en = !(getenv("SNC_PACKBONES") && !strcmp(getenv("SNC_PACKBONES"), "0"));   /* (tests: 0 = the old way) */
     if (!g_ns || !on() || !en) return;
     const u32 model = c->gpr[27];

@@ -370,6 +370,15 @@ static bool eligible(CPUState* c, SkinPayload* p) {
         if (ltm && gp(fr + 80 + 63)) memcpy(p->ltm, ltm, 64); else memset(p->ltm, 0, 64);
         p->frame = g_game_frame; p->dt = g_game_dt; p->atomic = c->gpr[30];
     }
+    {   void tickprobe(int kind, u32 key, u64 h, const float* pos);   /* (tests) SNC_TICKPROBE */
+        static int tp = -1; if (tp < 0) tp = getenv("SNC_TICKPROBE") != NULL;
+        if (tp) { u64 h = 1469598103934665603ull; for (u32 i = 0; i < 2048; i += 8) { u64 v; memcpy(&v, p->palette + i, 8); h = (h ^ v) * 1099511628211ull; }
+                  for (u32 i = 0; i < 64; i += 8) { u64 v; memcpy(&v, p->ltm + i, 8); h = (h ^ v) * 1099511628211ull; }
+                  float q[3]; for (int k = 0; k < 3; k++) q[k] = fbe(p->ltm + 48 + 4 * k); tickprobe(0, p->atomic, h, q);
+                  static u32 key = 1; if (key == 1) { const char* e = getenv("SNC_TICKPROBE_KEY"); key = e ? (u32)strtoul(e, NULL, 16) : 0; }
+                  if (key == p->atomic) { fprintf(stderr, "tpkey: field %llu tick %u", (unsigned long long)vi_fields(), r32(0x803EE16Cu));
+                      for (int b = 0; b < 6; b++) fprintf(stderr, " %.3f %.3f %.3f", fbe(p->palette + 64 * b + 48), fbe(p->palette + 64 * b + 52), fbe(p->palette + 64 * b + 56));
+                      fprintf(stderr, "%c", 10); } } }
     p->ground = kart_ground(p->ltm);
     {   void packsizes_skin(u32 atomic, u8* ltm, u8* palette); packsizes_skin(p->atomic, p->ltm, p->palette); }   /* (packs' sizes) */
     p->hat = hat_of_atomic(p->atomic, p->frame, &p->ctype);
@@ -454,3 +463,40 @@ void skin_report(void) {
 
 /* netplay (net.c): the payload sequence number goes into the GX stream (guest RAM) with every native call */
 void skin_port(void (*add)(void*, size_t)) { add(&g_pay_n, sizeof g_pay_n); }
+
+/* (tests) SNC_TICKPROBE=<field>: which drawn objects change only on the game's logic ticks (60 a second) and which
+   between them too. kind 0 = a skinned atomic's palette, 1 = a rigid atomic's world matrix (natom.c); key = the
+   atomic / matrix address, h = a hash of what is drawn. At that field: a table of the objects that changed. */
+void tickprobe(int kind, u32 key, u64 h, const float* pos) {
+    static int on = -1; static u64 at;
+    if (on < 0) { const char* e = getenv("SNC_TICKPROBE"); on = e && *e; at = on ? strtoull(e, NULL, 10) : 0; }
+    if (!on) return;
+    enum { N = 2048 };
+    static struct { u32 key; int kind; u64 h; u32 tick; u32 calls, ct, cn, same, pt, pn, rev; float p[3], d, dt, dn, v[3]; } t[N];
+    static int done;
+    u32 tick = r32(0x803EE16Cu);
+    u32 i = (key * 2654435761u >> 21) % N;
+    for (int k = 0; k < N && t[i].key && (t[i].key != key || t[i].kind != kind); k++) i = (i + 1) % N;
+    if (!t[i].key) { t[i].key = key; t[i].kind = kind; t[i].h = h; t[i].tick = tick; }
+    if (t[i].key == key && t[i].kind == kind) {
+        t[i].calls++;
+        if (h != t[i].h) { if (tick != t[i].tick) t[i].ct++; else t[i].cn++; }
+        else t[i].same++;
+        if (pos && t[i].calls > 1 && (pos[0] != t[i].p[0] || pos[1] != t[i].p[1] || pos[2] != t[i].p[2])) {
+            if (tick != t[i].tick) t[i].pt++; else t[i].pn++;
+            float dx = pos[0] - t[i].p[0], dy = pos[1] - t[i].p[1], dz = pos[2] - t[i].p[2], m = sqrtf(dx * dx + dy * dy + dz * dz); t[i].d += m;
+            if (tick != t[i].tick) t[i].dt += m; else t[i].dn += m;
+            if (dx * t[i].v[0] + dy * t[i].v[1] + dz * t[i].v[2] < 0) t[i].rev++;      /* went back against the last step */
+            t[i].v[0] = dx; t[i].v[1] = dy; t[i].v[2] = dz; }
+        {   static u32 tk = 1; if (tk == 1) { const char* e = getenv("SNC_TICKPROBE_TRACE"); tk = e ? (u32)strtoul(e, NULL, 16) : 0; }
+            if (tk && key == tk && pos) fprintf(stderr, "tptrace: field %llu tick %u kind %d %.3f %.3f %.3f%c", (unsigned long long)vi_fields(), tick, kind, pos[0], pos[1], pos[2], 10); }
+        t[i].h = h; t[i].tick = tick;
+        if (pos) memcpy(t[i].p, pos, 12);
+    }
+    if (!done && vi_fields() >= at) {
+        done = 1;
+        fprintf(stderr, "tickprobe at field %llu (tick %u): kind key calls changed-on-tick changed-between same pos%c", (unsigned long long)vi_fields(), tick, 10);
+        for (u32 k = 0; k < N; k++) if (t[k].key && (t[k].ct || t[k].cn))
+            fprintf(stderr, "tickprobe: %d %08X %u %u %u %u  %.1f %.1f %.1f  pos-on-tick %u pos-between %u moved %.1f on-tick %.1f between %.1f back %u%c", t[k].kind, t[k].key, t[k].calls, t[k].ct, t[k].cn, t[k].same, t[k].p[0], t[k].p[1], t[k].p[2], t[k].pt, t[k].pn, t[k].d, t[k].dt, t[k].dn, t[k].rev, 10);
+    }
+}

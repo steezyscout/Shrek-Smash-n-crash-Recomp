@@ -8,6 +8,8 @@
 
 namespace gnd {
 static const float MARGIN = 380.0f, BLEND = 140.0f, HILLS_FROM = 230.0f, UNDER_ROAD = 2.5f, UNDER_OPEN = 0.6f;
+static const float EDGE_BAND = 1.0f;   // corners under a road less than this inside its verge's edge take the edits (the seam
+                                       // you see; user 2026-12-10: a corner by the road "can't be raised, lowered"; trackworld)
 static const float REACH = 240.0f, TGRID = 40.0f;                 // trackworld.Track.near
 static const float CUT_SLOPE = 1.2f, PIT_ABOVE_CATCH = 6.0f, PIT_SLOPE = 2.5f;   // trackroads
 static const float OVERPASS_CLEAR = 4.0f;   // (trackworld.OVERPASS_CLEAR) ground this far under a raised part's bottom: beneath a bridge
@@ -220,7 +222,7 @@ struct Ground {
                     for (int r = 0; r < k && good; r++) {
                         const int ca = a + p, cb = b + r;
                         if (!cell_placed(ca, cb) || cell_gk(ca, cb) != k || cell_back(ca, cb) != back) { good = false; break; }
-                        if (smooth_border) {                     // (a cell of it would be cut: trackworld's count)
+                        if (any_cut() && cut_wanted(ca, cb)) {   // (a cell of it would be cut: trackworld's count)
                             int n = 0;
                             for (auto& c : C4) {
                                 const int da = c[0] ? 1 : -1, db = c[1] ? 1 : -1;
@@ -261,8 +263,11 @@ struct Ground {
     // the smooth border's cut (trackworld.BORDER_SMOOTH): the corner (0 (0, 0), 1 (1, 0), 2 (1, 1), 3 (0, 1)) of a placed cell
     // at an outside corner of the placed ground - its two sides and the cell across it empty, the only such corner, away from
     // the roads, not joined - or -1
+    std::map<std::pair<int, int>, char> cmark;   // (apply: GroundEdits.corner - cut or kept square by hand)
+    bool any_cut() const { return placed && (smooth_border || !cmark.empty()); }
+    bool cut_wanted(int a, int b) const { auto it = cmark.find({i0 + a, j0 + b}); return it != cmark.end() ? it->second != 0 : smooth_border; }
     int cut_corner(int a, int b) const {
-        if (!smooth_border || !placed || D.empty()) return -1;
+        if (!any_cut() || D.empty() || !cut_wanted(a, b)) return -1;
         static const int C4[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
         int k0 = -1, n = 0;
         for (int k = 0; k < 4; k++) {
@@ -271,7 +276,10 @@ struct Ground {
         }
         if (n != 1) return -1;
         const int v = vi(a + C4[k0][0], b + C4[k0][1]);
-        if ((!jm.empty() && jm[v]) || (!jfree.empty() && jfree[v]) || D[v] < V + GROUND_CELL) return -1;
+        // (painted "cut" by hand: anywhere past the verge's edge, unstitched corners too - user 2026-12-10, "Many ground
+        //  polygons can't be cut even when there's no road close to them"; the automatic rule keeps a cell from the roads)
+        auto it = cmark.find({i0 + a, j0 + b}); const bool hand = it != cmark.end() && it->second;
+        if ((!jm.empty() && jm[v]) || (!hand && !jfree.empty() && jfree[v]) || D[v] < V + (hand ? 0.5f : GROUND_CELL)) return -1;
         return k0;
     }
     // a cell's corners as drawn (vpos; a cut corner on the middle of the diagonal: the cell a triangle)
@@ -498,6 +506,7 @@ struct Ground {
                       : (float)(base + (gnd::natural(x, z, placed ? 0.0 : d) - base) * tt);   // (placed: no hills, trackworld.HILLS)
                 }
                 B[vi(a, b)] = y; D[vi(a, b)] = d;
+                const bool band = !fr && d <= V + 0.5f && d > V - gnd::EDGE_BAND;   // (the seam: no cut from the road, like fr)
                 // the cut (trackroads.Network.ground_cut): its limit; the ground is min(ground, limit)
                 float lim = std::numeric_limits<float>::infinity();
                 char shw = 0;                                               // (the lowest limit's: shows)
@@ -522,7 +531,7 @@ struct Ground {
                     (A0.in_gap[i0s] || (A0.gap[i0s % A0.segs] && A0.gap[((i0s - 1) % A0.segs + A0.segs) % A0.segs])))
                     low(floor_y + gnd::PIT_SLOPE * std::max(0.0f, std::hypot(s0.x - x, s0.z - z) - s0.vmax - 1.0f), 1);
                 const int base0 = g0 - s0.i;                                // (the road's first section)
-                for (int dd = fr ? 4 : -3; dd <= 3; dd++) {                 // (joined, on no road: not under these sections)
+                for (int dd = fr || band ? 4 : -3; dd <= 3; dd++) {                 // (joined, on no road: not under these sections)
                     int i = A0.closed ? ((i0s + dd) % A0.n + A0.n) % A0.n : i0s + dd;
                     if (i < 0 || i >= A0.n) continue;
                     const Sec& c = S[base0 + i];
@@ -532,7 +541,7 @@ struct Ground {
                 // either; 2026-12-09, user: "Can't raise ground on camera position 410 11 -40": the road's raised part
                 // at y 54 is the nearest there, so its own low open end at y 9 counted as another road under it and
                 // held the ground past that end; trackroads.ground_cut the same)
-                if (stacked && !fr) {
+                if (stacked && !fr) {                                       // (the seam too: roads stacked over it still cut)
                     const int r = (int)(creach / gnd::TGRID) + 1, cx = (int)std::floor(x / gnd::TGRID), cz = (int)std::floor(z / gnd::TGRID);
                     for (int gx = cx - r; gx <= cx + r; gx++)
                         for (int gz = cz - r; gz <= cz + r; gz++) {
@@ -574,8 +583,8 @@ struct Ground {
                 for (int b = b0; b <= b1; b++) {
                     const double x = (double)x0 + a * C, z = (double)z0 + b * C, dx = x - e.x, dz = z - e.z;
                     if (dx > e.R || dx < -e.R || dz > e.R || dz < -e.R) continue;
-                    const double r = terrain_r(e.kind, dx * e.cs - dz * e.sn, dx * e.sn + dz * e.cs, e.a, e.b);
-                    if (r < 1.0) acc[vi(a, b)] += e.h * terrain_f(e.kind, r, e.top, e.steps);
+                    const double u = dx * e.cs - dz * e.sn, v = dx * e.sn + dz * e.cs;
+                    acc[vi(a, b)] += terrain_add(e, u, v, terrain_r(e.kind, u, v, e.a, e.b));
                 }
         }
         for (size_t k = 0; k < B.size(); k++) {
@@ -596,14 +605,16 @@ struct Ground {
     }
 
     // a vertex's height before the cut, with the edits (trackbuild.ground_edits: at a vertex, its own edit)
+    bool held(int v) const { return under[v] && D[v] <= V - gnd::EDGE_BAND; }   // (under a road, the edits left out)
     float edited(int a, int b, const GroundEdits& g) const {
         const std::pair<int, int> k{i0 + a, j0 + b};
-        if (under[vi(a, b)]) return B[vi(a, b)];
+        if (held(vi(a, b))) return B[vi(a, b)];
         if (auto it = g.level.find(k); it != g.level.end()) return it->second;
         if (auto it = g.raise.find(k); it != g.raise.end()) return B[vi(a, b)] + it->second;
         return B[vi(a, b)];
     }
     void apply(const GroundEdits& g) {
+        cmark = g.corner;
         H.assign(B.size(), 0);
         if (B.empty()) return;                           // (no roads yet: no ground grid - a new track)
         Ds = D;
@@ -715,7 +726,8 @@ struct Ground {
 // the play area's visible edge (trackbuild.edge_geometry): quads, both faces drawn; style 1 a fence, 2 rocks
 static const float FENCE_H = 5.0f;
 struct EdgeQuad { V3 p[4]; float uv[4][2]; };
-static inline std::vector<EdgeQuad> edge_geometry(int style, const std::vector<std::array<V3, 2>>& segs, const std::vector<std::array<V3, 2>>& outw, const Ground& G) {
+static inline std::vector<EdgeQuad> edge_geometry(int style, const std::vector<std::array<V3, 2>>& segs, const std::vector<std::array<V3, 2>>& outw, const Ground& G,
+                                                  const std::vector<EdgeSet>* sets = nullptr) {
     std::vector<EdgeQuad> out;
     auto ground = [&](float x, float z, float dflt) { float y; return G.at(x, z, &y) ? y : dflt; };
     for (size_t s = 0; s < segs.size() && s < outw.size(); s++) {
@@ -723,9 +735,13 @@ static inline std::vector<EdgeQuad> edge_geometry(int style, const std::vector<s
         const float ln = std::hypot(b.x - a.x, b.z - a.z);
         if (ln < 0.05f) continue;
         const float ya = ground(a.x, a.z, a.y), yb = ground(b.x, b.z, b.y);
-        if (style == 1) {
+        // (its own settings - the Edges mode - else the style's: a fence FENCE_H high, rocks 6-14; their foot 0.5 / 1.5 under)
+        const int st = sets && s < sets->size() ? (*sets)[s].style : style;
+        const float fh = sets && s < sets->size() ? (*sets)[s].h : st == 1 ? FENCE_H : 10.0f, dp = sets && s < sets->size() ? (*sets)[s].depth : st == 1 ? 0.5f : 1.5f;
+        if (st == 0) continue;
+        if (st == 1) {
             const float k = std::max(1.0f, std::nearbyint(ln / 10.0f));
-            out.push_back(EdgeQuad{{{a.x, ya - 0.5f, a.z}, {b.x, yb - 0.5f, b.z}, {b.x, yb + FENCE_H, b.z}, {a.x, ya + FENCE_H, a.z}}, {{0, 1}, {k, 1}, {k, 0}, {0, 0}}});
+            out.push_back(EdgeQuad{{{a.x, ya - dp, a.z}, {b.x, yb - dp, b.z}, {b.x, yb + fh, b.z}, {a.x, ya + fh, a.z}}, {{0, 1}, {k, 1}, {k, 0}, {0, 0}}});
             continue;
         }
         const float k = std::max(1.0f, std::nearbyint(ln / 16.0f));
@@ -736,7 +752,9 @@ static inline std::vector<EdgeQuad> edge_geometry(int style, const std::vector<s
             const float h1 = (float)gnd::hash(ix, iz, 11), h2 = (float)gnd::hash(ix, iz, 12), h3 = (float)gnd::hash(ix, iz, 13);
             const float tx = p.x + n.x * (2.0f + 1.5f * h2), tz = p.z + n.z * (2.0f + 1.5f * h2);
             const float fx = p.x + n.x * (7.0f + 2.0f * h3), fz = p.z + n.z * (7.0f + 2.0f * h3);
-            P[e][0] = V3{p.x, y - 1.5f, p.z}; P[e][1] = V3{tx, y + 6.0f + 8.0f * h1, tz}; P[e][2] = V3{fx, ground(fx, fz, y) - 1.5f, fz};
+            // (the foot outside at the edge's own height: past the placed ground the land can lie far below - user 2026-12-10,
+            //  "many of the walls stretch downwards into the void")
+            P[e][0] = V3{p.x, y - dp, p.z}; P[e][1] = V3{tx, y + fh * (0.6f + 0.8f * h1), tz}; P[e][2] = V3{fx, y - dp, fz};
         }
         const V3 &ia = P[0][0], &ta = P[0][1], &oa = P[0][2], &ib = P[1][0], &tb = P[1][1], &ob = P[1][2];
         out.push_back(EdgeQuad{{ia, ib, tb, ta}, {{0, (tb.y - ib.y) / 12.0f}, {k, (tb.y - ib.y) / 12.0f}, {k, 0}, {0, 0}}});
@@ -760,9 +778,11 @@ static inline bool ground_is_cell(const GroundEdits& g, int i, int j) { return g
 static inline void ground_tidy_cell(GroundEdits& g, const std::pair<int, int>& k) {
     if (!GROUND_TIDY) return;
     g.paint.erase(k);
+    g.colour.erase(k);
     g.surf.erase(k);
     g.join.erase(k);
     g.free.erase(k);
+    for (int s = 0; s < 4; s++) g.edges.erase({k.first, k.second, s});
     for (int a = 0; a <= 1; a++)
         for (int b = 0; b <= 1; b++) {
             const int i = k.first + a, j = k.second + b;
@@ -780,8 +800,10 @@ static inline bool ground_remove_cell(GroundEdits& g, const std::pair<int, int>&
     if (!g.cells.erase(k) && !shp) return false;
     if (shp) g.unshape.insert(k);
     g.back.erase(k);
+    g.corner.erase(k);
     g.join.erase(k);
     g.free.erase(k);
+    for (int s = 0; s < 4; s++) g.edges.erase({k.first, k.second, s});
     g.surf.erase(k);
     g.coarse.erase(k);
     ground_tidy_cell(g, k);
@@ -1062,11 +1084,21 @@ static inline void path_grid(const std::vector<std::array<PathV, 3>>& rb, std::m
             for (int j = (int)std::floor(z0 / PATH_GRID); j <= (int)std::floor(z1 / PATH_GRID); j++) grid[{i, j}].push_back(n);
     }
 }
+// the Texture brush / Area paint's paint_k for the colour layer (GroundEdits.colour): PAINT_COLOUR + the colour's index; a
+// colour of opacity 0 takes the layer off
+static const int PAINT_COLOUR = 1 << 20;
+static inline bool ground_colour_cell(GroundEdits& g, const std::pair<int, int>& k, int c) {
+    if (c < 0 || c >= (int)g.colours.size() || g.colours[c].a == 0) return g.colour.erase(k) > 0;
+    auto it = g.colour.find(k);
+    if (it != g.colour.end() && it->second == c) return false;
+    g.colour[k] = c; return true;
+}
 enum GroundBrush { GB_RAISE, GB_LOWER, GB_FLATTEN, GB_SMOOTH, GB_PAINT, GB_ERASE, GB_PLACE, GB_REMOVE, GB_ROUGHEN, GB_PATH, GB_RAMP,
                    GB_STITCH, GB_UNSTITCH,        // (the Stitch mode's two: ground_stitch_brush, not ground_brush)
                    GB_SCENERY, GB_SURFACE,        // (2026-12-08: Scenery - placed cells made backdrop, paint_k 1 / 0 (Alt) back to
                                                   // driven ground; Surface - paint_k the surface code, -1 (Alt) the default again)
-                   GB_GRID };                     // (2026-12-09: Grid size - paint_k the group's k, 1 the Ground grid's own)
+                   GB_GRID,                       // (2026-12-09: Grid size - paint_k the group's k, 1 the Ground grid's own)
+                   GB_CORNER };                   // (2026-12-10: Cut corners - paint_k 1 cut, 0 (Alt) square)                     // (2026-12-09: Grid size - paint_k the group's k, 1 the Ground grid's own)
 static inline void ground_regrid(GroundEdits& g, float from, float to);
 // a placed cell's square: its ground group's block (k cells across), else the cell itself (k 1)
 static inline void ground_square_of(const GroundEdits& g, int i, int j, int* bi, int* bj, int* k) {
@@ -1171,12 +1203,61 @@ static inline bool ground_brush(const Ground& G, GroundEdits& g, int kind, float
         bool changed = false;                             // Grid size) whose middle is under the brush
         const int k = std::max(1, paint_k);
         const float S = C * k, rr = std::max(r, S * 0.5f);   // (a brush smaller than a square still places the one under it)
+        std::vector<std::pair<int, int>> fresh;           // (the cells placed now)
         for (int I = (int)std::floor((x - rr) / S); I <= (int)std::floor((x + rr) / S); I++)
             for (int J = (int)std::floor((z - rr) / S); J <= (int)std::floor((z + rr) / S); J++) {
                 const bool in = std::hypot((I + 0.5f) * S - x, (J + 0.5f) * S - z) <= rr ||
                                 ((int)std::floor(x / S) == I && (int)std::floor(z / S) == J);
-                if (in) changed |= ground_place_square(g, I, J, k) > 0;
+                if (!in) continue;
+                std::vector<std::pair<int, int>> was;
+                for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) if (!g.cells.count({I * k + a, J * k + b})) was.push_back({I * k + a, J * k + b});
+                if (ground_place_square(g, I, J, k) > 0) { changed = true; for (auto& c : was) if (g.cells.count(c)) fresh.push_back(c); }
             }
+        // (new ground beside ground already there: its new corners at that ground's height - the near corners weighed
+        //  more - not the natural ground's, which can be far lower; user 2026-12-10: "new ground should roughly be placed
+        //  on the same height as the neighboring ground". Off with "New ground at the roads' height"; set as level edits,
+        //  so the export makes the same)
+        if (!fresh.empty() && !G.road_level) {
+            std::set<std::pair<int, int>> fs(fresh.begin(), fresh.end());
+            auto old_cell = [&](int i, int j) { return g.cells.count({i, j}) && !fs.count({i, j}); };
+            auto old_vert = [&](int i, int j) { return old_cell(i - 1, j - 1) || old_cell(i, j - 1) || old_cell(i - 1, j) || old_cell(i, j); };
+            auto vert_y = [&](int i, int j, float* y) {   // (a corner of the ground already there: as drawn, or its level edit)
+                if (auto it = g.level.find({i, j}); it != g.level.end()) { *y = it->second; return true; }
+                const int a = i - G.i0, b = j - G.j0;
+                if (G.B.empty() || a < 0 || b < 0 || a > G.nx || b > G.nz) return false;
+                *y = std::min(G.edited(a, b, g), G.cap.empty() ? 1e30f : G.cap[G.vi(a, b)]); return true;
+            };
+            // (in rings out from that ground: a corner takes the corners near it already set, so a wide square comes out
+            //  level with it all the way across)
+            const int R = 3; std::set<std::pair<int, int>> todo, src;
+            for (auto& c : fresh) for (int q = 0; q < 4; q++) {
+                const std::pair<int, int> v{c.first + (q & 1), c.second + (q >> 1)};
+                if (!old_vert(v.first, v.second) && !g.level.count(v) && !g.raise.count(v)) todo.insert(v);
+            }
+            std::map<std::pair<int, int>, float> set_y;
+            for (int pass = 0; pass < 64 && !todo.empty(); pass++) {
+                std::vector<std::pair<std::pair<int, int>, float>> now;
+                for (auto& v : todo) {
+                    double sw = 0, sy = 0;
+                    for (int di = -R; di <= R; di++) for (int dj = -R; dj <= R; dj++) {
+                        if (!di && !dj) continue;
+                        const std::pair<int, int> u{v.first + di, v.second + dj}; float y;
+                        if (auto it = set_y.find(u); it != set_y.end()) y = it->second;
+                        else if (!old_vert(u.first, u.second) || !vert_y(u.first, u.second, &y)) continue;
+                        const double w = 1.0 / (di * di + dj * dj); sw += w; sy += w * y;
+                    }
+                    if (sw > 0) now.push_back({v, (float)(sy / sw)});
+                }
+                if (now.empty()) break;                       // (no ground near: the natural ground's height)
+                for (auto& [v, ty] : now) { set_y[v] = ty; todo.erase(v); }
+            }
+            for (auto& [v, ty] : set_y) {
+                const int a = v.first - G.i0, b = v.second - G.j0;
+                const bool in = !G.B.empty() && a >= 0 && b >= 0 && a <= G.nx && b <= G.nz;
+                if (in && std::fabs(G.B[G.vi(a, b)] - ty) < 0.5f) continue;   // (as made already)
+                g.level[v] = ty;
+            }
+        }
         return changed;
     }
     if (kind == GB_REMOVE) {                              // the cells whose middle is under the brush; a bigger square (a
@@ -1200,6 +1281,19 @@ static inline bool ground_brush(const Ground& G, GroundEdits& g, int kind, float
                 const bool in = std::hypot((i + 0.5f) * C - x, (j + 0.5f) * C - z) <= rr ||
                                 ((int)std::floor(x / C) == i && (int)std::floor(z / C) == j);
                 if (in && g.cells.count({i, j})) changed |= ground_set_block(g, {i, j}, paint_k);
+            }
+        return changed;
+    }
+    if (kind == GB_CORNER) {                              // placed cells' outside corners cut (paint_k 1) or kept square (0)
+        bool changed = false;
+        const float rr = std::max(r, C * 0.5f);
+        for (int i = (int)std::floor((x - rr) / C); i <= (int)std::floor((x + rr) / C); i++)
+            for (int j = (int)std::floor((z - rr) / C); j <= (int)std::floor((z + rr) / C); j++) {
+                const bool in = std::hypot((i + 0.5f) * C - x, (j + 0.5f) * C - z) <= rr ||
+                                ((int)std::floor(x / C) == i && (int)std::floor(z / C) == j);
+                if (!in || !ground_is_cell(g, i, j)) continue;   // (a terrain shape's own ground too: user 2026-12-11, "Cut
+                auto it = g.corner.find({i, j});                 //  corners brush doesn't work on put down ground shapes")
+                if (it == g.corner.end() || it->second != (char)(paint_k ? 1 : 0)) { g.corner[{i, j}] = paint_k ? 1 : 0; changed = true; }
             }
         return changed;
     }
@@ -1234,8 +1328,9 @@ static inline bool ground_brush(const Ground& G, GroundEdits& g, int kind, float
             for (int j = ja; j <= jb; j++) {
                 if (std::hypot((i + 0.5f) * C - x, (j + 0.5f) * C - z) > r) continue;
                 if (kind == GB_PAINT && (!G.inside(i, j) || !G.inside(i + 1, j + 1) || !G.cell_shown(i - G.i0, j - G.j0))) continue;   // (under a road: never seen)
-                if (kind == GB_PAINT) { auto& v = g.paint[{i, j}]; if (!(g.paint.count({i, j}) && v == paint_k)) changed = true; v = paint_k; }
-                else { changed |= g.paint.erase({i, j}) > 0; changed |= g.surf.erase({i, j}) > 0; }
+                if (kind == GB_PAINT && paint_k >= PAINT_COLOUR) changed |= ground_colour_cell(g, {i, j}, paint_k - PAINT_COLOUR);   // (the colour layer)
+                else if (kind == GB_PAINT) { auto& v = g.paint[{i, j}]; if (!(g.paint.count({i, j}) && v == paint_k)) changed = true; v = paint_k; }
+                else { changed |= g.paint.erase({i, j}) > 0; changed |= g.surf.erase({i, j}) > 0; changed |= g.colour.erase({i, j}) > 0; }
             }
     if (kind == GB_PAINT) return changed;
     std::vector<std::pair<std::pair<int, int>, float>> set_level, set_raise;
@@ -1243,7 +1338,7 @@ static inline bool ground_brush(const Ground& G, GroundEdits& g, int kind, float
         for (int j = ja; j <= jb; j++) {
             if (!G.inside(i, j)) continue;
             const int a = i - G.i0, b = j - G.j0;
-            if (G.under[G.vi(a, b)] || (G.placed && !G.has[G.vi(a, b)])) continue;
+            if (G.held(G.vi(a, b)) || (G.placed && !G.has[G.vi(a, b)])) continue;
             const float d = std::hypot(i * C - x, j * C - z);
             if (d > r) continue;
             const std::pair<int, int> k{i, j};
@@ -1320,7 +1415,7 @@ static inline bool ground_strip(const Ground& G, GroundEdits& g, const GroundEdi
             const int a = i - G.i0, b = j - G.j0;
             float orig, lo = -1e9f, hi = 1e9f;
             if (have && G.inside(i, j) && (!G.placed || G.has[G.vi(a, b)])) {
-                if (G.under[G.vi(a, b)]) continue;                // (under a road: the ground stays under it)
+                if (G.held(G.vi(a, b))) continue;                 // (under a road: the ground stays under it)
                 orig = G.edited(a, b, before); lo = G.B[G.vi(a, b)] - gnd::EDIT_MAX; hi = G.B[G.vi(a, b)] + gnd::EDIT_MAX;
             } else if (fresh) orig = ground_fresh(G, sh, x, z);
             else continue;
@@ -1471,7 +1566,7 @@ static inline int ground_area(const Ground& G, GroundEdits& g, const GroundArea&
                 const std::pair<int, int> k{i, j};
                 if (action == GA_PLACE) n += ground_place_cell(g, k);
                 else if (action == GA_REMOVE) n += ground_remove_cell(g, k);
-                else if (action == GA_ERASE) n += (int)g.paint.erase(k) + (int)g.surf.erase(k);
+                else if (action == GA_ERASE) n += (int)g.paint.erase(k) + (int)g.surf.erase(k) + (int)g.colour.erase(k);
                 else if (action == GA_GRID) { if (g.cells.count(k)) n += ground_set_block(g, k, paint_k) ? 1 : 0; }
                 else if (action == GA_SCENERY) { if (g.cells.count(k)) n += paint_k ? (int)g.back.insert(k).second : (int)g.back.erase(k); }
                 else if (action == GA_SURFACE) {
@@ -1481,6 +1576,7 @@ static inline int ground_area(const Ground& G, GroundEdits& g, const GroundArea&
                         if (it == g.surf.end() || it->second != paint_k) { g.surf[k] = paint_k; n++; }
                     }
                 }
+                else if (paint_k >= PAINT_COLOUR && have && G.inside(i, j) && G.inside(i + 1, j + 1) && G.cell_shown(i - G.i0, j - G.j0)) n += ground_colour_cell(g, k, paint_k - PAINT_COLOUR) ? 1 : 0;
                 else if (paint_k >= 0 && have && G.inside(i, j) && G.inside(i + 1, j + 1) && G.cell_shown(i - G.i0, j - G.j0)) {
                     auto it = g.paint.find(k);
                     if (it == g.paint.end() || it->second != paint_k) { g.paint[k] = paint_k; n++; }
@@ -1491,7 +1587,7 @@ static inline int ground_area(const Ground& G, GroundEdits& g, const GroundArea&
             for (int j = (int)std::floor(z0 / C) - 1; j <= (int)std::ceil(z1 / C) + 1; j++) {
                 if (!G.inside(i, j) || !area_inside(A, i * C, j * C)) continue;
                 const int a = i - G.i0, b = j - G.j0;
-                if (G.under[G.vi(a, b)] || (G.placed && !G.has[G.vi(a, b)])) continue;
+                if (G.held(G.vi(a, b)) || (G.placed && !G.has[G.vi(a, b)])) continue;
                 const std::pair<int, int> k{i, j};
                 if (action == GA_ERASE) { n += (int)g.raise.erase(k) + (int)g.level.erase(k); continue; }
                 const float base = G.B[G.vi(a, b)], nv = std::clamp(target, base - gnd::EDIT_MAX, base + gnd::EDIT_MAX);
@@ -1527,7 +1623,7 @@ static inline void ground_keep_shape(const Ground& Ga, const Ground& Gb, GroundE
             const std::pair<int, int> k{Ga.i0 + a, Ga.j0 + b};
             if (g.level.count(k)) continue;
             const float was = Ga.edited(a, b, g);
-            if (Gb.under[v]) { g.raise.erase(k); continue; }
+            if (Gb.held(v)) { g.raise.erase(k); continue; }
             const float dy = was - Gb.B[v];
             if (std::fabs(dy) < 0.01f) g.raise.erase(k); else g.raise[k] = dy;
         }
@@ -1538,17 +1634,23 @@ static inline void ground_keep_shape(const Ground& Ga, const Ground& Gb, GroundE
 // where any old one was, the heights of the vertices that stay)
 static inline void ground_regrid(GroundEdits& g, float from, float to) {
     if (from == to) return;
-    GroundEdits n; n.tex = g.tex;
+    GroundEdits n; n.tex = g.tex; n.tex_soft = g.tex_soft; n.tex_tint = g.tex_tint; n.colours = g.colours;
     auto fl = [](float v) { return (int)std::floor(v + 1e-4f); };
     if (to < from) {
         const int k = (int)std::lround(from / to);
         for (auto& c : g.cells) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.cells.insert({c.first * k + a, c.second * k + b});
         for (auto& c : g.back) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.back.insert({c.first * k + a, c.second * k + b});
+        for (auto& c : g.corner) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.corner[{c.first.first * k + a, c.first.second * k + b}] = c.second;
         for (auto& c : g.join) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.join.insert({c.first * k + a, c.second * k + b});
         for (auto& c : g.free) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.free.insert({c.first * k + a, c.second * k + b});
         for (auto& kv : g.paint) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.paint[{kv.first.first * k + a, kv.first.second * k + b}] = kv.second;
+        for (auto& kv : g.colour) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.colour[{kv.first.first * k + a, kv.first.second * k + b}] = kv.second;
         for (auto& kv : g.surf) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.surf[{kv.first.first * k + a, kv.first.second * k + b}] = kv.second;
         for (auto& kv : g.coarse) if (kv.second * k <= 4) for (int a = 0; a < k; a++) for (int b = 0; b < k; b++) n.coarse[{kv.first.first * k + a, kv.first.second * k + b}] = kv.second * k;
+        for (auto& kv : g.edges) {                       // (a side: the new cells along it)
+            const int i = kv.first[0] * k, j = kv.first[1] * k, s = kv.first[2];
+            for (int t = 0; t < k; t++) n.edges[{s == 1 ? i + k - 1 : s == 3 ? i : i + t, s == 2 ? j + k - 1 : s == 0 ? j : j + t, s}] = kv.second;
+        }
         // heights: a new vertex between old ones blends them (bilinear) when they are all edits of one kind
         std::set<std::pair<int, int>> todo;
         for (auto* m : {&g.raise, &g.level})
@@ -1575,12 +1677,15 @@ static inline void ground_regrid(GroundEdits& g, float from, float to) {
         auto dn = [&](int v) { return (int)std::floor((float)v / k); };
         for (auto& c : g.cells) n.cells.insert({dn(c.first), dn(c.second)});
         for (auto& c : g.back) n.back.insert({dn(c.first), dn(c.second)});
+        for (auto& c : g.corner) n.corner[{dn(c.first.first), dn(c.first.second)}] = c.second;
         for (auto& c : g.join) n.join.insert({dn(c.first), dn(c.second)});
         for (auto& c : g.cells) if (!g.back.count(c)) n.back.erase({dn(c.first), dn(c.second)});   // (any part driven on: the whole cell is)
         for (auto& c : g.free) n.free.insert({dn(c.first), dn(c.second)});
         for (auto& kv : g.paint) n.paint[{dn(kv.first.first), dn(kv.first.second)}] = kv.second;
+        for (auto& kv : g.colour) n.colour[{dn(kv.first.first), dn(kv.first.second)}] = kv.second;
         for (auto& kv : g.surf) n.surf[{dn(kv.first.first), dn(kv.first.second)}] = kv.second;
         for (auto& kv : g.coarse) if (kv.second / k >= 2) n.coarse[{dn(kv.first.first), dn(kv.first.second)}] = kv.second / k;
+        for (auto& kv : g.edges) n.edges[{dn(kv.first[0]), dn(kv.first[1]), kv.first[2]}] = kv.second;
         for (auto& kv : g.raise) if (kv.first.first % k == 0 && kv.first.second % k == 0) n.raise[{kv.first.first / k, kv.first.second / k}] = kv.second;
         for (auto& kv : g.level) if (kv.first.first % k == 0 && kv.first.second % k == 0) n.level[{kv.first.first / k, kv.first.second / k}] = kv.second;
         (void)fl;
@@ -1601,6 +1706,33 @@ static inline void ground_regrid_keep(GroundEdits& g, float from, float to) {
     if (it != g_grid_kept.end()) g = it->second; else ground_regrid(g, from, to);
     g_grid_after = g;
 }
+// the placed ground's outline (the Edges mode): every driven cell's side with no driven ground beyond it and no road,
+// verge or room across it - (i, j, side), its ends a, b (on the ground plane, y 0) and its outward way
+struct OutSide { int i, j, s; V3 a, b, out; };
+static inline std::vector<OutSide> ground_outline(const Track& t, const Net& N, const Ground* G = nullptr) {
+    std::vector<OutSide> out;
+    const float C = ground_cell_of(t.ground_cell);
+    std::set<std::pair<int, int>> cs = ground_cells_all(t);
+    for (auto& c : t.ground_edits.back) if (t.ground_edits.cells.count(c)) cs.erase(c);
+    std::vector<Hit> hits;
+    static const int SD[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}}, CR[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
+    for (auto& c : cs) {
+        const int i = c.first, j = c.second;
+        const int m = G && G->any_cut() && G->inside(i, j) && G->inside(i + 1, j + 1) ? G->cut_corner(i - G->i0, j - G->j0) : -1;
+        for (int s = 0; s < 4; s++) {
+            int d[2] = {SD[s][0], SD[s][1]};
+            if (cs.count({i + d[0], j + d[1]}) || s == m) continue;
+            const int e = ((s + 1) & 3) == m ? (s + 2) & 3 : (s + 1) & 3;
+            const float ax = (i + CR[s][0]) * C, az = (j + CR[s][1]) * C, bx = (i + CR[e][0]) * C, bz = (j + CR[e][1]) * C;
+            if (((s + 1) & 3) == m) { d[0] += SD[m][0]; d[1] += SD[m][1]; }
+            bool crossed = false;
+            for (auto [px, pz] : {std::pair<float, float>{(ax + bx) / 2, (az + bz) / 2}, {ax, az}, {bx, bz}}) { hits.clear(); N.surface(px, pz, 0, hits); crossed |= !hits.empty(); }
+            if (crossed) continue;
+            out.push_back({i, j, s, V3{ax, 0, az}, V3{bx, 0, bz}, V3{(float)d[0], 0, (float)d[1]}});
+        }
+    }
+    return out;
+}
 // the edge of the ground placed by hand (trackbuild.placed_ground): the placed cells' sides next to no ground, left
 // out where a road, verge or room crosses them; outward: each piece's outward way (both ends). Backdrop ground is
 // not driven on: the edge runs along the driven ground's outline. only_back (the edge style "none"): only the pieces
@@ -1617,7 +1749,7 @@ static inline std::vector<std::array<V3, 2>> placed_edge(const Track& t, const N
         // its sides round it, from corner s to corner s + 1 (trackbuild placed_ground); the smooth border's cut corner m:
         // the side into it runs on to the corner after it (the diagonal), the side out of it is left out
         static const int SD[4][2] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}}, CR[4][2] = {{0, 0}, {1, 0}, {1, 1}, {0, 1}};
-        const int m = G && G->smooth_border && G->inside(i, j) && G->inside(i + 1, j + 1) ? G->cut_corner(i - G->i0, j - G->j0) : -1;
+        const int m = G && G->any_cut() && G->inside(i, j) && G->inside(i + 1, j + 1) ? G->cut_corner(i - G->i0, j - G->j0) : -1;
         for (int s = 0; s < 4; s++) {
             int d[2] = {SD[s][0], SD[s][1]};
             if (cs.count({i + d[0], j + d[1]})) continue;

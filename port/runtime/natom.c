@@ -371,6 +371,10 @@ static u32 payload(CPUState* c, KeyEnt* e, KeyEnt* e0) {
     u32 slot = g_pay_n++ & (SLOTS - 1);
     NAtomPayload* p = &g_pay[slot];
     p->id = e->id;
+    {   void tickprobe(int kind, u32 key, u64 h, const float* pos);   /* (tests) SNC_TICKPROBE */
+        static int tp = -1; if (tp < 0) tp = getenv("SNC_TICKPROBE") != NULL;
+        u32 l = c->gpr[27];
+        if (tp && l) { float q[3] = {rf(l + 48), rf(l + 52), rf(l + 56)}; tickprobe(1, l, hmem(0, l, 64), q); } }
     p->nrm = (r32(c->gpr[29] + 8) & 0x10) != 0;
     gx_matrices(c, p);
     p->ncol = 0;

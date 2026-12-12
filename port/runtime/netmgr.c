@@ -95,6 +95,11 @@ void snc_sndplay_log(CPUState* c) {
     int id = e >= 0x80000000u && e < SNC_GRAM_END && r32(e) == 0x802B05D0u ? (int)r32(e + 0xA90) : -9;
     fprintf(stderr, "sndplay: field %llu sound %d from %08X (class %08X, racer id %d) bank %08X lr %08X%c", (unsigned long long)vi_fields(),
             (int)c->gpr[3], e, e >= 0x80000000u && e < SNC_GRAM_END ? r32(e) : 0, id, (u32)c->gpr[5], (u32)c->lr, 10);
+    if (getenv("SNC_SNDCHAIN")) {                    /* (tests) + the callers: the stack's return addresses */
+        u32 sp = (u32)c->gpr[1]; fprintf(stderr, "sndplay:   chain");
+        for (int d = 0; d < 8 && sp >= 0x80000000u && sp < SNC_GRAM_END - 8; d++) { u32 nx = r32(sp); if (nx <= sp || nx >= SNC_GRAM_END - 8) break; fprintf(stderr, " %08X", r32(nx + 4)); sp = nx; }
+        fprintf(stderr, "%c", 10);
+    }
 }
 void snc_sndscript_log(CPUState* c, int k) {
     static int on = -1; if (on < 0) on = getenv("SNC_SNDPLAY") != NULL;
@@ -954,6 +959,12 @@ void netmgr_tick(void) {
     results_press(); quit_check(); cs_tick(); pickup_tick(); pickup_pending_tick(); boost_tick(); spin_tick(); break_tick(); enemy_send_tick(); item_tick(); throw_tick(); mine_tick(); enemy_smooth_tick(); rate_tick(); if (lg()) netmgr_level_log(); finish_rest(); if (getenv("SNC_NETMGR_FORCEMENUS")) client_leave(); }
 /* (also vi.c, every field, SNC_LEVELLOG=1: outside online sessions) */
 void netmgr_level_log(void) {
+    if (getenv("SNC_HELDLOG") && level()) {          /* (tests) every racer's held item (+0xAF4) and uses (+0x190) on change */
+        static u32 was[8][2]; u32 list = level() + 616;
+        for (u32 k = 0; k < 8; k++) { u32 e = r32(list + 4 * k); if (e < 0x80000000u || e >= SNC_GRAM_END) continue;
+            u32 it = r32(e + 0xAF4), us = r32(e + 0x190);
+            if (it != was[k][0] || us != was[k][1]) { fprintf(stderr, "heldlog: field %llu racer %u (%s) item %u uses %u%c", (unsigned long long)vi_fields(), r32(e + 0xA90), r32(e + 0xAA8) == 1 ? "human" : "ai", it, us, 10); was[k][0] = it; was[k][1] = us; } }
+    }
     if (getenv("SNC_STARTLOG") && level()) {          /* (tests) this PC's kart every 10 fields until the race runs */
         u32 lv = level(), me = racer_of_player(my_number()); float kp[3];
         static u32 done_lv; static u64 n;

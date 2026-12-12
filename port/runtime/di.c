@@ -4,6 +4,7 @@
    +04 DICVR (0 cover open, 1 mask, 2 int), +08/+0C/+10 command buffer, +14 DMA address, +18 DMA length,
    +1C DICR (0 TSTART, 1 DMA, 2 write), +20 immediate buffer, +24 DICFG. */
 #include "machine.h"
+#include <time.h>
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -216,7 +217,12 @@ static void execute(void) {
         u64 off = (di.cmd[0] & 0xFF) == 0x40 ? 0 : (u64)di.cmd[1] << 2;
         u32 n = di.len;
         u32 a = phys(di.mar);
-        if (a + n > c->ram_size || !iso_read(off, c->ram + a, n))
+        struct timespec t0, t1; timespec_get(&t0, TIME_UTC);
+        bool rok = a + n <= c->ram_size && iso_read(off, c->ram + a, n);
+        timespec_get(&t1, TIME_UTC);
+        {   extern u64 g_spk_disc_ns, g_spk_disc_bytes; extern u32 g_spk_disc_n;   /* (vi.c SNC_SPIKELOG) */
+            g_spk_disc_ns += (u64)((t1.tv_sec - t0.tv_sec) * 1000000000ll + (t1.tv_nsec - t0.tv_nsec)); g_spk_disc_bytes += n; g_spk_disc_n++; }
+        if (!rok)
             fprintf(stderr, "[di] read failed: offset %llX length %X to %08X\n", (unsigned long long)off, n, di.mar);
         g_reads++; g_read_bytes += n;
         if (g_m.trace_io) fprintf(stderr, "[di] read %08llX +%X -> %08X\n", (unsigned long long)off, n, di.mar);

@@ -132,6 +132,11 @@ static void adapt(int q, int bps) {
         low_at = now;
     }
 }
+/* (tests: vi.c SNC_SPIKELOG) the queue now and its aim, in ms (-1: no device) */
+void audio_stat(int* queued_ms, int* aim_ms) {
+    *aim_ms = g_q_ms;
+    *queued_ms = g_stream && g_rate ? SDL_GetAudioStreamQueued(g_stream) * 1000 / (int)(g_rate * 4) : -1;
+}
 void audio_flush(void) {
     if (!g_n) return;
     if (g_wav) { fwrite(g_buf, 4, g_n, g_wav); g_wav_frames += g_n; }   /* (the generated samples, before any trim) */

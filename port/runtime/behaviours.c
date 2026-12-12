@@ -194,6 +194,10 @@ static void landing_sync(u32 pl, const Behaviours* b) {
 
 /* ---- board floor: hook at 0x801C0C14 (the rigid-body step, r3 = body) ---- */
 void behaviours_body_step(CPUState* c) {
+    {   static int bl = -1; static u64 at; if (bl < 0) { const char* e = getenv("SNC_BODYLOG"); bl = e && *e; at = bl ? strtoull(e, NULL, 10) : 0; }   /* (tests) */
+        if (bl && vi_fields() >= at && vi_fields() < at + 8) { u32 b = c->gpr[3];
+            fprintf(stderr, "bodylog: field %llu body %08X kind %08X cur %.3f %.3f %.3f prev %.3f %.3f %.3f next %.3f %.3f %.3f vel %.2f %.2f %.2f%c", (unsigned long long)vi_fields(), b, rd32(b + 4),
+                    rdf(b + 144), rdf(b + 148), rdf(b + 152), rdf(b + 272), rdf(b + 276), rdf(b + 280), rdf(b + 208), rdf(b + 212), rdf(b + 216), rdf(b + 528), rdf(b + 532), rdf(b + 536), 10); } }
     if (g_reg.chars <= 12) return;
     u32 b = c->gpr[3];
     if (!okp(b) || rd32(b + 4) != 0x80344510u) return;              /* a racer's kart */

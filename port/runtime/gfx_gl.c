@@ -3242,6 +3242,7 @@ static u64 g_poll_end, g_poll_wait, g_poll_late;     /* (SNC_AUDIOLOG stall brea
 float g_slowmo = 1.0f;                               /* slow motion (the F1 tool's the custom character physics tab, 2026-11-26): the
                                                         game's time runs 1 / g_slowmo of real time - the same steps,
                                                         only further apart (its sound runs short meanwhile) */
+static u64 g_poll_events;   /* (SNC_SPIKELOG) the last poll's time in SDL_PollEvent and the overlay's event handling */
 void gfx_poll(void) {
     if (!g_win) return;
     static u64 host0, guest0;
@@ -3250,7 +3251,13 @@ void gfx_poll(void) {
     {   /* SNC_AUDIOLOG=1 (tests): host gaps over 30 ms between two polls (half a field apart at 60 Hz) */
         static int log = -1; static u64 last, lastw;
         if (log < 0) log = getenv("SNC_AUDIOLOG") != NULL;
-        u64 gfxq_wait_ns(void); u64 w = log ? gfxq_wait_ns() : 0;
+        double slim; FILE* spikelog_file(double*); FILE* sf = spikelog_file(&slim);   /* (SNC_SPIKELOG: the same, into its file) */
+        u64 gfxq_wait_ns(void); u64 w = log || sf ? gfxq_wait_ns() : 0;
+        if (sf && last && now - last > (u64)(slim * 1e6)) {
+            fprintf(sf, "    poll gap %.1f ms: previous poll %.1f ms (pacing wait %.1f, woke late %.1f, window events %.1f), then game work %.1f ms (%.1f of it waiting for the render threads)%c",
+                    (now - last) / 1e6, (g_poll_end - last) / 1e6, g_poll_wait / 1e6, g_poll_late / 1e6, g_poll_events / 1e6, (now - g_poll_end) / 1e6, (w - lastw) / 1e6, 10);
+            fflush(sf);
+        }
         if (log && last && now - last > 30000000ull)
             fprintf(stderr, "audiolog: STALL %.1f ms before guest %.3f s: the previous poll %.1f ms (its pacing wait %.1f ms, "
                             "late by %.1f ms), then game work %.1f ms (%.1f ms of it waiting for the render threads)%c",
@@ -3308,6 +3315,7 @@ void gfx_poll(void) {
         else if (h > g + 200000000) { host0 = now; guest0 = guest; }    /* fell behind: do not try to catch up */
     }
     SDL_Event ev;
+    const u64 ev0 = SDL_GetTicksNS();
     while (SDL_PollEvent(&ev)) {
         if (ev.type == SDL_EVENT_QUIT) exit(0);
         if (ev.type == SDL_EVENT_KEY_DOWN && !ev.key.repeat && (ev.key.mod & SDL_KMOD_ALT) &&
@@ -3317,6 +3325,7 @@ void gfx_poll(void) {
         void ovl_event(const SDL_Event* e); ovl_event(&ev);          /* the SnC tool panel (overlay.cpp) */
     }
     g_poll_end = SDL_GetTicksNS();
+    g_poll_events = g_poll_end - ev0;
     { void wd_stage(int, const char*); wd_stage(0, "running the game"); }
 }
 
