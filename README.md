@@ -70,12 +70,8 @@ their `mods` folder: the lobby checks this.
 
 ## Known issues / Notes
 Offline:
-- Shrek Doesn't alternate between 2 voice lines when going fast
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
-- Sometimes voice line audio gets queued and plays late or not at all
-- Birds, frogs and possible gnomes are not moving on the same fps/refresh rate as the game
-- Respawn spam after race
 
 Online:
 - Flickering Boot on Swamp
@@ -84,7 +80,6 @@ Online:
 
 Track Editor:
 - Odd word choices or excessive information on some editor settings
-- Entities when scaled up (Trolls etc) don't have all the parts scaled up so their weapons and eyeballs are misplaced
 - Editor lighting does not fully represent the look of during race
 
 ## Track editor (work in progress)
