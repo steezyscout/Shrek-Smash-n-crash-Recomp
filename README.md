@@ -72,7 +72,8 @@ their `mods` folder: the lobby checks this.
 Offline:
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
-- On the tracks Dragon's Castle and Dragon's Lair, the track title is messed up and music slider doesn't apply
+- On the tracks Dragon's Castle and Dragon's Lair, the track title is messed up
+- There's a bug on Dragon's Castle and Dragon's Lair, where the music slider doesn't affect the music there. This is an actual bug that the original game had
 
 Online:
 - Flickering Boot on Swamp
