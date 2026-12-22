@@ -1,4 +1,5 @@
 # Shrek Smash n' Crash Racing – PC Recomp
+## DEVELOPMENT ON PAUSE ##
 
 An **unofficial** Windows PC port of the GameCube game *Shrek Smash n' Crash Racing* (PAL, game id `G4IP52`),
 made by static recompilation. The game's PowerPC code is translated to C on **your own PC** from **your own disc
@@ -78,7 +79,8 @@ Offline:
 Online:
 - Flickering Boot on Swamp
 - Small jittering during race countdown on clients
-- There was an old bug on high ping where throwable items would duplicate. Needs more testing
+- In online, the clients often through 2 throwables. One despawns as the server creates it's own.
+- Picking hats makes loading screen infinite
 
 Track Editor:
 - Odd word choices or excessive information on some editor settings
