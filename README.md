@@ -86,6 +86,7 @@ Online:
 Track Editor:
 - Odd word choices or excessive information on some editor settings
 - Editor lighting does not fully represent the look of during race
+- When placing invisible walls, in certain scenarios, the editor would add extra collision polygons. Workaround for now is to use the collision tool and manually disable the collision for those.
 
 ## Track editor (work in progress)
 
