@@ -62,6 +62,12 @@ disc image, and usually only seconds of compiling. Settings, saves and mods stay
 version before. Without internet on that PC, drag a downloaded `ShrekSnC_Update.zip` onto Update.cmd. Games made with
 1.4.0 or older have no Update.cmd: make the game once more with the newest patcher.
 
+## Split screen
+
+Main menu > **Multiplayer** > **Local**. The keyboard or controller that chooses the number of players is player 1. On
+the character select the others press **Start** or **A** (Enter or Space on the keyboard) to join, and **B** or Back to
+leave. Options > Controls > Remap Controls has a **Player** row for each player's own controls.
+
 ## Online play
 
 Main menu > **Multiplayer**: **Local** is split screen on one PC, **Host** and **Join** play online. **Every player
@@ -81,7 +87,6 @@ same custom tracks in their `mods` folder: the lobby checks this.
 ## Known issues / Notes
 Offline:
 - Vsync options are worded poorly
-- Forgot to test local split-screen so it might have problems between 2 input devices
 
 Online:
 - Flickering Boot on Swamp

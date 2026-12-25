@@ -3,7 +3,9 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
-## 1.5.0 – 2026-12-25
+## 1.5.1 – 2026-12-25
+
+1.5.0 was never released as a download: this is everything since 1.4.0.
 
 Game (`ShrekSnC_Patcher`):
 
@@ -13,6 +15,11 @@ Game (`ShrekSnC_Patcher`):
     `Update.cmd --undo` goes back to the version before. It goes online only when you start it.
   - Processors without AVX2 are supported (AVX is enough: Intel and AMD from 2011 onwards). The patcher picks the right
     version for the PC; PCs with AVX2 get the same fast version as before. Both versions can play online together.
+  - Split screen: every player picks their input device on the character select. The device that chose 2 / 3 / 4 Player is
+    player 1; the others press Start or A (Enter or Space on the keyboard) to join, and B or Back leaves again. Only
+    player 1 can go back out of the screen.
+  - Split screen: Remap Controls has a Player row, so each of the four players has their own keys and buttons.
+  - Split screen: each player picks their own hat.
   - Custom cups made with the track editor show up after the game's own cups.
   - Moving objects on custom tracks can launch the karts they hit.
 - **Changed:**
@@ -22,10 +29,13 @@ Game (`ShrekSnC_Patcher`):
   - Making the game again into the same folder only compiles what changed.
 - **Fixed:**
   - The race timer could jump to something like 277:47:09 until the next lap (since 1.4.0).
+  - Split screen in widescreen: race displays and hats on the position icons were in the wrong places.
+  - Split screen: a controller could also move the keyboard player (Steam's desktop layout turns it into key presses),
+    and a controller that Windows lists twice could join as a second player.
   - The Music volume had no effect on Dragon's Castle and Dragon's Lair (a bug of the original game).
   - The track titles of Dragon's Castle and Dragon's Lair were messed up in widescreen.
   - Moving parts of custom tracks: their collision lagged behind fast movement.
-- **Online:** everyone needs 1.5.0 (1.4.0 games can't join 1.5.0 games).
+- **Online:** everyone needs 1.5.1 (1.4.0 games can't join 1.5.1 games).
 - **Coming from 1.4.0 or older:** Update.cmd is new, so make the game once more with this patcher. From then on
   Update.cmd does it. Patch into the old game folder to keep your settings and saves.
 
@@ -33,14 +43,21 @@ Track editor (`ShrekSnC_Track_Editor`, still work in progress):
 
 - **Added:**
   - File > Cups: make your own cup from three tracks, with a name and a picture for each track.
-  - Custom moving objects: "Make it move" on a game model or your own model. Keys for moving and turning, presets (Spin,
+  - Custom moving objects: tick "Change to a moving object" on a game model or your own model. Keys for moving and turning, presets (Spin,
     Slide, Up and down, Swing, Roll forward, Back and forth), once / back and forth / round and round, from the race
-    start or set off by a lever, timer or breakable. With a preview in the 3D view.
-  - "Launches karts it hits" slider on every moving part.
+    start or set off by a lever, timer or breakable. With a preview in the 3D view, and a Mirror button that turns the
+    movement round.
+  - "Bounce multiplier" slider on every moving part: how hard it launches the karts it hits.
+  - Select menu: choose which kinds of things clicks pick.
 - **Changed:**
+  - The top bar is now Ground, Add/Place, AI and Look. Add/Place holds game models, hazards, roads, triggers and walls,
+    with a Back button. Clicking something opens its category (not in Ground).
+  - Ctrl+click group select works from every category except Ground. Alt continues an invisible wall (it was Ctrl).
+  - "Repeat it" is now called "Repeat to direction".
   - The podium after a cup no longer has a stone pad on the track. Without solid ground at its place it stands at the
     finish line.
 - **Fixed:**
+  - Repeated copies of a moving object now move in the preview and are set off together with it in the game.
   - Invisible walls got extra collision behind them, which could stick out of thin walls and small rings.
 
 ## 1.4.0 – 2026-12-12

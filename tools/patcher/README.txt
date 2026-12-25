@@ -46,7 +46,9 @@ Playing:
     see mods\README.txt there.
 
 Multiplayer (main menu > Multiplayer):
-  Local  the usual split screen on one PC.
+  Local  the usual split screen on one PC. The keyboard or controller that chooses the number of players is player 1;
+         on the character select the others press Start or A (Enter or Space on the keyboard) to join, B to leave.
+         Remap Controls has a Player row for each player's own controls.
   Host   opens your lobby, where the players who join are listed. Its "Game: LAN / Online" row says who can join:
          LAN = only players on your network (the line at the bottom shows this PC's address), Online = players over
          the internet too. Changing it asks Yes / No first.

@@ -6741,9 +6741,14 @@ def level_verify(files):
 def expand_repeats(project, log=print):
     """An object's "repeat" ({"n", "dir", "gap", "step": [x, y, z]}; the editor's Repeat it, 2026-12-09): n in all, each
     copy moved one more "step" (the editor works it out from the object's turned box and the gap) - copies without
-    an "id" (rule cards name the first). Finish lines, checkpoints and the start are not repeated."""
+    an "id" (rule cards name the first), but a mover's copies: they get ids of their own and what works the first
+    (levers, timers, breakables: "opens"; Logic links into it) works them too (user 2026-12-25). Finish lines,
+    checkpoints and the start are not repeated."""
     objs = project.get('objects') or []
     more, n_obj = [], 0
+    as_int = lambda v: int(v) if isinstance(v, (int, float)) and not isinstance(v, bool) else -1
+    next_id = max([0] + [as_int(q.get('id')) for key in ('objects', 'hazards') for q in project.get(key) or [] if isinstance(q, dict)]) + 1
+    copies = {}                                                       # a mover's id -> its copies' ids
     for o in objs:
         rp = o.get('repeat')
         if not isinstance(rp, dict) or o.get('type') in ('finish', 'checkpoint', 'start'):
@@ -6783,7 +6788,19 @@ def expand_repeats(project, log=print):
                 c['area'] = dict(o['area'], x=float(o['area'].get('x', 0.0)) + d[0], z=float(o['area'].get('z', 0.0)) + d[2])
             if isinstance(o.get('path'), list):
                 c['path'] = [[p[0] + d[0], p[1] + d[2]] + list(p[2:]) if isinstance(p, (list, tuple)) and len(p) >= 2 else p for p in o['path']]
+            if o.get('type') == 'mover' and as_int(o.get('id')) >= 0:
+                c['id'] = next_id
+                copies.setdefault(int(o['id']), []).append(next_id)
+                next_id += 1
             more.append(c)
+    if copies:
+        for q in objs + more:
+            if q.get('type') in ('lever', 'breakable', 'timer') and isinstance(q.get('opens'), list):
+                q['opens'] = q['opens'] + [c for i in q['opens'] for c in copies.get(as_int(i), ())]
+        links = [L for L in project.get('links') or [] if isinstance(L, dict)]
+        extra = [dict(L, to='o%d' % c) for L in links if re.fullmatch(r'o\d+', str(L.get('to', ''))) for c in copies.get(int(str(L['to'])[1:]), ())]
+        if extra:
+            project['links'] = list(project['links']) + extra
     if more:
         project['objects'] = list(objs) + more
         log('repeats: %d object(s), %d copies' % (n_obj, len(more)))

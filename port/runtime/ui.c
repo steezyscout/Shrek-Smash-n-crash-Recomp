@@ -74,12 +74,19 @@ static u16 g_sd_swallow;                   /* a direction it took, kept from the
    (the character picked: SELECT PROFILE next). B goes one step back. Left / Right (or Up / Down) choose. This PC's
    player only (the pad's and keys' port 1, the mouse's clicks); the game sees none of it but the last A. The skin is
    nmodel.c's outfit (live on the screen's model, kept in outfit.cfg) */
-static int g_my_hat;
-static volatile bool g_cs_open;            /* this PC's character select is up and its character not picked yet */
-static volatile int g_cs_step;             /* 0 choosing the character (the game's), 1 the skin, 2 the hat */
+/* (local multiplayer, user 2026-12-25: "Changing the hat on player 1 seems to change it for other players too": each
+   player has a hat step and a hat of its own, by its own device; the skin step is player 1's - an outfit is the
+   character model's, shared by everybody) */
+int input_local_players(void);
+static int g_hats[4];                      /* the hats: this PC's player [0], local multiplayer's players 2-4 */
+static volatile bool g_csp_open[4];        /* its character select is up and its character not picked yet */
+static volatile int g_csp_step[4];         /* 0 choosing the character (the game's), 1 the skin, 2 the hat */
+#define g_my_hat g_hats[0]
+#define g_cs_open g_csp_open[0]
+#define g_cs_step g_csp_step[0]
 static volatile int g_cs_type = -1;        /* the character under its cursor (the selector's +0xD4) */
 const char* nmodel_outfit_now(void);
-bool ui_cs_step_on(void) { return g_cs_open && g_cs_step; }   /* (input.c: the stick kept from the game) */
+bool ui_cs_step_on(int p) { return g_csp_open[p & 3] && g_csp_step[p & 3]; }   /* (input.c: the stick kept from the game) */
 static int cs_skins(const char** out) {
     int nmodel_skins(int type, const char** out, int max);
     return g_cs_type >= 0 ? nmodel_skins(g_cs_type, out, 12) : 0;
@@ -105,6 +112,29 @@ static void my_hat_set(int h) {
     int me = net_mgr_me();
     hats_set_player(me >= 0 ? me : 0, g_my_hat);
     if (me >= 0) { void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); }
+}
+/* players 2-4 of a local game: A on a character opens the hat step, Left / Right choose, A gives the character to the
+   game, B back to the characters */
+u16 ui_cs_filter(int p, u16 b) {
+    static u16 prevs[4], swallow[4];
+    if (p < 1 || p > 3) return b;
+    const u16 e = b & (u16)~prevs[p];
+    prevs[p] = b;
+    swallow[p] &= b;
+    if (g_csp_open[p]) {
+        const u16 M = GC_UP | GC_DOWN | GC_LEFT | GC_RIGHT | GC_A | GC_B | GC_START;
+        if (!g_csp_step[p]) {
+            if (e & GC_A) { g_csp_step[p] = 2; swallow[p] |= b & (GC_A | GC_START); }
+        } else {
+            const int d = (e & (GC_LEFT | GC_UP)) ? -1 : (e & (GC_RIGHT | GC_DOWN)) ? 1 : 0;
+            int hats_count(void); void hats_set_player(int p, int h);
+            if (d) { const int n = hats_count(); g_hats[p] = ((g_hats[p] + d) % n + n) % n; hats_set_player(p, g_hats[p]); }
+            const bool give = !(e & GC_B) && (e & GC_A);
+            if (e & (GC_A | GC_B)) g_csp_step[p] = 0;
+            swallow[p] |= b & (give ? (u16)(M & ~GC_A) : M);
+        }
+    }
+    return b & (u16)~swallow[p];
 }
 u16 ui_menu_filter(u16 b) {
     static u16 prev;
@@ -201,6 +231,51 @@ bool ui_menu_open(void) {
     for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i])) return true;
     return false;
 }
+/* input.c: the character select is on screen */
+static bool g_cs_up;
+bool ui_char_select_on(void) { return g_cs_up; }
+static void call_guest(CPUState* c, u32 func, u32 a0, u32 a1);
+/* the character select's selector (class 0x802BA530) of player 0-3 on the screen shown: +0xC0 the player, +0xDC on
+   screen; +0x1E4 bit 30 in the game (else "Press START to join"), bit 31 its character and profile chosen; +0xCC the
+   state, 0x8032BE64 the character, 0x8032BE70 the profile */
+static u32 cs_selector(int player) {
+    const u32 head = 0x802BA530u + 112;
+    int g = 0;
+    for (u32 x = rd32(head); x != head && x >= 0x80000000u && x < SNC_GRAM_END && g < 32; x = rd32(x), g++)
+        if (rd32(x - 44) == 0x802BA530u && rd32(x - 44 + 0xC0) == (u32)player && rd32(x - 44 + 0xDC) == 1) return x - 44;
+    return 0;
+}
+/* input.c, local multiplayer: the player is choosing its character (its Back then leaves the slot): 1; 0 not (its Back
+   is the game's: to the character); -1 no panel */
+int ui_cs_browsing(int player) {
+    const u32 e = cs_selector(player);
+    if (player > 0 && ui_cs_step_on(player)) return 0;           /* (its Back: from the hat step to the character) */
+    return !e ? -1 : rd32(e + 0xCC) == 0x8032BE64u && !(rd32(e + 0x1E4) & 0x80000000u);
+}
+/* local multiplayer: the panels follow the slots (input.c "THE PLAYERS' DEVICES") with the game's own join 0x8017A2E0
+   and its opposite 0x8017A250, which it runs for the ports without a controller when the screen opens */
+static void cs_slots(CPUState* c) {
+    if (!input_own_devices()) return;
+    if (getenv("SNC_INPUTLOG")) for (int p = 0; p < 4; p++) {      /* (tests: each panel's character, joined / chosen bits, state) */
+        static u32 l[4][3]; const u32 e = cs_selector(p), v[3] = {e ? rd32(e + 0xD4) : ~0u, e ? rd32(e + 0x1E4) >> 28 : 0, e ? rd32(e + 0xCC) : 0};
+        if (memcmp(v, l[p], sizeof v)) { memcpy(l[p], v, sizeof v); fprintf(stderr, "cs: field %llu P%d character %d bits %X state %08X%c", (unsigned long long)vi_fields(), p + 1, (int)v[0], v[1], v[2], 10); }
+    }
+    for (int p = 1; p < 4; p++) {
+        const u32 e = cs_selector(p);
+        const bool want = input_player_dev(p) != 0;
+        if (!e || want == ((rd32(e + 0x1E4) & 0x40000000u) != 0)) continue;
+        const u32 mask = rd32(0x803C2670u);                     /* who is in, a bit per player */
+        wr32(0x803C2670u, want ? mask | 1u << p : mask & ~(1u << p));
+        call_guest(c, want ? 0x8017A2E0u : 0x8017A250u, e, 0);
+        if (!want) {                                           /* the screen's +0xF8: the players it does not wait for */
+            wr32(e + 0x1E4, rd32(e + 0x1E4) & 0x3FFFFFFFu);
+            u32 scr = e;
+            for (int k = 0; k < 8 && scr >= 0x80000000u && scr < SNC_GRAM_END && rd32(scr) != 0x802BA6C0u; k++) { scr = rd32(scr + 0x18); if (scr) scr -= 12; }
+            if (scr >= 0x80000000u && scr < SNC_GRAM_END && rd32(scr) == 0x802BA6C0u) wr32(scr + 0xF8, rd32(scr + 0xF8) | 1u << p);
+        }
+        if (getenv("SNC_INPUTLOG")) fprintf(stderr, "cs: field %llu P%d %s, selector %08X%c", (unsigned long long)vi_fields(), p + 1, want ? "in" : "out", e, 10);
+    }
+}
 unsigned ui_confirm_buttons(void) { return btn_live(rd32(FOCUS_PTR)) ? GC_A : (GC_A | GC_START); }
 static u32 remap_title(void) {
     for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i]) && rd32(g_btns[i] + 0x104) == T_REMAP_TITLE) return g_btns[i];
@@ -225,6 +300,9 @@ static const struct { int act; const char* what; } ROWS[] = {
 static int g_sel, g_capture = -1;                              /* selected row; the row waiting for a key */
 /* (since 2026-11-26 the remap screen is the game's own rows on a banner, as Options > Video - settings.c REMAP; the
    table below is no longer drawn: these hand the rows and the capture to settings.c) */
+/* the port-drawn page's rows before the actions: Player (local multiplayer's 1-4: input.h g_bind_player; not online, where
+   this PC's player uses player 1's) and Device */
+static int remap_top(void) { int net_mgr_me(void); return net_mgr_me() >= 0 ? 1 : 2; }
 int ui_remap_nrows(void) { return NROWS; }
 int ui_remap_act(int k) { return k >= 0 && k < NROWS ? ROWS[k].act : -1; }
 const char* ui_remap_what(int k) { return k >= 0 && k < NROWS ? ROWS[k].what : ""; }
@@ -398,10 +476,11 @@ static void draw_prompts(int dev) {
    the banner, the key / pad button it is bound to on the right (as the old table drew them) */
 static void remap_row_pics(int k, float cy, bool sel) {
     (void)sel;
-    if (k < 1 || k > NROWS) return;                            /* (Device, Reset: text only) */
-    int act = ROWS[k - 1].act, y = (int)(cy + 0.5f);
+    k -= remap_top();
+    if (k < 0 || k >= NROWS) return;                           /* (Player, Device, Reset: text only) */
+    int act = ROWS[k].act, y = (int)(cy + 0.5f);
     gc_icon(act, 180, y);
-    if (g_capture != k - 1) {
+    if (g_capture != k) {
         if (g_mode == 1) keycap(g_key_bind[act] > 0 ? input_key_name(g_key_bind[act]) : "--", 460, y, 0xF2F4F8);
         else pad_icon(g_pad_bind[act], 460, y, act);
     }
@@ -499,9 +578,15 @@ static int picker_on(void) {
    button's (its own selector's), 105 out (user 2026-11-28: "the arrows for mouse are not on the right location. They
    should be closer to each other in online mode to not block the other player's character select area") */
 static float g_cs_cx = 320.0f, g_cs_w = 215.0f;
+static float g_cs_ay = 300.0f, g_cs_hy = 404.0f;   /* the arrows' height, the hat's name's */
 static void cs_panel(void) {
     int net_mgr_me(void);
-    g_cs_cx = 320.0f; g_cs_w = 215.0f;
+    g_cs_cx = 320.0f; g_cs_w = 215.0f; g_cs_ay = 300.0f; g_cs_hy = 404.0f;
+    /* local multiplayer: player 1's panel (the mouse and the hat are player 1's) - the first; four players: two rows,
+       its panel in the upper one (y 120..285) */
+    const int lp = input_local_players();
+    if (lp == 2) { g_cs_cx = 180.0f; g_cs_w = 105.0f; return; }
+    if (lp > 2) { g_cs_cx = 133.0f; g_cs_w = 70.0f; if (lp == 4) { g_cs_ay = 210.0f; g_cs_hy = 294.0f; } return; }
     if (net_mgr_me() < 0) return;
     {   /* two players: the host's panel left (centre 180), the other's right (462) - by this PC's number (the focus at
            first was the host's panel's: user 2026-11-29 "on the client the arrows are on the host's character select
@@ -519,12 +604,12 @@ static int arrow_x(int pk, int k) {
     if (pk == 3) return (int)(g_cs_cx + (float)k * g_cs_w);
     return pk == 2 ? (k < 0 ? 38 : 602) : (k < 0 ? 105 : 535);
 }
-#define TA_Y 300
-#define HAT_Y 404.0f                                /* the hat's name under the character select panel */
+#define TA_Y(pk) ((pk) == 3 ? (int)g_cs_ay : 300)
+#define HAT_Y g_cs_hy                                /* the hat's name under the character select panel */
 /* a click there: -1 left, 1 right (the arrows; the tracks / cups / racers beside the chosen one), 2 the chosen one (A),
    0 nothing */
 static int picker_at(int pk, float x, float y) {
-    for (int k = -1; k <= 1; k += 2) { int cx = arrow_x(pk, k); if (x >= cx - 36 && x < cx + 36 && y >= TA_Y - 40 && y < TA_Y + 40) return k; }
+    for (int k = -1; k <= 1; k += 2) { int cx = arrow_x(pk, k); if (x >= cx - 36 && x < cx + 36 && y >= TA_Y(pk) - 40 && y < TA_Y(pk) + 40) return k; }
     if (pk == 1 || pk == 2) {                          /* the strip: the chosen picture, the others; the flag */
         if (y >= 125 && y < 215) return x < 250 ? -1 : x >= 390 ? 1 : 2;
         if (x >= 150 && x < 490 && y >= 215 && y < 405) return 2;
@@ -542,21 +627,22 @@ static int picker_at(int pk, float x, float y) {
    highlighted. Press should make a small animation" - the yellow is the highlighted one): hot = the arrow under the
    cursor; ak / at = the arrow being pressed and how far its press is (0..1: it squashes and nudges its way, back) */
 static int g_other_hat = -1; static float g_other_cx;            /* (online: the other player's hat, under its panel) */
-#define SKIN_Y 380.0f                               /* the skin's name above the hat's (a character with skins) */
+#define SKIN_Y (HAT_Y - 24.0f)                               /* the skin's name above the hat's (a character with skins) */
 static float cs_label_sc(void) { return g_cs_w < 150.0f ? 0.5f : 0.6f; }
 static float cs_label_half(const char* t) {         /* (from the label's middle to its Left / Right marks) */
     float page_text_width(const char* t, float sc);
     return page_text_width(t, cs_label_sc()) * 0.5f + 14.0f;
 }
 /* a skin / hat line under the panel: yellow with Left / Right marks beside it while it is the step being chosen */
-static void cs_label_draw(const char* t, float cy, bool open) {
+static struct { bool on, open; float x, y; int hat; } g_lab[4];   /* local multiplayer: the hats of players 2-4 under their panels */
+static void cs_label_draw(const char* t, float cx, float cy, bool open) {
     void page_text_at(const char* t, float cx, float cy, float sc, unsigned tint);
-    page_text_at(t, g_cs_cx, cy, cs_label_sc(), open ? 0xFFE04A : 0xC8C8C8);   /* (solid: see-through grey was hard to read on the banner) */
+    page_text_at(t, cx, cy, cs_label_sc(), open ? 0xFFE04A : 0xC8C8C8);   /* (solid: see-through grey was hard to read on the banner) */
     if (!open) return;
     const float half = cs_label_half(t);
     for (int k = -1; k <= 1; k += 2) {
         const char* g = k < 0 ? "\xE2\x97\x80" : "\xE2\x96\xB6";
-        const int x = (int)(g_cs_cx + (float)k * half);
+        const int x = (int)(cx + (float)k * half);
         for (int ox = -1; ox <= 1; ox++) for (int oy = -1; oy <= 1; oy++)
             uid_text((x - 12 + ox) * S, ((int)cy - 10 + oy) * S, 24 * S, 20 * S, g, 15 * S, 0, 0x3A2008, 1, 1);
         uid_text((x - 12) * S, ((int)cy - 10) * S, 24 * S, 20 * S, g, 15 * S, 0, 0xFFC030, 1, 1);
@@ -569,8 +655,9 @@ static void picker_draw(int pk, int hot, int ak, float at, int hat, int step, co
         const char* hats_name(int h); void page_text_at(const char* t, float cx, float cy, float sc, unsigned tint);
         page_text_at(hats_name(g_other_hat), g_other_cx, HAT_Y, 0.5f, 0x78B4B4B4);
     }
-    if (skin) cs_label_draw(skin, SKIN_Y, step == 1);    /* (the skin and hat steps: above) */
-    if (hat >= 0) { const char* hats_name(int h); cs_label_draw(hats_name(hat), HAT_Y, step == 2); }
+    if (skin) cs_label_draw(skin, g_cs_cx, SKIN_Y, step == 1);    /* (the skin and hat steps: above) */
+    if (hat >= 0) { const char* hats_name(int h); cs_label_draw(hats_name(hat), g_cs_cx, HAT_Y, step == 2); }
+    for (int p = 1; p < 4; p++) if (g_lab[p].on) { const char* hats_name(int h); cs_label_draw(hats_name(g_lab[p].hat), g_lab[p].x, g_lab[p].y, g_lab[p].open); }
     for (int k = -1; k <= 1 && pk; k += 2) {
         const bool lit = hot == k || ak == k;
         float px = lit ? 53.0f : 46.0f, dx = 0;          /* (the glyph's size: a seventh bigger when lit) */
@@ -578,8 +665,8 @@ static void picker_draw(int pk, int hot, int ak, float at, int hat, int step, co
         const int cx = (int)(arrow_x(pk, k) + dx), o = (int)(px / 23.0f + 0.5f);   /* (the outline: 2 at 46) */
         const char* g = k < 0 ? "\xE2\x97\x80" : "\xE2\x96\xB6";
         for (int ox = -o; ox <= o; ox += o) for (int oy = -o; oy <= o; oy += o)       /* (a dark outline) */
-            uid_text((cx - 40 + ox) * S, (TA_Y - 40 + oy) * S, 80 * S, 80 * S, g, (int)(px * S), 0, lit ? 0x3A2008 : 0x34302C, 1, 1);
-        uid_text((cx - 40) * S, (TA_Y - 40) * S, 80 * S, 80 * S, g, (int)(px * S), 0, lit ? 0xFFC030 : 0xA8A49C, 1, 1);
+            uid_text((cx - 40 + ox) * S, (TA_Y(pk) - 40 + oy) * S, 80 * S, 80 * S, g, (int)(px * S), 0, lit ? 0x3A2008 : 0x34302C, 1, 1);
+        uid_text((cx - 40) * S, (TA_Y(pk) - 40) * S, 80 * S, 80 * S, g, (int)(px * S), 0, lit ? 0xFFC030 : 0xA8A49C, 1, 1);
     }
     gfx_ui_overlay(uid_end(), W, H, true);
 }
@@ -813,6 +900,7 @@ void ui_button_update(CPUState* c) {
         if (getenv("SNC_MOUSELOG")) fprintf(stderr, "pagelog: field %llu page %d mouse %d (%.0f %.0f)%c", (unsigned long long)f, pk, has_mouse, gx, gy, 10);
         /* (the online pause's pages choose their own row - op_back / op_act: Back from Controls is on Controls; this
            page-kind change put it on Video, user 2026-11-29) */
+        if (pk == 2) g_bind_player = input_page_player(&g_mode);   /* (a local game's pause: the player who opened it) */
         if (pk) { if (!g_op) g_sel = 0; g_capture = -1; g_note[0] = 0; g_dirty = true; }
         else if (!vis) ui_hide();
     }
@@ -837,10 +925,8 @@ void ui_button_update(CPUState* c) {
     }
     u32 pad = 0;                                               /* menu directions / A from the first gamepad */
     {
-        int n = 0;
-        SDL_JoystickID* ids = host ? SDL_GetGamepads(&n) : NULL;
-        SDL_Gamepad* g = n > 0 ? SDL_GetGamepadFromID(ids[0]) : NULL;
-        SDL_free(ids);
+        SDL_Gamepad* input_menu_pad(void);
+        SDL_Gamepad* g = host ? input_menu_pad() : NULL;
         if (g) {
             if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_UP) || SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY) < -20000) pad |= 1;
             if (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_DPAD_DOWN) || SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFTY) > 20000) pad |= 2;
@@ -854,10 +940,11 @@ void ui_button_update(CPUState* c) {
     u32 pedge = pad & ~g_padprev;
     g_padprev = pad;
 
+    if (race) g_cs_up = false;
     if (pk) {
-        static const float Y0 = 130.0f;
-        float step = pk == 1 ? 28.0f : pk == 5 ? (g_op == 6 ? 48.0f : 34.0f) : 21.0f, sc = pk == 1 ? 0.62f : pk == 5 ? 0.8f : 0.55f;
-        int n = pk == 1 ? settings_video_n() : pk == 5 ? (g_op == 7 || g_op == 8 ? 2 : 4) : NROWS + 2;   /* (controls: Device, the actions, Reset; 5: the online pause's lists) */
+        const float Y0 = pk == 2 ? 124.0f : 130.0f;
+        float step = pk == 1 ? 28.0f : pk == 5 ? (g_op == 6 ? 48.0f : 34.0f) : 20.0f, sc = pk == 1 ? 0.62f : pk == 5 ? 0.8f : 0.55f;
+        int n = pk == 1 ? settings_video_n() : pk == 5 ? (g_op == 7 || g_op == 8 ? 2 : 4) : NROWS + 1 + remap_top();   /* (controls: Player, Device, the actions, Reset; 5: the online pause's lists) */
         { static int tst = -1; if (tst < 0) { const char* e = getenv("SNC_PAGESEL"); tst = e ? atoi(e) : 0; } if (tst && g_dirty) g_sel = tst % n; }   /* (tests) */
         if (!input_capturing()) {
             int sel = g_sel, d = 0;
@@ -917,8 +1004,9 @@ void ui_button_update(CPUState* c) {
             else if (pk == 5) { if (act) op_act(g_sel); }
             else if (act || d) {
                 if (pk == 1) { settings_video_change(g_sel, act ? 2 : d); g_dirty = true; }
-                else if (g_sel == 0) { g_mode = g_mode == 1 ? 2 : 1; g_note[0] = 0; g_dirty = true; }   /* Device */
-                else if (act) overlay_select(g_sel - 1);           /* an action (or Reset): as the old table's rows */
+                else if (g_sel == remap_top() - 2) { g_bind_player = (g_bind_player + (act ? 1 : d + 4)) % 4; g_note[0] = 0; g_dirty = true; }   /* Player */
+                else if (g_sel == remap_top() - 1) { g_mode = g_mode == 1 ? 2 : 1; g_note[0] = 0; g_dirty = true; }   /* Device */
+                else if (act) overlay_select(g_sel - remap_top());           /* an action (or Reset): as the old table's rows */
             }
             else if (rclick && !g_op) input_inject(GC_B, 6);
         }
@@ -943,7 +1031,7 @@ void ui_button_update(CPUState* c) {
             g_dirty = false;
             char buf[16][64]; const char* rows[16]; bool arrows[16];
             for (int r = 0; r < n && r < 16; r++) {
-                rows[r] = buf[r]; arrows[r] = pk == 1 || (pk == 2 && r == 0) || (pk == 5 && g_op == 6 && r == 2);
+                rows[r] = buf[r]; arrows[r] = pk == 1 || (pk == 2 && r < remap_top()) || (pk == 5 && g_op == 6 && r == 2);
                 if (pk == 5) {
                     static const char* const R1[4] = {"Resume", "Options", "Leave Race", "Quit To Desktop"}, *const R2[4] = {"Video", "Controls", "Sound", "Back"};
                     if (g_op == 6) {
@@ -956,11 +1044,12 @@ void ui_button_update(CPUState* c) {
                     } else if (g_op == 7 || g_op == 8) snprintf(buf[r], sizeof buf[r], "%s", r == 0 ? "Yes" : "No");
                     else snprintf(buf[r], sizeof buf[r], "%s", (g_op == 1 ? R1 : R2)[r]);
                 } else if (pk == 1) settings_video_text(r, buf[r], sizeof buf[r]);
-                else if (r == 0) snprintf(buf[r], sizeof buf[r], "Device: %s", g_mode == 1 ? "Keyboard" : "Controller");
+                else if (r == remap_top() - 2) snprintf(buf[r], sizeof buf[r], "Player: %d", g_bind_player + 1);
+                else if (r == remap_top() - 1) snprintf(buf[r], sizeof buf[r], "Device: %s", g_mode == 1 ? "Keyboard" : "Controller");
                 else if (r == n - 1) snprintf(buf[r], sizeof buf[r], "%s", g_note[0] ? g_note : "Reset to Defaults");
-                else if (g_capture == r - 1)                       /* (the pictures: remap_row_pics) */
+                else if (g_capture == r - remap_top())             /* (the pictures: remap_row_pics) */
                     snprintf(buf[r], sizeof buf[r], "%s", g_mode == 1 ? "Press a key (Esc)" : "Press a button (Esc)");
-                else snprintf(buf[r], sizeof buf[r], "%s", ROWS[r - 1].what);
+                else snprintf(buf[r], sizeof buf[r], "%s", ROWS[r - remap_top()].what);
             }
             void page_draw(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc,
                            void (*extra)(int k, float cy, bool sel));
@@ -1050,6 +1139,8 @@ void ui_button_update(CPUState* c) {
             else if (n < 1000) n++;
             if (pk_now && n < 4) pk_now = 0;
         }
+        g_cs_up = pk_now == 3;
+        if (g_cs_up && !g_from_vi) cs_slots(c);
         {   /* THE SOUND OPTIONS SCREEN (above): the output row (a drop-down list - user 2026-11-28: "Drop down would be
                better") and the sliders' mouse */
             static int on_n, gone_n;
@@ -1262,7 +1353,9 @@ void ui_button_update(CPUState* c) {
         }
         {   /* the track / cup / character pickers' arrows and clicks (above) */
             static int ta_shown = -9;
-            int pk2 = dev == 1 ? pk_now : 0;               /* (keyboard and mouse only: with the controller no arrows) */
+            /* (local multiplayer: the arrows are player 1's - none when player 1 plays on a gamepad) */
+            const bool mine = !input_own_devices() || input_player_dev(0) == -1;
+            int pk2 = dev == 1 && mine ? pk_now : 0;               /* (keyboard and mouse only: with the controller no arrows) */
             if (pk2 == 3) cs_panel();
             /* the hat (any device): this PC's selector - the focused button's owner - not picked yet (+484 bit 31,
                0x8003B9FC) */
@@ -1279,6 +1372,7 @@ void ui_button_update(CPUState* c) {
                 u32 fo = rd32(FOCUS_PTR), ow = btn_live(fo) ? rd32(fo + 0x18) : 0;
                 if (ow >= 0x8000000Cu && ow < SNC_GRAM_END && rd32(ow - 0xC) == 0x802BA530u) my_sel = ow - 0xC;
                 if (my_sel && rd32(my_sel) != 0x802BA530u) my_sel = 0;
+                if (input_local_players()) my_sel = cs_selector(0);   /* (the focus can be on another player's panel) */
                 hopen = !(my_sel && (rd32(my_sel + 484) & 0x80000000u));
                 /* (its +0xCC: 0x8032BE64 choosing the character, 0x8032BE70 its SELECT PROFILE list - the same selector) */
                 if (my_sel && rd32(my_sel + 0xCC) == 0x8032BE70u) hopen = false;
@@ -1293,6 +1387,28 @@ void ui_button_update(CPUState* c) {
                     g_other_cx = me == 0 ? 462.0f : 180.0f; }
                 {   int net_mgr_me(void); static u64 sent;                   /* (online: told again now and then) */
                     if (net_mgr_me() >= 0 && f - sent > 180) { sent = f; void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); } }
+            }
+            static u64 lab_shown; u64 lab_sig = 0;
+            {   /* local multiplayer: the other players' hats (g_hats), and every panel's middle for the hats' models */
+                void hats_cs_set_local(int n, const float* x, const int* hat), hats_set_player(int p, int h);
+                const int np = pk_now == 3 ? input_local_players() : 0;
+                float px[4]; int n = 0;
+                for (int p = 0; p < 4; p++) {
+                    const u32 e = p < np ? cs_selector(p) : 0, b = e ? rd32(e + 0xAC) : 0;   /* (its profile row: the panel's place) */
+                    const bool ok = b && btn_ok(b);
+                    if (p < np && n == p && ok) px[n++] = rdf(b + 128);
+                    if (np) hats_set_player(p, p < np ? g_hats[p] : 0);
+                    if (!p) continue;
+                    const u32 fl = e ? rd32(e + 0x1E4) : 0;
+                    const bool in = ok && (fl & 0x40000000u);
+                    if (np && !input_player_dev(p)) g_hats[p] = 0;              /* (left: the next one starts without a hat) */
+                    g_csp_open[p] = in && !(fl & 0x80000000u) && rd32(e + 0xCC) != 0x8032BE70u;
+                    if (!g_csp_open[p]) g_csp_step[p] = 0;
+                    g_lab[p].on = in; g_lab[p].open = g_csp_step[p] == 2; g_lab[p].hat = g_hats[p];
+                    if (in) { g_lab[p].x = px[p < n ? p : 0]; g_lab[p].y = np == 4 ? rdf(b + 132) + 27.0f : 404.0f; }
+                    lab_sig = lab_sig * 64 + (in ? 1 + 2 * (u64)g_hats[p] + (g_lab[p].open ? 32 : 0) : 0);
+                }
+                hats_cs_set_local(n == np ? np : 0, px, g_hats);
             }
             {   const bool was = g_cs_open; const int st = g_cs_step;
                 g_cs_open = pk_now == 3 && hopen;
@@ -1376,7 +1492,8 @@ void ui_button_update(CPUState* c) {
             float at = ak ? (float)((double)(g_m.cycles - a0) / ((double)CPU_HZ * 0.2)) : 1.0f;
             if (at >= 1.0f) { ak = 0; at = 1.0f; }
             const bool anim = ak != 0;
-            if (want != ta_shown || anim || anim_was || quitting) {
+            if (want != ta_shown || lab_sig != lab_shown || anim || anim_was || quitting) {
+                lab_shown = lab_sig;
                 if (want != ta_shown && getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu arrows %s (picker %d)%c", (unsigned long long)f, pk2 ? "shown" : "hidden", pk2, 10);
                 ta_shown = want;
                 if (pk2 || hshow >= 0) picker_draw(step ? 0 : pk2, hot, ak, at, hshow, step, sk_show);
@@ -1548,6 +1665,10 @@ static void hud_hats_tick(bool off) {
     netmgr_icon_probe();
     if (off) { shown = false; sig_shown = 0; return; }              /* (the pause's pages have the overlay) */
     n = netmgr_hud_icons(xy, hat, depth, 8);
+    {   /* split screen: the icons are on the middle line, which stays the picture's middle in widescreen (one player:
+           at the left edge, where they keep their distance) */
+        int input_local_players(void); float gfx_ui_wide(void);
+        if (input_local_players()) for (int i = 0; i < n; i++) xy[2 * i] += 320.0f * (gfx_ui_wide() - 1.0f); }
     u64 sig = 1469598103934665603ull; bool any = false;
     for (int i = 0; i < n; i++) {                                   /* (every icon: one without a hat can cover a hat) */
         if (hat[i] > 0) any = true;

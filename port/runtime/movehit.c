@@ -206,6 +206,14 @@ void movehit_controls(CPUState* c) {
         static float lz = 1e9f; const u32 B = g_p[0].body;
         if (rfl(B + 0x98) != lz) { lz = rfl(B + 0x98); const u32 V = r32(g_p[0].ent + 0xC0); fprintf(stderr, "movehit trace: field %llu drawn z %.2f t %.3f part now (%.2f %.2f %.2f) before (%.2f %.2f %.2f)%c", (unsigned long long)now, okp(V + 8) ? rfl(V + 8) : 0.f, rfl(g_p[0].ent + 0xD8), rfl(B + 0x90), rfl(B + 0x94), rfl(B + 0x98), rfl(B + 0x110), rfl(B + 0x114), rfl(B + 0x118), 10); }
     }
+    if (ki == 0) {                                /* SNC_MOVEHIT_PARTS=1: every part's place, once a second */
+        static int on = -1; static unsigned long long at; if (on < 0) on = getenv("SNC_MOVEHIT_PARTS") != NULL;
+        if (on && g_np && (unsigned long long)now >= at) {
+            at = (unsigned long long)now + 50; fprintf(stderr, "movehit parts: field %llu:", (unsigned long long)now);
+            for (int i = 0; i < g_np; i++) fprintf(stderr, " (%.1f %.1f %.1f)", rfl(g_p[i].body + 0x90), rfl(g_p[i].body + 0x94), rfl(g_p[i].body + 0x98));
+            fprintf(stderr, "%c", 10);
+        }
+    }
     for (int i = 0; i < g_np; i++) kart_hit(ki, k, i);
 }
 

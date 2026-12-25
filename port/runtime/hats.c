@@ -562,13 +562,27 @@ int hats_model(const SkinActive* a, int hat, int ctype) {
    which side of the screen its draw is on (left: player 1's panel online; a single panel: this PC's hat) */
 static volatile int g_cs_on, g_cs_single, g_cs_hat[2];
 void hats_cs_set(bool on, bool single, int left, int right) { g_cs_single = single; g_cs_hat[0] = left; g_cs_hat[1] = right; g_cs_on = on; }
-int hats_cs_hat(u64 key, float view_x) {
+/* local multiplayer (user 2026-12-25: "Changing the hat on player 1 seems to change it for other players too"): n
+   panels, each with its middle (menu units) and its player's hat; the model's place on screen says which is its own */
+static volatile int g_cs_np; static volatile float g_cs_px[4]; static volatile int g_cs_ph[4];
+void hats_cs_set_local(int n, const float* x, const int* hat) {
+    for (int i = 0; i < n && i < 4; i++) { g_cs_px[i] = x[i]; g_cs_ph[i] = hat[i]; }
+    g_cs_np = n; if (n) g_cs_on = 1;
+}
+int hats_cs_hat(u64 key, float view_x, float screen_x, int* panel) {
+    *panel = view_x < 0 ? 1 : 2;
     {   static int on = -1; if (on < 0) on = getenv("SNC_CSKEYLOG") != NULL;   /* (tests) the select screen's models */
         static u64 seen[64]; static int n;
         if (on && g_cs_on) { bool have = false; for (int i = 0; i < n; i++) if (seen[i] == key) have = true;
                              if (!have && n < 64) { seen[n++] = key; fprintf(stderr, "cskeylog: model %016llX (rider type %d)%c", (unsigned long long)key, hats_rider_type(key), 10); } }
     }
     if (!g_cs_on || hats_rider_type(key) < 0) return 0;
+    if (g_cs_np > 0) {
+        int b = 0;
+        for (int i = 1; i < g_cs_np && i < 4; i++) if (fabsf(g_cs_px[i] - screen_x) < fabsf(g_cs_px[b] - screen_x)) b = i;
+        *panel = 1 + b;
+        return g_cs_ph[b];
+    }
     if (g_cs_single) return g_cs_hat[0];
     return g_cs_hat[view_x < 0 ? 0 : 1];
 }

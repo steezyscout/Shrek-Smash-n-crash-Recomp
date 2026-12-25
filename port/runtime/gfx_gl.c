@@ -1391,6 +1391,13 @@ static void setup_state(bool tri, bool gpu) {
    (gx.c BP 0x7E) and for the rest of a frame once a big 2D panel is drawn (a piece over 40% of the screen high and
    10% wide: the banners of dialogs and result screens, whose centred text the font splits across draws). */
 static bool g_hud_frame, g_hud_paused, g_hud_panel;
+/* SPLIT SCREEN (user 2026-12-25: the race UI was laid out as one full screen in local multiplayer): the players' views
+   are two columns (2 players: halves; 3 / 4: quarters), and a run belongs to the column it lies in - near that
+   COLUMN's left or right edge (under a fifth of it: place, time, lap) it keeps its distance to it, and so does a
+   group right beside such a one (the item picture beside the place); the rest stays on the column's middle (the
+   wrong-way sign, a finished player's results table: by the whole screen's thirds the sign went to the screen's edge). A run across the middle line (the portrait column, the level's name) stays in the middle of the screen.
+   The number of views comes with BP 0x7E (gx.c snc_frame_pause); 0 online and in single player: the rules below */
+static u32 g_hud_views;
 /* Placement by LINE GROUPS. The font draws some glyphs in draws of their own (the results screen's time gaps:
    "+00", then ":14.17" in another draw), so a string can reach wide_2d as several runs that do not know each
    other. The runs of each frame are kept; at the next frame they are merged into groups (text pieces under 0.1 high on
@@ -1399,10 +1406,17 @@ static bool g_hud_frame, g_hud_paused, g_hud_panel;
    A run then takes the placement of last frame's group that holds its centre (the nearest within 0.3 in height:
    result rows slide in), or the same rule on its own. SNC_HUDRUNS=0: the old per-run rule only. */
 static int g_hudlog = -1;                                      /* SNC_HUDLOG=n: the runs of n frames (stderr) */
-typedef struct { float lo, hi, ylo, yhi; int side; bool text; } HudRun;
+typedef struct { float lo, hi, ylo, yhi, side; bool text; } HudRun;      /* side: -1 .. 1, x edge */
 static HudRun g_runs[512], g_groups[512];
 static int g_nruns, g_ngroups;
-static int hud_side(float lo, float hi, bool centre_rule) {
+static int hud_col(float lo, float hi) { return hi <= 0.01f ? -1 : lo >= -0.01f ? 1 : 0; }   /* split screen: its column, 0 across both */
+static float hud_side(float lo, float hi, bool centre_rule) {
+    if (g_hud_views > 1) {
+        const int col = hud_col(lo, hi);
+        if (!col) return 0;
+        const float x0 = col < 0 ? -1.0f : 0.0f, l = lo - x0, r = x0 + 1.0f - hi;     /* (its margins in the column) */
+        return x0 + (l < 0.2f && l < 0.5f * r ? 0.0f : r < 0.2f && r < 0.5f * l ? 1.0f : 0.5f);
+    }
     if (hi <= -1.0f / 3) return -1;
     if (lo >= 1.0f / 3) return 1;
     float mid = 0.5f * (lo + hi);
@@ -1423,6 +1437,8 @@ static void hud_frame_start(void) {
                    the merged height: a raised glyph (the apostrophe in DRAGON'S LAIR, user 2026-12-12) made the
                    title's group 0.103 high, its "D" then stayed a run of its own in the left third and went to the
                    screen's left edge */
+                if (g_hud_views > 1 && hud_col(p->lo, p->hi) * hud_col(q->lo, q->hi) < 0 &&
+                    (q->lo > p->hi ? q->lo - p->hi : p->lo - q->hi) > 0.05f) continue;       /* (two players' texts) */
                 if (p->text && q->text &&
                     q->ylo < p->yhi && q->yhi > p->ylo && q->lo < p->hi + 0.12f && q->hi > p->lo - 0.12f) {
                     if (q->lo < p->lo) p->lo = q->lo;
@@ -1436,6 +1452,18 @@ static void hud_frame_start(void) {
             }
     }
     for (int i = 0; i < n; i++) g_groups[i].side = hud_side(g_groups[i].lo, g_groups[i].hi, true);
+    if (g_hud_views > 1)                                       /* split screen: right beside a group at its column's edge */
+        for (int a = 0; a < n; a++) {
+            HudRun* p = &g_groups[a];
+            const int col = hud_col(p->lo, p->hi);
+            if (!col || fabsf(p->side) != 0.5f || p->hi - p->lo > 0.25f) continue;
+            for (int b = 0; b < n; b++) {
+                const HudRun* q = &g_groups[b];
+                if (hud_col(q->lo, q->hi) != col || fabsf(q->side) == 0.5f || q->ylo >= p->yhi || q->yhi <= p->ylo) continue;
+                const float gap = p->lo > q->lo ? p->lo - q->hi : q->lo - p->hi;
+                if (gap < 0.06f) { p->side = q->side; break; }
+            }
+        }
     g_ngroups = n;
     g_nruns = 0;
 }
@@ -1444,18 +1472,18 @@ static float hud_run_shift(float lo, float hi, float ylo, float yhi, float edge)
     if (g_hudlog > 0) fprintf(stderr, "HUDRUN %.3f..%.3f y %.3f..%.3f%c", lo, hi, ylo, yhi, 10);
     static int on = -1;
     if (on < 0) { const char* e = getenv("SNC_HUDRUNS"); on = !(e && e[0] == '0'); }
-    if (!on) return hi <= -1.0f / 3 ? -edge : lo >= 1.0f / 3 ? edge : 0;
+    if (!on && g_hud_views < 2) return hi <= -1.0f / 3 ? -edge : lo >= 1.0f / 3 ? edge : 0;
     if (g_nruns < 512) g_runs[g_nruns++] = (HudRun){lo, hi, ylo, yhi, 0};
     /* last frame's group holding the run's centre, the nearest in height within 0.3 (rows that slide in move) */
     float mid = 0.5f * (lo + hi), ymid = 0.5f * (ylo + yhi), bestd = 0.3f;
-    int side = hud_side(lo, hi, true);
+    float side = hud_side(lo, hi, true);
     for (int i = 0; i < g_ngroups; i++) {
         const HudRun* g = &g_groups[i];
         float d = ymid < g->ylo ? g->ylo - ymid : ymid > g->yhi ? ymid - g->yhi : 0;
         if (mid >= g->lo - 0.01f && mid <= g->hi + 0.01f && d < bestd) { bestd = d; side = g->side; }
     }
-    if (g_hudlog > 0) fprintf(stderr, "HUDSIDE %d%c", side, 10);
-    return edge * (float)side;
+    if (g_hudlog > 0) fprintf(stderr, "HUDSIDE %.1f%c", side, 10);
+    return edge * side;
 }
 /* LOADING SCREENS IN WIDESCREEN (user 2026-11-29: "client loading screen wrong in widescreen. No black bars on the
    left and right side but instead shows old 3d geometry"): a frame of only 2D whose picture covers the whole screen
@@ -1527,6 +1555,7 @@ static void wide_2d(GfxVertex* v, u32 count, u32 prim) {
                item flying from the middle into its slot - no longer joins the slot's circle across 0.2) */
             float gap = 1.5f * h < 0.12f ? 1.5f * h : 0.12f;
             join = p > start && pylo < ryhi && pyhi > rylo && plo < rhi + gap + 0.02f && phi > rlo - gap - 0.02f;
+            if (join && g_hud_views > 1 && hud_col(rlo, rhi) * hud_col(plo, phi) < 0 && (plo > rhi ? plo - rhi : rlo - phi) > 0.05f) join = false;
         }
         if (p > start && !join) {                             /* close the run [start, p) */
             float shift = hud_run_shift(rlo, rhi, rylo, ryhi, edge);
@@ -3044,7 +3073,7 @@ static void ui_blend_dump(u8* px, u32 w, u32 h) {
             if (v < 0.0f || v >= 1.0f) continue;
             const u8* row = g_ui_px + (size_t)(v * (float)g_ui_h) * g_ui_w * 4;
             for (u32 x = 0; x < w; x++) {
-                const float u = 0.5f + (((float)x + 0.5f) / (float)w - 0.5f) / sc;
+                const float u = 0.5f + (((float)x + 0.5f) / (float)w - 0.5f) * (g_ui_full ? 1.0f : g_wide) / sc;   /* (the 4:3 middle, as ui_draw) */
                 if (u < 0.0f || u >= 1.0f) continue;
                 const u8* q = row + (size_t)(u * (float)g_ui_w) * 4;
                 u32 a = (u32)((float)q[3] * al + 0.5f);
@@ -3230,7 +3259,8 @@ void gfx_bp(u32 reg, u32 data) {
         else { dst[i][2] = s11(data); dst[i][1] = s11(data >> 12); }
     } else if (reg == 0x52) efb_copy(data);
     else if (reg == 0x7E) {
-        g_hud_paused = data != 0;
+        g_hud_paused = (data & 1) != 0;
+        g_hud_views = data >> 8 & 15;                         /* (local split screen: its views) */
         static int lg = -1; if (lg < 0) lg = getenv("SNC_PAUSELOG") != NULL;   /* (tests) */
         if (lg) fprintf(stderr, "pauselog: BP 7E = %u at guest %.3f s%c", data, (double)g_m.cycles / CPU_HZ, 10);
     }
@@ -3318,6 +3348,7 @@ void gfx_poll(void) {
         }
         else if (h > g + 200000000) { host0 = now; guest0 = guest; }    /* fell behind: do not try to catch up */
     }
+    { void rawkeys_start(void); if (g_win) rawkeys_start(); }     /* (rawkeys.c: before the first messages) */
     SDL_Event ev;
     const u64 ev0 = SDL_GetTicksNS();
     while (SDL_PollEvent(&ev)) {

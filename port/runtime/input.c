@@ -1,5 +1,7 @@
 /* Controller state for the SI ports, through SDL3.
-   Port 0: keyboard + first gamepad. Ports 1-3: further gamepads.
+   Port 0: keyboard + the first gamepad (the one that pressed Start on the title screen, if one did). Ports 1-3:
+   further gamepads. LOCAL MULTIPLAYER (its character select and races): each port is the device its player has
+   ("the players' devices" below: they join on the character select).
    Bindings (Options > Controls remaps them, settings.txt keeps them; see "bindings" below), defaults:
    Keyboard (the user's layout, 2026-11-26): W = A (gas) + stick up, S = B (brake) + stick down, A / D = stick
    left / right, N = Y (attack), M = L (item), Space = R (jump), Left Shift = Z (look back), C = X, Enter = Start,
@@ -22,7 +24,8 @@ enum { B_LEFT = 0x0001, B_RIGHT = 0x0002, B_DOWN = 0x0004, B_UP = 0x0008, B_Z = 
        B_L = 0x0040, B_A = 0x0100, B_B = 0x0200, B_X = 0x0400, B_Y = 0x0800, B_START = 0x1000 };
 
 static bool g_sdl;
-static SDL_Gamepad* g_pads[4];
+#define MAX_PADS 8
+static SDL_Gamepad* g_pads[MAX_PADS];
 static int g_npads;
 static bool g_opened;
 
@@ -81,6 +84,71 @@ void input_script_set(const char* s, unsigned long long base) {
     for (int i = 0; i < g_nscript; i++) g_script[i].field += base;
 }
 
+/* SNC_VPADS="Name|Name" (tests, with SNC_HOSTINPUT=1): virtual gamepads in place of the PC's own;
+   SNC_VPADPRESS="field:pad:button[:fields],...": SDL gamepad button numbers held on them; button "out" / "in":
+   the pad unplugged / plugged in */
+static int g_vpads = -1;
+static SDL_JoystickID g_vid[MAX_PADS];
+static char g_vname[MAX_PADS][64];
+static void vpad_in(int k) {
+    SDL_VirtualJoystickDesc d;
+    SDL_INIT_INTERFACE(&d);
+    d.type = SDL_JOYSTICK_TYPE_GAMEPAD; d.naxes = SDL_GAMEPAD_AXIS_COUNT; d.nbuttons = SDL_GAMEPAD_BUTTON_COUNT; d.name = g_vname[k];
+    d.vendor_id = 0x1234; d.product_id = (Uint16)(1 + k);
+    g_vid[k] = SDL_AttachVirtualJoystick(&d);
+}
+static void vpads_tick(void) {
+    static u64 last = ~0ull; const u64 f = vi_fields();
+    if (g_vpads <= 0 || f == last) return;
+    last = f;
+    const char* e = getenv("SNC_VPADPRESS");
+    if (!e) return;
+    static u32 down[MAX_PADS]; u32 now[MAX_PADS] = {0};
+    for (const char* p = e; p && *p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) {
+        unsigned long long at; int k; char w[8] = {0};
+        if (sscanf(p, "%llu:%d:%7[a-z0-9]", &at, &k, w) != 3 || k < 0 || k >= g_vpads) continue;
+        if (w[0] == 'o') { if (f == at && g_vid[k]) { SDL_DetachVirtualJoystick(g_vid[k]); g_vid[k] = 0; } continue; }
+        if (w[0] == 'i') { if (f == at && !g_vid[k]) vpad_in(k); continue; }
+        int n = 8; sscanf(p, "%*llu:%*d:%*[0-9]:%d", &n);
+        if (f >= at && f < at + (u64)n) now[k] |= 1u << (atoi(w) & 31);
+    }
+    for (int k = 0; k < g_vpads; k++) {
+        SDL_Joystick* j = g_vid[k] ? SDL_GetJoystickFromID(g_vid[k]) : NULL;
+        if (!j) continue;
+        for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT; b++) if ((now[k] ^ down[k]) >> b & 1) SDL_SetJoystickVirtualButton(j, b, (now[k] >> b & 1) != 0);
+        down[k] = now[k];
+    }
+    SDL_UpdateGamepads();
+}
+/* SNC_KEYTEST=field:scancode:fields,... (tests, with SNC_HOSTINPUT=1): keys held as if pressed, from that field; a
+   fourth ":1" - as if a program had sent it (rawkeys.c) */
+static bool g_kt_on, g_kt_sent[SDL_SCANCODE_COUNT];
+const bool* input_keytest(const bool* k) {
+    static int on = -1; static char spec[1024];
+    if (on < 0) { const char* e = getenv("SNC_KEYTEST"); on = e != NULL; if (e) snprintf(spec, sizeof spec, "%s", e); }
+    if (!on || !k) return k;
+    static bool cp[SDL_SCANCODE_COUNT];
+    memcpy(cp, k, sizeof cp); g_kt_on = true; memset(g_kt_sent, 0, sizeof g_kt_sent);
+    unsigned long long f = (unsigned long long)vi_fields();
+    char tmp[1024]; snprintf(tmp, sizeof tmp, "%s", spec);
+    for (char* it = strtok(tmp, ","); it; it = strtok(NULL, ",")) {
+        unsigned long long at; int sc, n, sent = 0;
+        if (sscanf(it, "%llu:%d:%d:%d", &at, &sc, &n, &sent) >= 3 && f >= at && f < at + (unsigned long long)n && sc > 0 && sc < SDL_SCANCODE_COUNT) { cp[sc] = true; g_kt_sent[sc] = sent != 0; }
+    }
+    return cp;
+}
+/* the keys of the keyboard as a player's device: with a gamepad connected only those pressed on a real keyboard
+   (rawkeys.c: Steam's desktop layout sends arrows and Enter for a controller - player 1's moved player 2) */
+static const bool* real_keys(const bool* k) {
+    const bool* rawkeys_filter(const bool* k);
+    if (!k || !g_npads) return k;
+    if (!g_kt_on) return rawkeys_filter(k);
+    static bool cp[SDL_SCANCODE_COUNT];                        /* (tests) */
+    for (int i = 0; i < SDL_SCANCODE_COUNT; i++) cp[i] = k[i] && !g_kt_sent[i];
+    return cp;
+}
+static bool pad_wanted(SDL_JoystickID id) { return g_vpads <= 0 || SDL_IsJoystickVirtual(id); }
+
 static void open_pads(void) {
     g_opened = true;
     g_sdl = SDL_WasInit(SDL_INIT_VIDEO) != 0;
@@ -88,12 +156,23 @@ static void open_pads(void) {
        runs: a connected controller's stick / trigger values and its very presence (ports 1-3) reach the game. */
     const char* hi = getenv("SNC_HOSTINPUT");
     if (hi && !strcmp(hi, "0")) g_sdl = false;
+    if (getenv("SNC_VPADS")) { g_sdl = true; SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1"); }                     /* (tests: no window needed) */
     if (!g_sdl) return;
     SDL_InitSubSystem(SDL_INIT_GAMEPAD);
+    g_vpads = 0;
+    {   const char* e = getenv("SNC_VPADS");
+        for (const char* p = e; p && *p && g_vpads < MAX_PADS; ) {
+            size_t l = strcspn(p, "|");
+            snprintf(g_vname[g_vpads], sizeof g_vname[0], "%.*s", (int)l, p);
+            vpad_in(g_vpads++);
+            p += l; if (*p) p++;
+        }
+        if (g_vpads) { int n2 = 0; SDL_JoystickID* q = SDL_GetGamepads(&n2); SDL_free(q); fprintf(stderr, "input: %d virtual gamepad(s), %d gamepads in all%c", g_vpads, n2, 10); }
+    }
     int n = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    for (int i = 0; i < n && g_npads < 4; i++) {
-        SDL_Gamepad* g = SDL_OpenGamepad(ids[i]);
+    for (int i = 0; i < n && g_npads < MAX_PADS; i++) {
+        SDL_Gamepad* g = pad_wanted(ids[i]) ? SDL_OpenGamepad(ids[i]) : NULL;
         if (g) g_pads[g_npads++] = g;
     }
     SDL_free(ids);
@@ -109,20 +188,147 @@ static void pads_refresh(void) {
     last = f;
     int n = 0, k = 0;
     SDL_JoystickID* ids = SDL_GetGamepads(&n);
-    SDL_Gamepad* keep[4];
+    SDL_Gamepad* keep[MAX_PADS];
     for (int i = 0; i < g_npads; i++) {
         if (g_pads[i] && SDL_GamepadConnected(g_pads[i])) keep[k++] = g_pads[i];
         else if (g_pads[i]) SDL_CloseGamepad(g_pads[i]);
     }
-    for (int i = 0; i < n && k < 4; i++) {
-        bool have = false;
+    for (int i = 0; i < n && k < MAX_PADS; i++) {
+        bool have = !pad_wanted(ids[i]);
         for (int j = 0; j < k; j++) if (SDL_GetGamepadID(keep[j]) == ids[i]) have = true;
         if (!have) { SDL_Gamepad* g = SDL_OpenGamepad(ids[i]); if (g) keep[k++] = g; }
     }
     SDL_free(ids);
-    for (int i = 0; i < 4; i++) g_pads[i] = i < k ? keep[i] : NULL;
+    for (int i = 0; i < MAX_PADS; i++) g_pads[i] = i < k ? keep[i] : NULL;
     g_npads = k;
 }
+
+/* ---- THE PLAYERS' DEVICES (user 2026-12-25: local multiplayer's devices are chosen on the character select itself:
+   "have the input devices to need to press "Start" or "A" to join. Then if they press B or back button, they can leave
+   the player slot. Only player 1 should be able to press back fully to leave the character select screen"; "a better way
+   to select player one is to select the input device that is used when the "Select players" options are selected") ----
+   A device: 0 none, DEV_KEYS the keyboard, else a gamepad's SDL id. Player 1 has the one that chose 2 / 3 / 4 Player;
+   the others' slots are empty when the character select comes up (the game shows "Press START to join" on the
+   panel of a port without a controller) and a device without a slot that presses Start / A gets the first empty one.
+   A racing player whose gamepad goes out gets it back, or the next one plugged in. */
+#define DEV_KEYS (-1)
+static int g_dev[4];                             /* players 1-4 */
+static bool g_dev_lost[4];                       /* its gamepad went out during a race */
+static int g_lost_max[4];                        /* ... the newest gamepad there was then: a later one takes its place */
+static bool g_own;                               /* the slots count: each port is its player's device alone, from the
+                                                    character select until the player count is asked for again */
+static int g_menu_pad;                           /* the gamepad last pressed in the menus: port 1's (0: none yet) */
+static int g_go_dev;                             /* the device of the last Start / A (Enter / Space, a click) */
+static int g_first_dev;                          /* ... when the number of players was chosen: player 1's */
+static SDL_Gamepad* dev_pad(int d) {
+    if (d > 0) for (int i = 0; i < g_npads; i++) if (g_pads[i] && (int)SDL_GetGamepadID(g_pads[i]) == d) return g_pads[i];
+    return NULL;
+}
+static bool dev_live(int d) { return d == DEV_KEYS ? g_sdl : dev_pad(d) != NULL; }
+static int dev_slot(int d) { for (int p = 0; p < 4; p++) if (d && g_dev[p] == d) return p; return -1; }
+static int dev_first(void) { return dev_live(g_first_dev) ? g_first_dev : DEV_KEYS; }
+static const char* dev_name(int d) { SDL_Gamepad* g = dev_pad(d); const char* n = g ? SDL_GetGamepadName(g) : NULL; return n ? n : d == DEV_KEYS ? "Keyboard" : d ? "Controller" : "None"; }
+int input_player_dev(int p) { return g_dev[p & 3]; }
+
+/* the gamepad of port k outside local multiplayer: the one last used in the menus first, then the others in order */
+static SDL_Gamepad* plain_pad(int k) {
+    SDL_Gamepad* t = dev_pad(g_menu_pad);
+    if (!t) return k < g_npads ? g_pads[k] : NULL;
+    if (k == 0) return t;
+    for (int i = 0; i < g_npads; i++) if (g_pads[i] != t && --k == 0) return g_pads[i];
+    return NULL;
+}
+SDL_Gamepad* input_menu_pad(void) { return plain_pad(0); }      /* (ui.c: the port's own pages; in a local game's pause any player's) */
+/* local multiplayer: the game's mode word (0x803B2C8C) is 1 once Multiplayer > Local is chosen, 2-4 = that many players */
+static u32 g_rd32(u32 a);
+static int local_mode(void) {
+    int net_mgr_me(void); bool net_ticks_on(void);
+    if (!g_sdl || net_mgr_me() >= 0 || net_ticks_on()) return 0;
+    const u32 m = g_rd32(0x803B2C8Cu);
+    return m >= 1 && m <= 4 ? (int)m : 0;
+}
+/* the views of a local split screen game (2-4), 0 none (single player, online): gx.c, ui.c - where the UI goes */
+int input_local_players(void) {
+    int net_mgr_me(void); bool net_ticks_on(void);
+    if (net_mgr_me() >= 0 || net_ticks_on()) return 0;
+    const u32 m = g_rd32(0x803B2C8Cu);
+    return m >= 2 && m <= 4 ? (int)m : 0;
+}
+bool input_in_play(void);
+/* the slots, once a field (port 1's turn). cs: the character select is up; players: how many the game plays (2-4; 1 or
+   0: no local game yet, the menus are player 1's) */
+/* ONE CONTROLLER SHOWN TWICE (user 2026-12-25: player 1's A "adds a player 2 even when player 1 already is using the
+   same input device"): Windows' "Xbox HID Controller" driver offers an XInput pad of its own for a controller that
+   already is one (Steam and pad mappers can too), and XInput does not say which belong together. Their presses do: a
+   gamepad's Start / A joins 0.1 s later, and not when a gamepad that has a player pressed the same button within that
+   time (two people in the same tenth of a second: the second presses again). */
+#define TWIN_T ((u64)CPU_HZ / 10)
+static bool g_hush[4];                           /* the press that took the slot, until it is let go */
+static void slots_tick(bool cs, int players) {
+    static int was_players;
+    if (players >= 2 && was_players < 2) {
+        g_first_dev = g_go_dev;
+        if (getenv("SNC_INPUTLOG")) fprintf(stderr, "input: field %llu %d players chosen with: %s%c", (unsigned long long)vi_fields(), players, dev_name(dev_first()), 10);
+    }
+    was_players = players;
+    if (players < 2) g_own = false;
+    static u64 last = ~0ull; static bool was_cs, prev_go[MAX_PADS + 1], prev_b[MAX_PADS + 1];
+    if (last == vi_fields()) return;
+    last = vi_fields();
+    const bool lg = getenv("SNC_INPUTLOG") != NULL;
+    if (cs && !g_own) { g_own = true; memset(g_dev, 0, sizeof g_dev); memset(g_hush, 0, sizeof g_hush); memset(g_dev_lost, 0, sizeof g_dev_lost); g_dev[0] = dev_first(); }
+    if (!g_own) { cs = false; memset(g_dev, 0, sizeof g_dev); memset(g_dev_lost, 0, sizeof g_dev_lost); }
+    for (int p = 0; p < 4; p++) if (g_dev[p] && !dev_live(g_dev[p])) {
+        if (lg) fprintf(stderr, "input: field %llu P%d's device went out%c", (unsigned long long)vi_fields(), p + 1, 10);
+        g_dev[p] = 0; g_dev_lost[p] = p == 0 || !cs;
+        g_lost_max[p] = 0;
+        for (int i = 0; i < g_npads; i++) { const int d = (int)SDL_GetGamepadID(g_pads[i]); if (d > g_lost_max[p]) g_lost_max[p] = d; }
+    }
+    for (int p = 0; p < 4; p++) if (g_dev_lost[p] && !g_dev[p])
+        for (int i = 0; i < g_npads && !g_dev[p]; i++) { const int d = (int)SDL_GetGamepadID(g_pads[i]); if (d > g_lost_max[p] && dev_slot(d) < 0) { g_dev[p] = d; g_dev_lost[p] = false; } }
+    if (cs && !g_dev[0]) { g_dev[0] = DEV_KEYS; if (dev_slot(DEV_KEYS) == 0) for (int q = 1; q < 4; q++) if (g_dev[q] == DEV_KEYS) g_dev[q] = 0; }
+    static struct { int d, btn; u64 at; bool wait; } pr[MAX_PADS];   /* each gamepad's last Start (1) / A (2) */
+    for (int i = 0; i < MAX_PADS; i++) {
+        SDL_Gamepad* g = i < g_npads ? g_pads[i] : NULL;
+        const int d = g ? (int)SDL_GetGamepadID(g) : 0;
+        if (pr[i].d != d) { memset(&pr[i], 0, sizeof pr[i]); pr[i].d = d; prev_go[i] = true; }   /* (another one here: a new press only) */
+        const int btn = !g ? 0 : (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_START) ? 1 : 0) | (SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_SOUTH) ? 2 : 0);
+        if (btn && !prev_go[i]) { pr[i].btn = btn; pr[i].at = g_m.cycles; pr[i].wait = cs && was_cs && dev_slot(d) < 0; }
+        if (!cs) pr[i].wait = false;
+    }
+    const bool* snc_keys(void); const bool* k = real_keys(snc_keys());
+    for (int i = 0; i <= MAX_PADS; i++) {
+        SDL_Gamepad* g = i < MAX_PADS && i < g_npads ? g_pads[i] : NULL;
+        const int d = i == MAX_PADS ? DEV_KEYS : g ? (int)SDL_GetGamepadID(g) : 0;
+        const bool go = g ? SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_START) || SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_SOUTH)
+                          : d == DEV_KEYS && k && (k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER] || k[SDL_SCANCODE_SPACE]);
+        const bool b = g ? SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_EAST) || SDL_GetGamepadButton(g, SDL_GAMEPAD_BUTTON_BACK)
+                         : d == DEV_KEYS && k && (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_BACKSPACE]);
+        int p = dev_slot(d);
+        if (p >= 0 && !go && !b) g_hush[p] = false;
+        bool join = cs && was_cs && d == DEV_KEYS && p < 0 && go && !prev_go[i];
+        if (g && pr[i].wait && g_m.cycles - pr[i].at >= TWIN_T) {
+            pr[i].wait = false; join = p < 0;
+            for (int j = 0; j < g_npads && j < MAX_PADS && join; j++) {
+                const u64 a = pr[j].at, z = pr[i].at;
+                if (j != i && dev_slot(pr[j].d) >= 0 && pr[j].btn == pr[i].btn && (a > z ? a - z : z - a) <= TWIN_T) {
+                    join = false;
+                    if (lg) fprintf(stderr, "input: field %llu gamepad %d pressed with P%d's: the same controller%c", (unsigned long long)vi_fields(), i, dev_slot(pr[j].d) + 1, 10);
+                }
+            }
+        }
+        if (join) {
+            for (p = 1; p < players && g_dev[p]; p++) ;
+            if (p < players) { g_dev[p] = d; g_hush[p] = true; if (lg) fprintf(stderr, "input: field %llu P%d joins: %s%c", (unsigned long long)vi_fields(), p + 1, dev_name(d), 10); }
+        } else if (cs && p > 0 && b && !prev_b[i]) {
+            int ui_cs_browsing(int player);
+            if (ui_cs_browsing(p) == 1) { g_dev[p] = 0; if (lg) fprintf(stderr, "input: field %llu P%d leaves%c", (unsigned long long)vi_fields(), p + 1, 10); }
+        }
+        prev_go[i] = go; prev_b[i] = b;
+    }
+    was_cs = cs;
+}
+bool input_own_devices(void) { return g_own; }
 
 static u8 axis8(Sint16 v, bool invert) {
     int x = v / 256;                      /* -128..127 */
@@ -171,8 +377,8 @@ static bool autodrive(int* steer) {
         if (g_rd32(k + 4) != 0x80344510u) break;
         u32 car = g_rd32(k + 0x2EC), e = g_okp(car) ? g_rd32(car + 0x2E0) : 0;
         int net_mgr_me(void);
-        u32 want = net_mgr_me() >= 0 ? 1u : (u32)(me + 1);         /* (host / client modes: this PC's racer has view 1) */
-        if (g_okp(e) && g_rd32(e + 0xAA8) == 1 && (me < 0 || g_rd32(e + 2512) == want)) { kart = k; ent = e; break; }
+        u32 want = net_mgr_me() >= 0 || me < 0 ? 1u : (u32)(me + 1);         /* (host / client modes: this PC's racer has view 1) */
+        if (g_okp(e) && g_rd32(e + 0xAA8) == 1 && ((me < 0 && !input_local_players()) || g_rd32(e + 2512) == want)) { kart = k; ent = e; break; }
     }
     if (!kart) return rev;
     static u32 fin_ent;
@@ -331,7 +537,10 @@ static void kartlog_write(u64 field, bool from_step) {
    defaults are the fixed mapping this file had before (left stick = the stick, right stick = the C stick); the
    keyboard defaults are the user's own layout (2026-11-26): W / S gas and brake (and stick down), A / D steer,
    N attack, M item, Space jump, Left Shift look back, C the X button, Esc pause (2026-11-28: no stick up - "not
-   needed on keyboard and causes problems when steering"; Esc pauses so Enter only selects in the pause menu). */
+   needed on keyboard and causes problems when steering"; Esc pauses so Enter only selects in the pause menu).
+   EACH PLAYER HAS ITS OWN (user 2026-12-25: "support for remap controls for other players too ... "Player x" that goes
+   from 1 - 4"): a set for the keyboard and one for a gamepad per player; player 1's are also those of single player
+   and online. g_key_bind / g_pad_bind (input.h) are the set of g_bind_player, the one the Remap page shows. */
 #include "input.h"
 const bool* snc_keys(void);
 static const SDL_Scancode KEY_DEFAULT[ACT_N] = {
@@ -345,7 +554,15 @@ static const int PAD_DEFAULT[ACT_N] = {
     SDL_GAMEPAD_BUTTON_DPAD_UP, SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT};
 static const u16 ACT_BUTTON[ACT_N] = {B_A, B_B, B_X, B_Y, B_Z, B_L, B_R, B_START, 0, 0, 0, 0, 0, 0, 0, 0,
                                       B_UP, B_DOWN, B_LEFT, B_RIGHT};
-int g_key_bind[ACT_N], g_pad_bind[ACT_N];
+int g_key_binds[4][ACT_N], g_pad_binds[4][ACT_N], g_bind_player;
+/* the player whose controls the Remap page shows first: in a local game the one who used a device last; *dev its kind */
+int input_page_player(int* dev) {
+    if (!g_own) return 0;
+    int input_last_device(void);
+    const int d = input_last_device() == 2 ? g_menu_pad : DEV_KEYS, p = dev_slot(d);
+    if (p >= 0) *dev = d == DEV_KEYS ? 1 : 2;
+    return p >= 0 ? p : 0;
+}
 static bool g_binds_set;
 void input_bind_defaults(int which) {           /* 1 keyboard, 2 gamepad, 3 both */
     for (int i = 0; i < ACT_N; i++) {
@@ -354,7 +571,9 @@ void input_bind_defaults(int which) {           /* 1 keyboard, 2 gamepad, 3 both
     }
     g_binds_set = true;
 }
-static void binds_init(void) { if (!g_binds_set) input_bind_defaults(3); }
+/* players 2-4 as player 1 (a settings file from before they had their own) */
+void input_binds_copy(int player) { memcpy(g_key_binds[player], g_key_binds[0], sizeof g_key_binds[0]); memcpy(g_pad_binds[player], g_pad_binds[0], sizeof g_pad_binds[0]); }
+static void binds_init(void) { if (!g_binds_set) { g_bind_player = 0; input_bind_defaults(3); for (int p = 1; p < 4; p++) input_binds_copy(p); } }
 
 /* a stick direction: how far the stick is pushed that way, 0..32767 */
 static int axis_dir(SDL_Gamepad* g, int in) {
@@ -395,7 +614,7 @@ int input_last_device(void) { return g_last_dev; }
 void input_set_last_device(int d) { g_last_dev = d; }       /* (ui.c: the mouse moved or clicked - keyboard and mouse) */
 static bool g_cap_hold;
 #define CAP_PAD_N (SDL_GAMEPAD_BUTTON_COUNT + 2 + 8)        /* buttons, the two triggers, 8 stick directions */
-static bool g_cap_prev_k[SDL_SCANCODE_COUNT], g_cap_prev_p[CAP_PAD_N];
+static bool g_cap_prev_k[SDL_SCANCODE_COUNT], g_cap_prev_p[MAX_PADS][CAP_PAD_N];
 static int cap_pad_input(int b) {
     return b < SDL_GAMEPAD_BUTTON_COUNT ? b : b == SDL_GAMEPAD_BUTTON_COUNT ? PAD_LT : b == SDL_GAMEPAD_BUTTON_COUNT + 1 ? PAD_RT :
            1100 + (b - SDL_GAMEPAD_BUTTON_COUNT - 2);
@@ -433,7 +652,7 @@ static bool g_mode_switch;                     /* race <-> menu controls just sw
 const bool* input_game_keys(void) {
     static bool cp[SDL_SCANCODE_COUNT], latch, held_sw[4];
     static const SDL_Scancode SW[4] = {SDL_SCANCODE_ESCAPE, SDL_SCANCODE_RETURN, SDL_SCANCODE_SPACE, SDL_SCANCODE_BACKSPACE};
-    const bool* k = snc_keys();
+    const bool* k = g_own ? real_keys(snc_keys()) : snc_keys();
     if (!k) return k;
     bool ent = k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER];
     if (!ent) latch = false;
@@ -495,8 +714,8 @@ static bool capture_poll(PadState* p) {
         for (int b = 0; b < CAP_PAD_N && !done; b++) {
             int in = cap_pad_input(b);
             bool down = pad_pressed_hard(g_pads[j], in);
-            if (down && !g_cap_prev_p[b] && g_cap_kind == 2) { bind_swap(g_pad_bind, g_cap_act, in); done = 1; }
-            g_cap_prev_p[b] = down;
+            if (down && !g_cap_prev_p[j][b] && g_cap_kind == 2) { bind_swap(g_pad_bind, g_cap_act, in); done = 1; }
+            g_cap_prev_p[j][b] = down;
         }
     if (done) {
         g_cap_kind = 0;
@@ -523,7 +742,7 @@ const char* input_pad_name(int in, bool friendly) {
     if (in < 0) return friendly ? "None" : "none";
     if (!friendly) { const char* n = SDL_GetGamepadStringForButton((SDL_GamepadButton)in); return n ? n : "none"; }
     if (g_npads && in <= SDL_GAMEPAD_BUTTON_NORTH) {               /* the face buttons by their label on this pad */
-        switch (SDL_GetGamepadButtonLabel(g_pads[0], (SDL_GamepadButton)in)) {
+        switch (SDL_GetGamepadButtonLabel(plain_pad(0), (SDL_GamepadButton)in)) {
         case SDL_GAMEPAD_BUTTON_LABEL_A: return "A";
         case SDL_GAMEPAD_BUTTON_LABEL_B: return "B";
         case SDL_GAMEPAD_BUTTON_LABEL_X: return "X";
@@ -555,8 +774,9 @@ int input_pad_from_name(const char* n) {
    pause menu and result screens keep the default controls */
 static u32 g_rd32(u32 a);
 static bool g_okp(u32 p);
+static u32 g_race_ent;                      /* (tests' log) race_mode's racer */
 static bool g_race_paused;                  /* a single player race is paused (its counter stands, a human still racing) */
-static bool race_mode(void) {
+static bool race_mode(int player) {          /* (player: local multiplayer's, each has its own; else 0) */
     g_race_paused = false;
     static u32 last_tick;
     static u64 since;
@@ -576,7 +796,7 @@ static bool race_mode(void) {
        the first human as before. (user's test of Y: "Sometimes during a race, the controls randomly switch to
        default" - online the first human in the list could be another PC's player: when that one finished, or its
        state came in otherwise, this PC's keys went to the menu layout mid-race) */
-    int want = net_mgr_me() >= 0 ? net_mgr_me() : 0;
+    int want = net_mgr_me() >= 0 ? net_mgr_me() : player;
     int first = -1;
     for (int n = 0; n < 8; n++) {
         u32 k = k0 + 0x980u * n;
@@ -586,7 +806,7 @@ static bool race_mode(void) {
         /* still racing; online also after finishing, until the results screen's prompt (a menu button: above) - the
            others race on (user 2026-11-28: "the controls should change after the prompt comes to skip the results") */
         int st = (int)g_rd32(e + 0xAA0) < 3 || net_mgr_me() >= 0;
-        if ((int)g_rd32(e + 0xA90) == want) { g_race_paused = stalled && st; return st && !stalled; }
+        if ((int)g_rd32(e + 0xA90) == want) { g_race_ent = e; g_race_paused = stalled && st; return st && !stalled; }
         if (first < 0) first = st;
     }
     g_race_paused = stalled && first > 0;
@@ -611,7 +831,7 @@ bool input_in_play(void) {
    or display fields ran short at higher refresh rates) */
 static u16 g_inject;
 static u64 g_inject_until;
-void input_inject(u16 buttons, int n60) { g_inject = buttons; g_inject_until = g_m.cycles + (u64)n60 * (CPU_HZ / 60); }
+void input_inject(u16 buttons, int n60) { if (buttons & GC_A) g_go_dev = DEV_KEYS; /* (a click) */ g_inject = buttons; g_inject_until = g_m.cycles + (u64)n60 * (CPU_HZ / 60); }
 
 /* HOLD TO SCROLL (user 2026-11-28: "Hold button to scroll down menu items"): in menus, up / down held (keys, d-pad or
    stick) longer than 0.4 s is let go for half of every 0.1 s, so the game's menus see a new press 10 times a second
@@ -630,11 +850,13 @@ static void menu_repeat(PadState* p) {
 }
 static void pad_raw(int port, PadState* p) {
     if (!g_opened) open_pads();
-    if (port == 0) pads_refresh();
+    if (port == 0) { pads_refresh(); vpads_tick(); }
     if (g_nscript < 0) parse_script();
     memset(p, 0, sizeof *p);
     p->sx = p->sy = p->cx = p->cy = 0x80;
-    p->connected = port == 0 || port < g_npads || port < g_script_pads;
+    const int local = local_mode();
+    if (port == 0) { bool ui_char_select_on(void); if (g_sdl) slots_tick(local >= 2 && ui_char_select_on(), local); }
+    p->connected = port == 0 || port < g_script_pads || (g_own ? dev_live(g_dev[port]) : port < g_npads && local < 2);   /* (local, before the slots: every panel starts empty) */
     if (!p->connected) return;
     { bool online_blocking(void); if (online_blocking()) return; }   /* the online lobby is open: no input */
     int sx = 0, sy = 0;
@@ -677,41 +899,64 @@ static void pad_raw(int port, PadState* p) {
         if (!g_auto_menu) { p->buttons |= rev ? B_B : B_A; if (steer) p->sx = (u8)(0x80 + steer); }
     }
     binds_init();
+    static bool race_p[4], paused_p[4];                        /* (local multiplayer: each player's own) */
+    if (g_own) {
+        const bool rp = race_mode(port);
+        paused_p[port] = g_race_paused;
+        if (rp != race_p[port] && getenv("SNC_INPUTLOG")) fprintf(stderr, "input: field %llu P%d %s controls, racer entity %08X%c", (unsigned long long)vi_fields(), port + 1, rp ? "race" : "menu", g_race_ent, 10);
+        race_p[port] = rp;
+    }
+    const bool keys = g_sdl && (g_own ? g_dev[port] == DEV_KEYS : port == 0);
+    if (keys && g_own) {
+        static int last_port; static bool last_race;
+        if (last_port == port && last_race != race_p[port]) g_mode_switch = true;
+        last_port = port; last_race = race_p[port];
+    }
     if (port == 0) {
-        bool r = race_mode();
+        bool r = race_mode(0);
+        if (g_own) for (int q = 1; q < 4; q++) r |= race_mode(q);
         static int lg = -1;
         if (lg < 0) lg = getenv("SNC_INPUTLOG") != NULL;
         if (lg && r != g_race) fprintf(stderr, "input: field %llu %s controls%c", (unsigned long long)vi_fields(), r ? "race (remapped)" : "menu (default)", 10);
-        if (r != g_race) g_mode_switch = true;
+        if (r != g_race && !g_own) g_mode_switch = true;
         g_race = r;
     }
-    if (port == 0 && (g_cap_kind || g_cap_hold)) {             /* remapping: the game gets no input */
+    const bool race = g_own ? race_p[port] : g_race, paused = g_own ? paused_p[port] : g_race_paused;
+    if (g_own && g_hush[port]) { p->buttons = 0; p->sx = p->sy = p->cx = p->cy = 0x80; p->tl = p->tr = 0; return; }   /* (the press that joined) */
+    if (g_cap_kind || g_cap_hold) {                            /* remapping: the game gets no input */
         p->buttons = 0; p->sx = p->sy = p->cx = p->cy = 0x80; p->tl = p->tr = 0;
-        if (capture_poll(p)) return;
+        if (port || capture_poll(p)) return;
     }
     if (port == 0 && g_m.cycles < g_inject_until) p->buttons |= g_inject;
     /* the race uses the remapped bindings; menus their own fixed layout (MENU_PAD, and the keys below) */
-    const int* kb = g_key_bind;
-    const int* pb = g_race ? g_pad_bind : MENU_PAD;
+    const int* kb = g_key_binds[g_own ? port : 0];             /* (the player's own) */
+    const int* pb = race ? g_pad_binds[g_own ? port : 0] : MENU_PAD;
     if (port == 0 && g_sdl) {                                  /* the device used last (ui.c: the button prompts) */
-        const bool* k = snc_keys();
+        const bool* k = real_keys(snc_keys());
         for (int i = 4; i < SDL_SCANCODE_COUNT; i++) if (k[i]) { g_last_dev = 1; break; }
+        static bool kgo; const bool kg = k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER] || k[SDL_SCANCODE_SPACE];
+        if (kg && !kgo) g_go_dev = DEV_KEYS;
+        kgo = kg;
         /* the pads: only a button newly pressed or a stick / trigger newly pushed counts (one held, drifting or resting
            past the line - some pads' triggers - kept the controller mode while the mouse was used: no arrows on the
            pickers) */
-        static uint64_t held[8];
-        for (int j = 0; j < g_npads && j < 8; j++) {
+        static uint64_t held[MAX_PADS];
+        for (int j = 0; j < g_npads; j++) {
             uint64_t now = 0;
             for (int b = 0; b < SDL_GAMEPAD_BUTTON_COUNT && b < 40; b++) if (SDL_GetGamepadButton(g_pads[j], (SDL_GamepadButton)b)) now |= 1ull << b;
             for (int ax = 0; ax < SDL_GAMEPAD_AXIS_COUNT && ax < 12; ax++) {
                 int v = SDL_GetGamepadAxis(g_pads[j], (SDL_GamepadAxis)ax);
                 if (v > 16000) now |= 1ull << (40 + ax * 2); else if (v < -16000) now |= 1ull << (41 + ax * 2);
             }
-            if (now & ~held[j]) g_last_dev = 2;
+            if (now & ~held[j]) {
+                g_last_dev = 2;
+                if (!race) g_menu_pad = (int)SDL_GetGamepadID(g_pads[j]);     /* (the menus follow the gamepad in use) */
+                if (now & ~held[j] & (1ull << SDL_GAMEPAD_BUTTON_SOUTH | 1ull << SDL_GAMEPAD_BUTTON_START)) g_go_dev = (int)SDL_GetGamepadID(g_pads[j]);
+            }
             held[j] = now;
         }
     }
-    if (port == 0 && g_sdl && !g_race) {
+    if (keys && !race) {
         /* MENUS on the keyboard: W A S D / arrows move, Enter / Space confirm (ui.c ui_confirm_buttons: A where a
            menu button has the focus, else A + START), Esc / Backspace = B, Tab = Y, Q / E = L / R */
         const bool* k = input_game_keys();
@@ -724,10 +969,10 @@ static void pad_raw(int port, PadState* p) {
            when the key goes down and kept while it is held: the A itself takes the focused button away (the pause
            menu's Options leaving), and then the rest of the press was A + START - START closed the pause menu
            (user 2026-11-28: "even when highlighting the options item, then pressing enter, the pause menu closes") */
-        static u16 conf; static bool conf_down;
+        static u16 confs[4]; static bool conf_downs[4]; u16 conf = confs[port]; const bool conf_down = conf_downs[port];
         const bool cf = k[SDL_SCANCODE_RETURN] || k[SDL_SCANCODE_KP_ENTER] || k[SDL_SCANCODE_SPACE];
         if (cf && !conf_down) { unsigned ui_confirm_buttons(void); conf = thp_playing() ? (B_A | B_START) : (u16)ui_confirm_buttons(); }
-        conf_down = cf;
+        conf_downs[port] = cf; confs[port] = conf;
         if (cf) p->buttons |= conf;
         if (thp_playing() && (k[SDL_SCANCODE_ESCAPE] || k[SDL_SCANCODE_X])) p->buttons |= B_A | B_START;
         if (thp_playing() && (SDL_GetMouseState(NULL, NULL) & SDL_BUTTON_LMASK)) p->buttons |= B_A | B_START;   /* a click */
@@ -735,13 +980,13 @@ static void pad_raw(int port, PadState* p) {
            on the pad - the game closes its pause menu on Start (user 2026-11-28: "ESC should not be sending B ... when
            pause menu is already showing. It should Always send the PAUSE command") */
         if (k[SDL_SCANCODE_BACKSPACE]) p->buttons |= B_B;
-        if (k[SDL_SCANCODE_ESCAPE]) p->buttons |= g_race_paused && g_key_bind[ACT_START] == SDL_SCANCODE_ESCAPE ? B_START : B_B;
+        if (k[SDL_SCANCODE_ESCAPE]) p->buttons |= paused && kb[ACT_START] == SDL_SCANCODE_ESCAPE ? B_START : B_B;
         if (k[SDL_SCANCODE_TAB]) p->buttons |= B_Y;
         if (k[SDL_SCANCODE_Q]) { p->buttons |= B_L; p->tl = 255; }
         if (k[SDL_SCANCODE_E]) { p->buttons |= B_R; p->tr = 255; }
     }
-    if (port == 0 && g_race) {
-        if (g_sdl) {
+    if (keys && race) {
+        {
             const bool* k = input_game_keys();
             #define KD(a) (kb[a] > 0 && kb[a] < SDL_SCANCODE_COUNT && k[kb[a]])
             for (int a = 0; a < ACT_N; a++) if (ACT_BUTTON[a] && KD(a)) p->buttons |= ACT_BUTTON[a];
@@ -762,7 +1007,7 @@ static void pad_raw(int port, PadState* p) {
     }
     if (sx) p->sx = (u8)(0x80 + (sx > 0 ? 100 : -100));
     if (sy) p->sy = (u8)(0x80 + (sy > 0 ? 100 : -100));
-    SDL_Gamepad* g = port < g_npads ? g_pads[port] : NULL;
+    SDL_Gamepad* g = g_own ? dev_pad(g_dev[port]) : plain_pad(port);
     if (g) {
         for (int a = 0; a < ACT_N; a++)
             if (ACT_BUTTON[a] && a != ACT_L && a != ACT_R && pad_input(g, pb[a])) p->buttons |= ACT_BUTTON[a];
@@ -789,20 +1034,24 @@ static void pad_raw(int port, PadState* p) {
             } else if (pad_input(g, in)) { *t = 255; p->buttons |= ACT_BUTTON[a]; }
         }
     }
-    if (port == 0 && !g_race) {   /* (ui.c's skin / hat steps on the character select: the stick as the directions, kept from the game) */
-        bool ui_cs_step_on(void);
-        if (ui_cs_step_on()) {
+    if ((port == 0 || g_own) && !race) {   /* (ui.c's skin / hat steps on the character select: the stick as the directions, kept from the game) */
+        bool ui_cs_step_on(int player);
+        if (ui_cs_step_on(port)) {
             if (p->sx < 0x80 - 0x30) p->buttons |= B_LEFT; else if (p->sx > 0x80 + 0x30) p->buttons |= B_RIGHT;
             if (p->sy > 0x80 + 0x30) p->buttons |= B_UP; else if (p->sy < 0x80 - 0x30) p->buttons |= B_DOWN;
             p->sx = p->sy = 0x80;
         }
     }
-    if (port == 0 && !g_race) menu_repeat(p);
-    if (port == 0 && !g_race) { u16 ui_menu_filter(u16 b); p->buttons = ui_menu_filter(p->buttons); }   /* (ui.c: the port's rows on game screens) */
+    if (port == 0 && !race) menu_repeat(p);
+    if (port == 0 && !race) { u16 ui_menu_filter(u16 b); p->buttons = ui_menu_filter(p->buttons); }   /* (ui.c: the port's rows on game screens) */
+    if (port > 0 && g_own && !race) { u16 ui_cs_filter(int player, u16 b); p->buttons = ui_cs_filter(port, p->buttons); }   /* (the other players' hat steps) */
     if (port == 0) {   /* SNC_INPUTLOG: the buttons the game gets, when they change (tests) */
         static int lg = -1; static u16 lb;
         if (lg < 0) lg = getenv("SNC_INPUTLOG") != NULL;
         if (lg && p->buttons != lb) { lb = p->buttons; fprintf(stderr, "input: field %llu buttons %04X%c", (unsigned long long)vi_fields(), p->buttons, 10); }
+    } else if (getenv("SNC_INPUTLOG")) {
+        static u16 lb[4];
+        if (p->buttons != lb[port]) { lb[port] = p->buttons; fprintf(stderr, "input: field %llu P%d buttons %04X%c", (unsigned long long)vi_fields(), port + 1, p->buttons, 10); }
     }
     if (port == 0) {
         /* ONLINE PAUSE (ui.c): in an online race this player's Start opens the port's pause pages (the race goes on),

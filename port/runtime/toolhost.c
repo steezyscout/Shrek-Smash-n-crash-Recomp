@@ -35,22 +35,8 @@ void ovl_event(const SDL_Event* e) { if (g_have) g_pl.ovl_event(e); }
 bool ovl_frame(SDL_Window* win, int dw, int dh) { return g_have && g_pl.ovl_frame(win, dw, dh); }
 bool ovl_open(void) { return g_have && g_pl.ovl_open(); }
 bool ovl_wants_mouse(void) { return g_have && g_pl.ovl_wants_mouse(); }
-/* SNC_KEYTEST=field:scancode:fields,... (tests, with SNC_HOSTINPUT=1): keys held as if pressed, from that field */
-static const bool* keytest(const bool* k) {
-    static int on = -1; static char spec[1024];
-    if (on < 0) { const char* e = getenv("SNC_KEYTEST"); on = e != NULL; if (e) snprintf(spec, sizeof spec, "%s", e); }
-    if (!on || !k) return k;
-    static bool cp[SDL_SCANCODE_COUNT];
-    memcpy(cp, k, sizeof cp);
-    unsigned long long f = (unsigned long long)vi_fields();
-    char tmp[1024]; snprintf(tmp, sizeof tmp, "%s", spec);
-    for (char* it = strtok(tmp, ","); it; it = strtok(NULL, ",")) {
-        unsigned long long at; int sc, n;
-        if (sscanf(it, "%llu:%d:%d", &at, &sc, &n) == 3 && f >= at && f < at + (unsigned long long)n && sc > 0 && sc < SDL_SCANCODE_COUNT) cp[sc] = true;
-    }
-    return cp;
-}
-const bool* snc_keys(void) { return keytest(g_have ? g_pl.keys() : SDL_GetKeyboardState(NULL)); }
+const bool* input_keytest(const bool* k);                  /* (input.c) */
+const bool* snc_keys(void) { return input_keytest(g_have ? g_pl.keys() : SDL_GetKeyboardState(NULL)); }
 
 #if defined(_WIN32) && !defined(SNC_ONLINE)
 extern u32 g_game_frame;

@@ -1025,8 +1025,13 @@ static void dec_draw(u8 op, const u8* data, u32 count) {
             int model = sk ? sk->hat_model : -1, side = 0;
             if (sk && model < 0) {
                 u32 mi = gr_cp[0x30] & 63, tb = gr_xf[mi * 4 + 3]; float tx; memcpy(&tx, &tb, 4);
-                int hats_cs_hat(u64 key, float view_x); int h = hats_cs_hat(sk->key, tx);
-                if (h > 0) { int hats_model(const SkinActive* a, int hat, int type); model = hats_model(sk, h, -1); side = tx < 0 ? 1 : 2; }
+                int hats_cs_hat(u64 key, float view_x, float screen_x, int* panel); float gfx_ui_wide(void);
+                float tz, pa, pb; memcpy(&tz, &gr_xf[mi * 4 + 11], 4); memcpy(&pa, &gr_xf[0x1020], 4); memcpy(&pb, &gr_xf[0x1021], 4);
+                const float sx = tz < -1e-3f ? 320.0f + 320.0f * gfx_ui_wide() * (pa * tx + pb * tz) / -tz : 320.0f;   /* (menu units) */
+                int panel = 0; int h = hats_cs_hat(sk->key, tx, sx, &panel);
+                {   static int lg = -1; static u32 k; if (lg < 0) lg = getenv("SNC_CSPOS") != NULL;   /* (tests) */
+                    if (lg && k++ % 500 == 0) fprintf(stderr, "cshat: model at %.0f: panel %d hat %d%c", sx, panel, h, 10); }
+                if (h > 0) { int hats_model(const SkinActive* a, int hat, int type); model = hats_model(sk, h, -1); side = panel; }
             }
             if (!sk || model < 0 || g_dec_copies != hat_copies) last_hat = NULL;
             hat_copies = g_dec_copies;

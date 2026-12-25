@@ -136,8 +136,12 @@ void settings_save(void) {
     fprintf(f, "# sound output (Options > Sound; empty: the system's default)\naudio_device = %s\n", g_audio_dev);
     fprintf(f, "# keyboard: SDL key names; controller: SDL gamepad button names, lefttrigger / righttrigger,\n"
                "# leftx- / leftx+ / lefty- / lefty+ / rightx- ... (stick directions: x- left, y- up)\nbindings_version = 3\n");
-    for (int a = 0; a < ACT_N; a++) fprintf(f, "key_%s = %s\n", ACT_KEY[a], input_key_name(g_key_bind[a]));
-    for (int a = 0; a < ACT_N; a++) fprintf(f, "pad_%s = %s\n", ACT_KEY[a], input_pad_name(g_pad_bind[a], false));
+    for (int p = 0; p < 4; p++) {                              /* player 1's plain (also single player, online), then p2_ ... p4_ */
+        char pre[8] = "";
+        if (p) { snprintf(pre, sizeof pre, "p%d_", p + 1); fprintf(f, "# local multiplayer: player %d\n", p + 1); }
+        for (int a = 0; a < ACT_N; a++) fprintf(f, "%skey_%s = %s\n", pre, ACT_KEY[a], input_key_name(g_key_binds[p][a]));
+        for (int a = 0; a < ACT_N; a++) fprintf(f, "%spad_%s = %s\n", pre, ACT_KEY[a], input_pad_name(g_pad_binds[p][a], false));
+    }
     fclose(f);
 }
 
@@ -156,7 +160,8 @@ void settings_init(void) {
     else if (gfx && !strcmp(gfx, "window")) { g_file = true; snprintf(g_path, sizeof g_path, "settings.txt"); }
     char hz[32] = "", aspect[32] = "", res[32] = "", filter[32] = "";
     FILE* f = g_file ? fopen(g_path, "r") : NULL;
-    input_bind_defaults(3);
+    bool has[4] = {true, false, false, false};                 /* players 2-4: their own lines are there */
+    for (g_bind_player = 3; ; g_bind_player--) { input_bind_defaults(3); if (!g_bind_player) break; }
     /* files before bindings_version 2 had the stick directions fixed (saved as "none"): those lines are skipped */
     /* (version 3, 2026-11-28: Start - the pause - moved from Enter to Esc on the keyboard; an older file's Start on
        Enter is moved below - user: "Esc now currently closes the pause menu but doesn't open it") */
@@ -171,7 +176,9 @@ void settings_init(void) {
         char line[256];
         while (fgets(line, sizeof line, f)) {
             char k[64], v[64];
-            if (line[0] == '#' || sscanf(line, " %63[a-z_] = %63s", k, v) != 2) continue;
+            if (line[0] == '#' || sscanf(line, " %63[a-z_0-9] = %63s", k, v) != 2) continue;
+            int pl = 0;
+            if (k[0] == 'p' && k[1] >= '2' && k[1] <= '4' && k[2] == '_') { pl = k[1] - '1'; memmove(k, k + 3, strlen(k + 3) + 1); }
             if (!strncmp(k, "key_", 4) || !strncmp(k, "pad_", 4)) {        /* bindings: the value to the line end */
                 char* val = strchr(line, '=') + 1;
                 while (*val == ' ' || *val == '\t') val++;
@@ -179,9 +186,10 @@ void settings_init(void) {
                 for (size_t n = strlen(val); n && (val[n - 1] == ' ' || val[n - 1] == '\t'); n--) val[n - 1] = 0;
                 for (int a = 0; a < ACT_N; a++) {
                     if (strcmp(k + 4, ACT_KEY[a])) continue;
-                    if (k[0] == 'k') { int sc = !strcmp(val, "None") ? 0 : input_key_from_name(val); if (sc >= 0) g_key_bind[a] = sc; }   /* ("None": unbound) */
+                    has[pl] = true;
+                    if (k[0] == 'k') { int sc = !strcmp(val, "None") ? 0 : input_key_from_name(val); if (sc >= 0) g_key_binds[pl][a] = sc; }   /* ("None": unbound) */
                     else if (v2 || !(a >= ACT_STICK_UP && a <= ACT_C_RIGHT)) {
-                        int in = input_pad_from_name(val); if (in >= -1) g_pad_bind[a] = in; }
+                        int in = input_pad_from_name(val); if (in >= -1) g_pad_binds[pl][a] = in; }
                 }
                 continue;
             }
@@ -208,6 +216,7 @@ void settings_init(void) {
             for (int a = 0; a < ACT_N; a++) if (a != ACT_START && g_key_bind[a] == SDL_SCANCODE_ESCAPE) esc_used = true;
             if (!esc_used) { g_key_bind[ACT_START] = SDL_SCANCODE_ESCAPE; fprintf(stderr, "settings: Start moved from Enter to Esc (older settings)%c", 10); }
         }
+        for (int p = 1; p < 4; p++) if (!has[p]) input_binds_copy(p);   /* (an older file: as player 1, whose controls they used) */
         if (*hz) env_default("SNC_VI_HZ", hz);
         if (*aspect && strcmp(aspect, "4:3")) env_default("SNC_WIDE", aspect);
         if (*res) env_default("SNC_RES", res);
@@ -428,7 +437,9 @@ void settings_output_hook(CPUState* c) {
     }
     if (id == T_RESET) {
         if (out != 4) return;
-        input_bind_defaults(3);
+        const int was = g_bind_player;
+        for (g_bind_player = 3; ; g_bind_player--) { input_bind_defaults(3); if (!g_bind_player) break; }
+        g_bind_player = was;
         save();
         fprintf(stderr, "settings: controls reset to the defaults%c", 10);
         return;

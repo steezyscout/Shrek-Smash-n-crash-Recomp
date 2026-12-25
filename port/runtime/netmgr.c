@@ -188,6 +188,7 @@ int netmgr_hud_icons(float* xy, int* hat, float* depth, int max) {
         u32 w = r32(L + 236 + 4u * (u32)k);
         k++;
         if (w < 0x80000000u || w >= SNC_GRAM_END || r32(w) != 0x802BA3A0u) continue;
+        if (net_mgr_me() < 0 && r32(r + 0xAA0) == 0) continue;      /* (before the go the icons are not on screen: the flyover, the countdown) */
         xy[2 * n] = rfl(w + 128); xy[2 * n + 1] = row[n] = rfl(w + 132); place[n] = rfl(w + 0x88);
         {   u32 an = r32(w + 412);                                  /* (its slide: the offset from its row, as drawn) */
             if (an >= 0x80000000u && an < SNC_GRAM_END) { xy[2 * n] += rfl(an + 0x38); xy[2 * n + 1] += rfl(an + 0x3C); slid[n] = true; } }

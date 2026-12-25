@@ -210,7 +210,7 @@ static u32 run_cmds(const u8* p, u32 n, int depth) {
                         u32 paused = g_m.cycles - g_pause_since > (u64)(CPU_HZ / 10);
                         /* in a race the frame function says it itself, at the frame's start (snc_frame_pause below);
                            this guess (one frame late, 0.1 s late when pausing) only where that has not run lately */
-                        if (g_m.cycles - g_pause_seen < (u64)(CPU_HZ / 2)) paused = gx_bp[0x7E];
+                        if (g_m.cycles - g_pause_seen < (u64)(CPU_HZ / 2)) paused = gx_bp[0x7E];        /* (with its views) */
                         if (paused != gx_bp[0x7E]) {
                             gx_bp[0x7E] = paused;
                             gfxq_raw(p + span, at + 5 - span);
@@ -497,6 +497,9 @@ void snc_frame_pause(CPUState* c, u32 g) {
     if (ui_menu_open()) menu_seen = g_m.cycles ? g_m.cycles : 1;
     if (!net_in_session() && menu_seen && g_m.cycles - menu_seen < (u64)(CPU_HZ / 4)) paused = 1;   /* (screen changes: gaps of a few frames) */
     g_pause_seen = g_m.cycles ? g_m.cycles : 1;
+    /* local split screen: its number of views with it (gfx_gl.c g_hud_views: the HUD is laid out per view) */
+    int input_local_players(void);
+    if (!snc_view_full() && !net_in_session()) { const int n = input_local_players(); if (n > 1) paused |= (u32)n << 8; }
     if (paused == gx_bp[0x7E]) return;
     snc_gx_gather8(c, 0x61);
     snc_gx_gather32(c, 0x7E000000u | paused);

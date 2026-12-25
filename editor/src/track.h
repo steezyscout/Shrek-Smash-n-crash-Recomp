@@ -315,6 +315,7 @@ struct Obj {
     bool mo_race = true;                 //       forth, 2 round and round; mo_race: from the race start (else when set off: levers,
     mutable float mo_h = 0;              //       timers); smooth: mv_ease; mo_h its height (it turns about its middle; not saved)
     float mo_launch = 1;                 // a mover (any kind): how hard it launches the karts it hits ("launch", 0 - 3; port movehit.c)
+    bool mo_had = false; float mo_was[5] = {0, 0, 0, 0, 0};   // (not saved) made a moving object in the editor: its tip, turn over and stretch before
     std::vector<int> opens;              // a lever (type "lever"): the movers it opens / pads / spin patches it turns on (ids); zone half
                                          // sizes aw x ad; a breakable: what it does so when a racer smashes it
     float otime = 5;                     //   ... for this many seconds (0: for good; a breakable's default)
