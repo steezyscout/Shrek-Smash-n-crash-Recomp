@@ -89,7 +89,7 @@ Offline:
 Online:
 - Flickering Boot on Swamp
 - Small jittering during race countdown on clients
-- In online, the clients often throw 2 throwables items instead of one. One despawns as the server creates it's own.
+- In online, the clients often throw 2 throwables items instead of one. One despawns as the server creates its own.
 - Picking hats makes loading screen infinite
 
 Track Editor:
