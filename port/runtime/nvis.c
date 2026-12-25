@@ -44,6 +44,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "snc_fma.h"
+
 extern u8 g_snc_hook_goto;
 void m_call_guest(CPUState* c, u32 func);
 
@@ -129,15 +131,15 @@ static bool run(CPUState* c) {
                 const float ox = fb(bx), oy = fb(by), oz = fb(bz), rad = fb(br), far2 = fb(bd);
                 /* distance to the camera, squared: dz * dz + (dx * dx + dy * dy), the two outer steps fused */
                 const float dx = cx - ox, dy = cy - oy, dz = cz - oz;
-                const float d2 = fmaf(dz, dz, fmaf(dx, dx, dy * dy));
+                const float d2 = snc_fma32(dz, dz, snc_fma32(dx, dx, dy * dy));
                 /* 0x80144858: the sphere against the 6 planes */
                 int clip = 0;
                 {
                     const float nr = -rad;
                     for (int k = 0; k < 6; k++) {
                         float t = oy * fr[k][1];
-                        t = fmaf(ox, fr[k][0], t);
-                        t = fmaf(oz, fr[k][2], t);
+                        t = snc_fma32(ox, fr[k][0], t);
+                        t = snc_fma32(oz, fr[k][2], t);
                         t = t - fr[k][3];
                         if (t > rad) { clip = -1; break; }
                         if (t > nr) clip |= F_BIT[k];
@@ -154,7 +156,7 @@ static bool run(CPUState* c) {
                     if (!ar(bfd)) goto bail;
                     const float qx = px - ox, qy = py - oy, qz = pz - oz;
                     float lim = fb(bfd) - c29;
-                    const float p2 = fmaf(qz, qz, fmaf(qx, qx, qy * qy));
+                    const float p2 = snc_fma32(qz, qz, snc_fma32(qx, qx, qy * qy));
                     lim = lim * lim;
                     fade = d2 > lim && (near ? p2 > far2 : p2 < far2);
                 }
@@ -167,8 +169,8 @@ static bool run(CPUState* c) {
                         hidden = true;
                         for (int k = 0; k < 5; k++, p += 4) {
                             float t = p[1] * oy;
-                            t = fmaf(p[0], ox, t);
-                            t = fmaf(p[2], oz, t);
+                            t = snc_fma32(p[0], ox, t);
+                            t = snc_fma32(p[2], oz, t);
                             t = t + p[3];
                             if (t > nr) { hidden = false; break; }
                         }

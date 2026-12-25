@@ -44,12 +44,14 @@ FILES = [
     ('snc_pc/trial/dolrecomp_patches.txt', 'trial/dolrecomp_patches.txt'),
     ('snc_pc/trial/pgo_player.sh', 'trial/pgo_player.sh'),
     ('snc_pc/trial/build_online.sh', 'trial/build_online.sh'),
+    ('snc_pc/trial/build_online_avx.sh', 'trial/build_online_avx.sh'),
     # build + patcher tools
     ('snc_pc/tools/regen.sh', 'tools/regen.sh'),
     ('snc_pc/tools/sync_changed.py', 'tools/sync_changed.py'),
     ('snc_pc/tools/registry_patches.py', 'tools/registry_patches.py'),
     ('snc_pc/tools/make_patcher.py', 'tools/make_patcher.py'),
     ('snc_pc/tools/make_release_src.py', 'tools/make_release_src.py'),
+    ('snc_pc/tools/make_update.py', 'tools/make_update.py'),
     ('snc_pc/tools/make_release_zips.py', 'tools/make_release_zips.py'),
     ('snc_pc/tools/make_editor_zip.py', 'tools/make_editor_zip.py'),
     ('snc_pc/tools/patcher', 'tools/patcher'),
@@ -59,6 +61,7 @@ FILES = [
     ('snc_pc/tools/class_fields.py', 'tools/class_fields.py'),
     ('snc_pc/tools/uiart.py', 'tools/uiart.py'),
     ('snc_pc/tools/usavoices.py', 'tools/usavoices.py'),
+    ('snc_pc/tools/musicfix.py', 'tools/musicfix.py'),
     ('snc_pc/tools/hudicons.py', 'tools/hudicons.py'),
     # the track editor (work in progress, 2026-12-06): the program and the scripts it runs
     ('snc_pc/editor/CMakeLists.txt', 'editor/CMakeLists.txt'),

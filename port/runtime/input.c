@@ -789,6 +789,14 @@ static void pad_raw(int port, PadState* p) {
             } else if (pad_input(g, in)) { *t = 255; p->buttons |= ACT_BUTTON[a]; }
         }
     }
+    if (port == 0 && !g_race) {   /* (ui.c's skin / hat steps on the character select: the stick as the directions, kept from the game) */
+        bool ui_cs_step_on(void);
+        if (ui_cs_step_on()) {
+            if (p->sx < 0x80 - 0x30) p->buttons |= B_LEFT; else if (p->sx > 0x80 + 0x30) p->buttons |= B_RIGHT;
+            if (p->sy > 0x80 + 0x30) p->buttons |= B_UP; else if (p->sy < 0x80 - 0x30) p->buttons |= B_DOWN;
+            p->sx = p->sy = 0x80;
+        }
+    }
     if (port == 0 && !g_race) menu_repeat(p);
     if (port == 0 && !g_race) { u16 ui_menu_filter(u16 b); p->buttons = ui_menu_filter(p->buttons); }   /* (ui.c: the port's rows on game screens) */
     if (port == 0) {   /* SNC_INPUTLOG: the buttons the game gets, when they change (tests) */

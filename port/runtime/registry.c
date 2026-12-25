@@ -92,6 +92,7 @@ static void load_packs(void) {
     g_pw = NULL;
     g_npw = 0;
     behaviours_clear();
+    { void cups_clear(void); cups_clear(); }
     const char* dir = getenv("SNC_PACKS");
     if (!dir || !*dir) return;
     char path[1024];
@@ -118,6 +119,7 @@ static void load_packs(void) {
             if (ntracks) { g_reg.sel_a = 0x250; g_reg.sel_b = 0x2D0; }
             continue;
         }
+        if (!strncmp(line, "cup ", 4)) { void cups_parse(const char*); cups_parse(line + 4); continue; }   /* custom cups (cups.c) */
         if (sscanf(line, "char %63s %u %u %f", id, &base, &icon, &scale) >= 3) {
             u32 before = g_nextra;
             add_extra(base, true, id, icon, scale);
@@ -348,7 +350,7 @@ bool registry_strip_hook(CPUState* c) {
     if (g_reg.races <= 25) return false;
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = gpr[31];
     m_call_guest(c, 0x80180F9Cu);
     u32 n = c->gpr[3];

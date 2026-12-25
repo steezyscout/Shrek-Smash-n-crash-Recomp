@@ -138,6 +138,24 @@ for a, w in ((0x80181A04, 0x3BDF01A8), (0x80181AEC, 0x392901A8), (0x801821B4, 0x
 for a, w in ((0x80182BF4, 0x393F0148), (0x801831D4, 0x3BDF0148), (0x801822DC, 0x387D0148), (0x80182504, 0x387D0148),
              (0x80182960, 0x81230148), (0x80182D84, 0x38630148), (0x80182E74, 0x3BFD0148), (0x80182F4C, 0x3BFD0148)):
     SITES.append((a, w, 'imm', '(int32_t)g_reg.sel_a', 'selector: widget array A (texts)'))
+# CUSTOM CUPS (port/runtime/cups.c, level editor plan RE-E16): cup packs are cups 8.. after the game's 8
+SITES += [
+    (0x80174488, 0x7C63482E, 'pre', '{ extern u32 cups_map(u32); ctx->gpr[3] = cups_map(ctx->gpr[3] >> 2) << 2; }',
+     'GetLevel 0x80174480: lwzx r3, r3, r9 (r3 = index x 4): in a cup, a custom cup\'s levels are its own tracks'),
+    (0x80180FB8, 0x2C030008, 'imm', '(int32_t)(8u + g_snc_cups)', 'cup selector: min(cups, 8) (cmpwi r3,8)'),
+    (0x80180FC0, 0x38600008, 'imm', '(int32_t)(8u + g_snc_cups)', 'cup selector: min(cups, 8) (li r3,8)'),
+    (0x80180F5C, 0x7FDEF114, 'post', 'if (ctx->gpr[0] >= 8u) ctx->gpr[30] = 0;',
+     'IsItemUnlocked 0x80180F24, cup mode (locked: item >= won cups + 1, r0 = item): custom cups unlocked'),
+    (0x800308C8, 0x5529F87E, 'post', 'if (ctx->gpr[9] > 8u) ctx->gpr[9] = 0;',
+     'cup won 0x800308BC: r9 = (level + 1) / 3, bit r9 - 1 set in the save\'s won cups (8 bits; bit 8 is another '
+     'unlock): a custom cup (9 ..) sets none'),
+]
+for a, w, k in ((0x801820A0, 0x7FC4F378, 0), (0x80182100, 0x389E0001, 1), (0x80182130, 0x389E0002, 2)):
+    SITES.append((a, w, 'post', '{ extern u32 cups_picture(u32, u32, u32); ctx->gpr[4] = cups_picture(mem_read32(ctx, (u32)ctx->gpr[31] + 560u), %d, (u32)ctx->gpr[4]); }' % k,
+                  'cup menu race picture %d (0x80182080: (item & 3) x 3 + k): a custom cup\'s track\'s picture' % k))
+for a, k in ((0x801820B8, 0), (0x80182118, 1), (0x80182148, 2)):
+    SITES.append((a, 0x7C8400D0, 'post', '{ extern u32 cups_mirror(u32, u32, u32); ctx->gpr[4] = cups_mirror(mem_read32(ctx, (u32)ctx->gpr[31] + 560u), %d, (u32)ctx->gpr[4]); }' % k,
+                  'cup menu race picture %d mirror flag (item > 3)' % k))
 # widescreen pause gate: the frame function's own paused test, at its start (gx.c snc_frame_pause)
 SITES.append((0x8002DFEC, 0x3BB700A0, 'post', '{ extern void snc_frame_pause(CPUState*, u32); snc_frame_pause(ctx, (u32)ctx->gpr[29]); }',
               'frame function 0x8002DFBC: r29 = game + 160; paused = [[r29 + 364] + 160] || [r29 + 400]'))

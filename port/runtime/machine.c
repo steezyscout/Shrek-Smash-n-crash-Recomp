@@ -314,6 +314,8 @@ static int g_hle = -1;
 
 bool snc_hook(CPUState* c, u32 a) {
     if (g_hle < 0) { const char* e = getenv("SNC_HLE"); g_hle = !(e && !strcmp(e, "0")); }
+    /* hooks read, write and save the FP registers: the running thread's own first (not in the idle waits below) */
+    if (!(c->msr & 0x2000u) && a != 0x80287314u && a != 0x800D2EA8u && a != 0x80070B6Cu && a != 0x80070C10u) m_own_fpu(c);
     if (a == 0x800B4F40) { void packsizes_tick(void); packsizes_tick(); bool net_loop_top(CPUState*); return net_loop_top(c); }   /* (packs' trolls: packsizes.c) */  /* main loop top: ticks (net.c) */
     if (a == 0x801388B4 || a == 0x8013ED8C || a == 0x80287AB8) {   /* a model / particle quads / a skinned model: the SnC
                                                                   tool's marks (objects clear of its x-ray tint; never skips) */
@@ -349,9 +351,10 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x8007EB78) { bool smooth_picklog(CPUState*); return smooth_picklog(c); }   /* (tests) sound script random picks (smooth.c) */
     if (a == 0x80034C88) { bool smooth_mine_update(CPUState*); return smooth_mine_update(c); }   /* a set-off pumpkin's update: its time (smooth.c) */
     if (a == 0x80034CB4) { bool smooth_mine_sound(CPUState*); return smooth_mine_sound(c); }     /* ... its sound: once a 60th above 60 Hz */
+    if (a == 0x80088F64) { bool movehit_follow(CPUState*); return movehit_follow(c); }   /* a mover's collision steered to its bone: packs' movers exactly (movehit.c) */
     if (a == 0x8008B7E8) { bool smooth_visual_hook(CPUState*); return smooth_visual_hook(c); }   /* a physics object's drawn matrix: thrown items between steps (smooth.c) */
     if (a == 0x80149AA4) { void packsizes_bones(CPUState*); packsizes_bones(c); return false; }   /* a model's world bones about to be made: packs' sizes (packsizes.c) */
-    if (a == 0x80092500) { bool botloop_controls(CPUState*); return botloop_controls(c); }   /* a racer's controls: AI racers on packs' loops (botloop.c) */
+    if (a == 0x80092500) { void movehit_controls(CPUState*); movehit_controls(c); bool botloop_controls(CPUState*); return botloop_controls(c); }   /* a racer's controls: AI racers on packs' loops (botloop.c) */
     if (a == 0x8018B440) { bool botroute_locate(CPUState*); bool respawn_locate_hook(CPUState*); if (botroute_locate(c)) return true; return respawn_locate_hook(c); }   /* the racing-line lookup: a NaN position respawns instead of hanging (respawn.c) */   /* the respawn record's update: packs' surfaces that do not update it (respawn.c) */
 
     if (a == 0x8016D024) { bool botloose_target(CPUState*); return botloose_target(c); }  /* an AI racer's steering point is found: its drift across the line (botloose.c) */
@@ -550,6 +553,18 @@ bool snc_fp_unavailable(CPUState* c, u32 cia) {
     g_m.dc_start = dc + bias;
     g_m.in_dispatch = true;
     return true;
+}
+
+/* The same swap for runtime code (m_own_fpu, machine.h). After a thread switch the FP registers still hold the other
+   thread's values until the next FP instruction. A hook that ran in between and saved them around a guest call put
+   the other thread's values back over the swapped-in ones: the race HUD's lap timer (0x8004AB20, f30 = the frame's
+   time) got the sound thread's f30 = 1000000 seconds added (user 2026-12-25: "277:xx:xx.xx"; the voice line hook
+   0x80049C7C since 2026-12-11). No instruction address: the handler returns to a sentinel, pc is kept. */
+#define OWN_FPU_RET 0x80000104u
+void m_own_fpu_swap(CPUState* c) {
+    const u32 pc = c->pc;
+    snc_fp_unavailable(c, OWN_FPU_RET);
+    c->pc = pc;
 }
 
 /* Call a guest function from native runtime code that runs inside a dispatch (a hook): run from `func` with LR =

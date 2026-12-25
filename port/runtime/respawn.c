@@ -334,7 +334,7 @@ static void still_kart(u32 ent) {
 static void call_respawn(CPUState* c, u32 ent) {                     /* fn_800465C4(entity), the registers kept */
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = ent;
     m_call_guest(c, 0x800465C4u);
     memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);

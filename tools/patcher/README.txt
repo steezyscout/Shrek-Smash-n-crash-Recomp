@@ -5,8 +5,10 @@ Nothing of the game is included here: the patcher reads your disc image and buil
 
 You need:
   - a 1:1 disc image (.iso) of the PAL GameCube version (game id G4IP52), unmodified
-  - Windows 10 or 11, 64-bit, with a processor that has AVX2 (Intel 2013+ / AMD 2015+)
-  - about 2 GB of free disk space while patching (about 0.8 GB afterwards)
+  - Windows 10 or 11, 64-bit, with a processor that has AVX: Intel Core from 2011 (2nd generation), AMD FX from 2011
+    or other AMD from 2013. Some Pentium and Celeron models have no AVX, also newer ones.
+    Recommended: a processor with AVX2 (Intel Core from 2013, AMD from 2015). The game runs faster on it.
+  - about 2 GB of free disk space (the game folder takes about 1.3 GB, 1.5 GB after an update)
   - OpenGL 3.3 graphics
 
 How to make it:
@@ -17,6 +19,21 @@ How to make it:
      The disc image is not needed any more. You can move that folder anywhere.
 
 Patch.cmd also takes the output folder as a second argument:  Patch.cmd "D:\Games\shrek.iso" "D:\Games\Shrek SnC PC"
+
+The patcher makes the game for the processor of the PC it runs on. A game made on a PC with AVX2 does not start on an
+older PC that has only AVX. For such a PC, run the patcher there, or add  --cpu avx  on your own PC:
+  Patch.cmd "D:\Games\shrek.iso" "D:\Games\Shrek SnC old PC" --cpu avx
+That version also runs on newer PCs, only slower. Both versions can play online together.
+
+Updating to a newer version:
+  Start Update.cmd in the game folder. It looks for the newest version on the project's GitHub page, downloads it
+  (about 7 MB) and installs it. No disc image is needed and only the parts of the game that changed are compiled, so
+  most updates take seconds; some take as long as the first time. Settings, saves and mods stay.
+  Update.cmd goes online only when you start it. Without internet on that PC: download ShrekSnC_Update.zip from the
+  GitHub page on another one and drag it onto Update.cmd.
+  Update.cmd --undo  goes back to the version before the last update.
+  Now and then an update needs a newer compiler. Update.cmd says so: then make the game again with the newest patcher
+  into the same folder.  Patch.cmd "D:\Games\shrek.iso" "D:\Games\Shrek SnC PC"
 
 Playing:
   - Keyboard: W = gas, S = brake / reverse, A / D = steer, N = attack, M = use item, Space = jump,
@@ -35,8 +52,8 @@ Multiplayer (main menu > Multiplayer):
          the internet too. Changing it asks Yes / No first.
   Join   lists the games hosted on your network: pick one. For a game over the internet pick Enter Address and type
          the host's address (Ctrl+V pastes; add :port if the host's port is not 7100).
-  Every player must have made their game with THIS SAME patcher from the same PAL disc, and have the same custom
-  tracks in the mods folder (the lobby checks it). Up to 4 players. Every PC plays its own game, with its own save.
+  Every player must have the SAME VERSION of the port (start Update.cmd on every PC), made from the same PAL disc, and
+  the same custom tracks in the mods folder (the lobby checks it). Up to 4 players. Every PC plays its own game, with its own save.
   When everyone is in, the host picks Start Game, then a game type and a track (or cup / arena) while the players
   wait in their lobby. Then everyone is on the same character select: each player picks their character (and a hat
   with Up / Down) on their own PC. Two players can pick the same character.
@@ -68,5 +85,8 @@ What is inside this patcher:
   patcher\toolchain   LLVM-MinGW (clang, lld, MinGW-w64 headers and libraries) to compile the game code
   patcher\lib         the port's runtime (compiled), SDL3, the speed profile for the compiler
   patcher\include     headers the recompiled code is compiled with
-  patcher\files       files copied into the game folder (SDL3.dll, Dolphin's free DSP coefficient table, Play.cmd)
+  patcher\files       files copied into the game folder (SDL3.dll, Dolphin's free DSP coefficient table, Play.cmd,
+                      Update.cmd)
+The game folder keeps these parts in its tools folder, for Update.cmd. Without them the game still plays, but do not
+delete tools\python and tools\scripts: custom tracks and the port's menus need them.
 Licences: see patcher\licenses.

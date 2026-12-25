@@ -24,8 +24,8 @@
 #include <direct.h>
 #endif
 
-#define MAX_PACKS 7
-#define PORT_UI "portui 34"                   /* the port's menus in the overlay (tools/portui.py) */                          /* 4 characters + 3 tracks (the pack builder checks each) */
+#define MAX_PACKS 15                                     /* 4 characters, 3 tracks, 8 cups (packbuild checks each kind) */
+#define PORT_UI "portui 35"                   /* the port's menus in the overlay (tools/portui.py); 35: musicfix.py */                          /* 4 characters + 3 tracks (the pack builder checks each) */
 
 static uint64_t fnv(uint64_t h, const void* p, size_t n) {
     const unsigned char* b = (const unsigned char*)p;
@@ -119,6 +119,7 @@ static bool has_packs(const char* root) {
         char m[1024];
         snprintf(m, sizeof m, "%s/%s/track.json", root, e->d_name); any = exists(m);
         if (!any) { snprintf(m, sizeof m, "%s/%s/character.json", root, e->d_name); any = exists(m); }
+        if (!any) { snprintf(m, sizeof m, "%s/%s/cup.json", root, e->d_name); any = exists(m); }
     }
     closedir(d);
     return any;
@@ -161,6 +162,7 @@ void mods_prepare(void) {
         snprintf(man, sizeof man, "%s/%s/character.json", root, e->d_name);
         FILE* f = fopen(man, "r");
         if (!f) { snprintf(man, sizeof man, "%s/%s/track.json", root, e->d_name); f = fopen(man, "r"); }
+        if (!f) { snprintf(man, sizeof man, "%s/%s/cup.json", root, e->d_name); f = fopen(man, "r"); }   /* a custom cup (cups.c) */
         if (f) { fclose(f); packs[n++] = strdup(e->d_name); }
     }
     closedir(d);
@@ -245,6 +247,7 @@ void mods_prepare(void) {
         void botroute_load(const char*); botroute_load(dir);    /* its racing-line splits (botroute.c) */
         void botloose_load(const char*); botloose_load(dir);    /* its racing line's looseness (botloose.c) */
         void botloop_load(const char*); botloop_load(dir);      /* its loops (botloop.c) */
+        void movehit_load(const char*); movehit_load(dir);      /* its movers that launch karts (movehit.c) */
         void packsizes_load(const char*); packsizes_load(dir);  /* its sizes and walking trolls (packsizes.c) */
         void respawn_load(const char*); respawn_load(dir);      /* its respawn points and surfaces (respawn.c) */
         void surfaces_load(const char*); surfaces_load(dir);    /* its Custom surfaces (surfaces.c) */

@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <direct.h>
+#include <io.h>
 #include <SDL3/SDL.h>
 
 #define SCRATCH 0x81600000u
@@ -60,6 +61,54 @@ static int run_tests(CPUState* cpu) {
     }
     printf("%d passed, %d failed\n", passes, fails);
     return fails ? 1 : 0;
+}
+
+/* F7 in the window: the newest .snap in states\ (F5 makes them) replaces the running game. The file is read and
+   tried in memory first; if it is not a state of this build (or cut short), the game goes on from where it was.
+   Not while a netplay / online session runs (the other PCs would not follow). */
+static void load_newest(const char* dir) {
+    bool net_ticks_on(void);
+    if (net_ticks_on()) { fprintf(stderr, "savestate: not loaded (online session)\n"); return; }
+    struct _finddata_t fd;
+    char pat[300];
+    snprintf(pat, sizeof pat, "%s/*.snap", dir);
+    intptr_t h = _findfirst(pat, &fd);
+    if (h == -1) { fprintf(stderr, "savestate: no %s to load\n", pat); return; }
+    char best[300] = "";
+    __time64_t when = 0;
+    do {
+        if (!(fd.attrib & _A_SUBDIR) && (!best[0] || fd.time_write >= when)) {
+            snprintf(best, sizeof best, "%s/%s", dir, fd.name);
+            when = fd.time_write;
+        }
+    } while (_findnext(h, &fd) == 0);
+    _findclose(h);
+    FILE* f = fopen(best, "rb");
+    if (!f) { fprintf(stderr, "savestate: cannot open %s\n", best); return; }
+    static SnapBuf file, back;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); fprintf(stderr, "savestate: %s is empty\n", best); return; }
+    if ((size_t)n > file.cap) {
+        unsigned char* q = (unsigned char*)realloc(file.p, (size_t)n);
+        if (!q) { fclose(f); fprintf(stderr, "savestate: no memory for %s\n", best); return; }
+        file.p = q; file.cap = (size_t)n;
+    }
+    file.len = fread(file.p, 1, (size_t)n, f);
+    fclose(f);
+    if (file.len != (size_t)n) { fprintf(stderr, "savestate: cannot read %s\n", best); return; }
+    u64 was = vi_fields();
+    if (!snap_mem_save(&back)) { fprintf(stderr, "savestate: cannot keep the running state\n"); return; }
+    if (!snap_mem_load(&file)) {
+        snap_mem_load(&back);
+        fprintf(stderr, "savestate: %s is not a state of this build - game goes on\n", best);
+        return;
+    }
+    void natom_after_load(void);
+    natom_after_load();
+    fprintf(stderr, "savestate: loaded %s (field %llu, was %llu)\n", best, (unsigned long long)vi_fields(),
+            (unsigned long long)was);
 }
 
 static int run_boot(CPUState* cpu, u64 max_blocks) {
@@ -118,6 +167,17 @@ static int run_boot(CPUState* cpu, u64 max_blocks) {
                         (unsigned long long)vi_fields());
             }
             f5_prev = f5;
+            static bool f7_prev;                       /* F7: load the newest savestate in states\ (see load_newest) */
+            bool f7 = k && nk > SDL_SCANCODE_F7 && k[SDL_SCANCODE_F7];
+            if (f7 && !f7_prev) load_newest("states");
+            static const char* load_at;                /* tests: SNC_LOADAT=field[:folder] = F7 at that field */
+            if (!load_at && getenv("SNC_LOADAT")) load_at = getenv("SNC_LOADAT");
+            if (load_at && *load_at && vi_fields() >= strtoull(load_at, NULL, 10)) {
+                const char* d = strchr(load_at, ':');
+                load_newest(d ? d + 1 : "states");
+                load_at = "";
+            }
+            f7_prev = f7;
             static bool f6_prev;                       /* F6: own full screen - the next player's view */
             bool f6 = k && nk > SDL_SCANCODE_F6 && k[SDL_SCANCODE_F6];
             if (f6 && !f6_prev) { void snc_view_cycle(void); snc_view_cycle(); }
@@ -275,7 +335,11 @@ static int run_floattest(CPUState* cpu, const char* dump_path) {
     return bad_recs ? 1 : 0;
 }
 
+/* the C runtime (UCRT) picks FMA3 versions of sinf / cosf ... by the CPU, and a few results then differ in the last bit
+   (cosf steers the bots in loops: botloop.c). Off on every PC, so AVX and AVX2 PCs compute the same (docs/AVX_PLAN.md) */
+int __cdecl _set_FMA3_enable(int);
 int main(int argc, char** argv) {
+    _set_FMA3_enable(0);
     if (argc < 3) {
         fprintf(stderr, "usage: %s <main.dol> test | boot [max blocks] [RAM MB]\n", argv[0]);
         return 2;

@@ -78,11 +78,11 @@ static inline void bone(const u8* m, V p8, V p9, V n10, V n11, V* pl, V* ph, V* 
     V f0 = ld2(m), f1 = ld1(m + 8), f6 = ld2(m + 48), f7 = ld1(m + 56);
     V f2 = ld2(m + 16), f3 = ld1(m + 24), f4 = ld2(m + 32), f5 = ld1(m + 40);
     V a = _mm_mul_ps(f0, bc0(n10)), b = _mm_mul_ps(f1, bc0(n10));            /* ps_muls0 n */
-    V c = _mm_fmadd_ps(f0, bc0(p8), f6), d = _mm_fmadd_ps(f1, bc0(p8), f7);  /* ps_madds0 p + translation */
-    a = _mm_fmadd_ps(f2, bc1(n10), a); b = _mm_fmadd_ps(f3, bc1(n10), b);
-    c = _mm_fmadd_ps(f2, bc1(p8), c); d = _mm_fmadd_ps(f3, bc1(p8), d);
-    a = _mm_fmadd_ps(f4, bc0(n11), a); b = _mm_fmadd_ps(f5, bc0(n11), b);
-    c = _mm_fmadd_ps(f4, bc0(p9), c); d = _mm_fmadd_ps(f5, bc0(p9), d);
+    V c = snc_fmadd_ps(f0, bc0(p8), f6), d = snc_fmadd_ps(f1, bc0(p8), f7);  /* ps_madds0 p + translation */
+    a = snc_fmadd_ps(f2, bc1(n10), a); b = snc_fmadd_ps(f3, bc1(n10), b);
+    c = snc_fmadd_ps(f2, bc1(p8), c); d = snc_fmadd_ps(f3, bc1(p8), d);
+    a = snc_fmadd_ps(f4, bc0(n11), a); b = snc_fmadd_ps(f5, bc0(n11), b);
+    c = snc_fmadd_ps(f4, bc0(p9), c); d = snc_fmadd_ps(f5, bc0(p9), d);
     *nl = a; *nh = b; *pl = c; *ph = d;
 }
 
@@ -107,8 +107,8 @@ static u64 skin_run(const SkinPayload* s, u8* pos_out, u8* nrm_out) {
             pl = _mm_mul_ps(pl, bc0(wv)); ph = _mm_mul_ps(ph, bc0(wv));
             if (_mm_comigt_ss(bc1(wv), zero)) {                          /* ps_cmpo1 cr7: weight B > 0 */
                 bone(s->palette + 64 * (bi & 0xFF), p8, p9, n10, n11, &ql, &qh, &ml, &mh);
-                nl = _mm_fmadd_ps(ml, bc1(wv), nl); nh = _mm_fmadd_ps(mh, bc1(wv), nh);
-                pl = _mm_fmadd_ps(ql, bc1(wv), pl); ph = _mm_fmadd_ps(qh, bc1(wv), ph);
+                nl = snc_fmadd_ps(ml, bc1(wv), nl); nh = snc_fmadd_ps(mh, bc1(wv), nh);
+                pl = snc_fmadd_ps(ql, bc1(wv), pl); ph = snc_fmadd_ps(qh, bc1(wv), ph);
             }
         } else if (s->type == 4) {                                       /* 0x8028C124: up to four bones */
             const u8* bi = ix + 4 * i;
@@ -119,8 +119,8 @@ static u64 skin_run(const SkinPayload* s, u8* pos_out, u8* nrm_out) {
             for (int k = 1; k < 4 && wf[k] > 0.0f; k++) {
                 bone(s->palette + 64 * bi[k], p8, p9, n10, n11, &ql, &qh, &ml, &mh);
                 V wk = _mm_set1_ps(wf[k]);
-                nl = _mm_fmadd_ps(ml, wk, nl); nh = _mm_fmadd_ps(mh, wk, nh);
-                pl = _mm_fmadd_ps(ql, wk, pl); ph = _mm_fmadd_ps(qh, wk, ph);
+                nl = snc_fmadd_ps(ml, wk, nl); nh = snc_fmadd_ps(mh, wk, nh);
+                pl = snc_fmadd_ps(ql, wk, pl); ph = snc_fmadd_ps(qh, wk, ph);
             }
         } else {
             const u8* bi = ix + 3 * i;
@@ -131,12 +131,12 @@ static u64 skin_run(const SkinPayload* s, u8* pos_out, u8* nrm_out) {
             pl = _mm_mul_ps(pl, bc0(w01)); ph = _mm_mul_ps(ph, bc0(w01));
             if (_mm_comigt_ss(bc1(w01), zero)) {                         /* cr5: weight 1 > 0 */
                 bone(s->palette + 64 * bi[1], p8, p9, n10, n11, &ql, &qh, &ml, &mh);
-                nl = _mm_fmadd_ps(ml, bc1(w01), nl); nh = _mm_fmadd_ps(mh, bc1(w01), nh);
-                pl = _mm_fmadd_ps(ql, bc1(w01), pl); ph = _mm_fmadd_ps(qh, bc1(w01), ph);
+                nl = snc_fmadd_ps(ml, bc1(w01), nl); nh = snc_fmadd_ps(mh, bc1(w01), nh);
+                pl = snc_fmadd_ps(ql, bc1(w01), pl); ph = snc_fmadd_ps(qh, bc1(w01), ph);
                 if (_mm_comigt_ss(w2, zero)) {                           /* cr6: weight 2 > 0 */
                     bone(s->palette + 64 * bi[2], p8, p9, n10, n11, &ql, &qh, &ml, &mh);
-                    nl = _mm_fmadd_ps(ml, bc0(w2), nl); nh = _mm_fmadd_ps(mh, bc0(w2), nh);
-                    pl = _mm_fmadd_ps(ql, bc0(w2), pl); ph = _mm_fmadd_ps(qh, bc0(w2), ph);
+                    nl = snc_fmadd_ps(ml, bc0(w2), nl); nh = snc_fmadd_ps(mh, bc0(w2), nh);
+                    pl = snc_fmadd_ps(ql, bc0(w2), pl); ph = snc_fmadd_ps(qh, bc0(w2), ph);
                 }
             }
         }

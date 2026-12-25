@@ -11,6 +11,7 @@
 #include <math.h>
 #include <string.h>
 #include <immintrin.h>
+#include "snc_fma.h"                 /* snc_fma64: fma(), or the exact software version on a CPU without FMA */
 /* finite test as one andpd + ucomisd (clang lowers __builtin_isfinite to integer exponent tests) */
 #define snc_isfinite(x) (__builtin_fabs(x) <= 0x1.fffffffffffffp+1023)
 
@@ -403,13 +404,13 @@ static inline __attribute__((always_inline)) f64 snc_fma_tie(f64 a, f64 c, f64 a
     if ((bits & 0x000000001FFFFFFFull) != 0x0000000010000000ull) return result;
     f64 a_prime = addend - result;
     f64 b_prime = result + a_prime;
-    f64 error = fma(a, c, a_prime) + (addend - b_prime);
+    f64 error = snc_fma64(a, c, a_prime) + (addend - b_prime);
     if (error == 0.0) return result;
     return snc_val((error > 0.0) == (result > 0.0) ? bits + 1 : bits - 1);
 }
 /* single_fma_value with the multiplier already rounded to 25 bits */
 static inline __attribute__((always_inline)) f64 snc_sfma(const CPUState* c, f64 a, f64 rc, f64 addend) {
-    f64 r = fma(a, rc, addend);
+    f64 r = snc_fma64(a, rc, addend);
     if (!SNC_FF && (c->fpscr & 3u) == 0) r = snc_fma_tie(a, rc, addend, r);
     return r;
 }
@@ -483,7 +484,7 @@ static inline __attribute__((always_inline)) bool snc_fma(CPUState* c, f64 a, f6
        FPSCR bits there); NaN results take its PowerPC NaN rules */
     f64 addend = subtract ? -b : b;
     f64 r;
-    if (!single) r = fma(a, cc, addend);
+    if (!single) r = snc_fma64(a, cc, addend);
     else {
         f64 rc;
         if (!snc_f25(cc, &rc)) return SNC_FPSCRCALL(cia, ppc_fma, c, a, cc, b, single, subtract, negative, out);
@@ -501,7 +502,7 @@ static inline __attribute__((always_inline)) bool snc_fma(CPUState* c, f64 a, f6
 static inline __attribute__((always_inline)) bool snc_fma_t(CPUState* c, f64 a, f64 cc, f64 b, bool single, bool subtract,
                                                             bool negative, f64* out, u32 cia) {
     f64 addend = subtract ? -b : b;
-    f64 r = single ? (f64)(f32)snc_sfma(c, a, cc, addend) : fma(a, cc, addend);
+    f64 r = single ? (f64)(f32)snc_sfma(c, a, cc, addend) : snc_fma64(a, cc, addend);
     if (SNC_FF || !__builtin_isnan(r)) {
         if (negative) r = -r;
         *out = r;

@@ -227,6 +227,9 @@ struct Atmos {
 };
 // a placed object (trackbuild.object_entities): type item / potion / row / boost / launch / breakable; yaw in degrees
 // (forward = (sin, cos) in x, z); force 1-16 = always that item; respawn -1 never, 0 as usual, N times; launch target
+// a moving object's key (kind "object", trackbuild "motion"): at t seconds it is moved (right, up, forward) and turned
+// (tip forward, turn round, lean; degrees) from where it is placed; between keys the values go straight (or smooth)
+struct MoveKey { float t = 0, move[3] = {0, 0, 0}, turn[3] = {0, 0, 0}; };
 struct Obj {
     std::string type = "item", model; float x = 0, y = 4, z = 0, yaw = 0;
     int force = 0, respawn = 0, count = 3; float spacing = 10, size = 10, tx = 0, ty = 4, tz = 0;
@@ -307,6 +310,11 @@ struct Obj {
     float hull_w = 13.8f, hull_h = 15.4f, hull_d = 0.8f, hull_at[3] = {0, 0, 0};   // middle at hull_at (right, up, forward)
     bool hull_shape = false;             //   ... the gate with a model of its own (file: "model", scale: "model_scale";
                                          //       trackbuild.mover_models): racers hit its shape ("hull": "shape"), else its bounds
+    std::vector<MoveKey> mo_keys;        //   ... a moving object (kind "object"; its look: a game model "level" + "atomic", its own
+    int mo_loop = 2;                     //       model "file", or the wooden gate): its keys ("motion"), mo_loop 0 once, 1 back and
+    bool mo_race = true;                 //       forth, 2 round and round; mo_race: from the race start (else when set off: levers,
+    mutable float mo_h = 0;              //       timers); smooth: mv_ease; mo_h its height (it turns about its middle; not saved)
+    float mo_launch = 1;                 // a mover (any kind): how hard it launches the karts it hits ("launch", 0 - 3; port movehit.c)
     std::vector<int> opens;              // a lever (type "lever"): the movers it opens / pads / spin patches it turns on (ids); zone half
                                          // sizes aw x ad; a breakable: what it does so when a racer smashes it
     float otime = 5;                     //   ... for this many seconds (0: for good; a breakable's default)
@@ -365,17 +373,56 @@ inline bool lever_works(const Obj& o) { return o.type == "mover" || o.type == "l
 // movers (trackbuild.MOVERS): the stock tracks' moving pieces; a lever (a racer drives into its zone) opens them for a
 // time. Sizes: their collision hulls (.col); w across, h up, d along the way it faces
 struct MoverKind { const char* key; const char* name; float w, h, d, rise; const char* tip; float secs, swing; };
-static const int MOVER_N = 3;
+static const int MOVER_N = 4;
 static const MoverKind MOVER_KINDS[MOVER_N] = {
     {"floodgate", "Gate", 13.8f, 15.4f, 0.8f, 15, "Fiona's Castle's floodgate: shut until a lever raises it.", 2.0f, 0},
     {"trapdoor", "Trapdoor", 15.9f, 0.8f, 19.3f, 0, "Swamp's trapdoor: its leaves swing down when a lever opens it.", 0.5f, 90},
-    {"bridge", "Drawbridge", 32.0f, 2.0f, 64.0f, 0, "Suburbs' drawbridge: raised it is a jump; a lever lowers it.", 6.0f, 30}};
+    {"bridge", "Drawbridge", 32.0f, 2.0f, 64.0f, 0, "Suburbs' drawbridge: raised it is a jump; a lever lowers it.", 6.0f, 30},
+    {"object", "Moving object", 13.8f, 15.4f, 0.8f, 0, "Any game model or your own model, moving the way you set: spinning, sliding, swinging...", 4.0f, 0}};
+// a moving object's movement at t seconds (its keys, straight or smooth between them; before the first / after the last: theirs)
+inline float mo_total(const Obj& o) { return o.mo_keys.empty() ? 0.0f : std::max(0.1f, o.mo_keys.back().t); }
+inline void mo_pose(const Obj& o, float t, float mv[3], float tn[3]) {
+    for (int i = 0; i < 3; i++) mv[i] = tn[i] = 0;
+    const auto& K = o.mo_keys;
+    if (K.empty()) return;
+    size_t i = 0;
+    while (i + 1 < K.size() && K[i + 1].t <= t) i++;
+    if (i + 1 >= K.size() || t <= K[i].t) { const MoveKey& k = t <= K[0].t ? K[0] : K[i]; for (int c = 0; c < 3; c++) { mv[c] = k.move[c]; tn[c] = k.turn[c]; } return; }
+    float u = (t - K[i].t) / std::max(1e-4f, K[i + 1].t - K[i].t);
+    if (o.mv_ease) u = u * u * (3 - 2 * u);
+    for (int c = 0; c < 3; c++) { mv[c] = K[i].move[c] + (K[i + 1].move[c] - K[i].move[c]) * u; tn[c] = K[i].turn[c] + (K[i + 1].turn[c] - K[i].turn[c]) * u; }
+}
+// a point in a mover's frame (x right, y up, z forward) turned by turn (tip forward, turn round, lean; degrees) about piv,
+// then moved by mv (as trackbuild.mover_clips: the model's x is mirrored, q = turn_quat(tip, -turn, -lean), v' = v * rows(q))
+inline void mv_turn_point(const float turn[3], const float mv[3], const float in[3], const float piv[3], float out[3]) {
+    auto q1 = [](int i, float deg, float q[4]) { q[0] = q[1] = q[2] = 0; q[i] = sinf(deg * 0.00872665f); q[3] = cosf(deg * 0.00872665f); };
+    auto mul = [](const float a[4], const float b[4], float r[4]) {
+        r[0] = a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1]; r[1] = a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0];
+        r[2] = a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3]; r[3] = a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2]; };
+    float qx[4], qy[4], qz[4], t[4], q[4];
+    q1(0, turn[0], qx); q1(1, -turn[1], qy); q1(2, -turn[2], qz);
+    mul(qy, qx, t); mul(qz, t, q);
+    const float x = q[0], y = q[1], z = q[2], w = q[3];
+    const float M[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y + z * w), 2 * (x * z - y * w)},
+                           {2 * (x * y - z * w), 1 - 2 * (x * x + z * z), 2 * (y * z + x * w)},
+                           {2 * (x * z + y * w), 2 * (y * z - x * w), 1 - 2 * (x * x + y * y)}};
+    const float v[3] = {-(in[0] - piv[0]), in[1] - piv[1], in[2] - piv[2]};
+    float r[3];
+    for (int c = 0; c < 3; c++) r[c] = v[0] * M[0][c] + v[1] * M[1][c] + v[2] * M[2][c];
+    out[0] = -r[0] + piv[0] + mv[0]; out[1] = r[1] + piv[1] + mv[1]; out[2] = r[2] + piv[2] + mv[2];
+}
 // a mover part's point (in the mover's frame: x right, y up, z forward; the gate's from its bottom middle, the
 // trapdoor's from its middle) at f (0 shut .. 1 open) of its own movement - as trackbuild.mover_clips makes the clip
 // (the gate: the model's x is mirrored, turns scaled along the way: q = turn_quat(tip, -turn, -lean), v' = v * rows(q)
 // + move; the trapdoor: leaf 0 (z < 0) hinged at its back edge, leaf 1 at its front edge, swinging down by mv_swing /
 // mv_swing2; the bridge: its leaves hinged at z -32 / +32, raised mv_swing when shut, flat when open)
 inline void mover_point(const Obj& o, int part, float f, const float in[3], float out[3]) {
+    if (o.kind == "object") {                            // (a moving object: f of its keys' time, turned about its middle)
+        float mv[3], tn[3]; mo_pose(o, f * mo_total(o), mv, tn);
+        const float piv[3] = {0, o.mo_h / 2, 0};
+        mv_turn_point(tn, mv, in, piv, out);
+        return;
+    }
     const float s = o.mv_ease ? f * f * (3 - 2 * f) : f;
     if (o.kind == "trapdoor" || o.kind == "bridge") {
         const bool br = o.kind == "bridge";
@@ -1377,9 +1424,22 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
                 (o.type == "sign" && !o.kind.empty())) s += ", \"kind\": " + json_quote(o.kind);
             if (o.type == "unused" && UNUSED_KINDS[unused_kind_of(o.kind)].area) { snprintf(c, sizeof c, ", \"size\": %.2f", o.size); s += c; }
             if (o.type == "mover") {
-                s += ", \"id\": " + std::to_string(o.mid); if (o.start_open) s += ", \"start\": \"open\"";
+                s += ", \"id\": " + std::to_string(o.mid); if (o.start_open && o.kind != "object") s += ", \"start\": \"open\"";
+                if (o.kind == "object") {                   // (a moving object: its look and its keys)
+                    if (!o.level.empty() && o.file.empty()) { snprintf(c, sizeof c, ", \"atomic\": %d, \"scale\": %.3f", o.atomic, o.scale); s += ", \"level\": " + json_quote(o.level) + c;
+                                                              if (o.hull_shape && !o.own_hull) s += ", \"hull\": \"shape\""; }
+                    s += std::string(", \"motion\": {\"loop\": \"") + (o.mo_loop == 0 ? "once" : o.mo_loop == 1 ? "back" : "round") + "\", \"start\": \"" +
+                         (o.mo_race ? "race" : "set off") + "\", \"ease\": " + (o.mv_ease ? "true" : "false") + ", \"keys\": [";
+                    for (size_t q = 0; q < o.mo_keys.size(); q++) {
+                        const MoveKey& k = o.mo_keys[q];
+                        snprintf(c, sizeof c, "%s{\"t\": %.3f, \"move\": [%.2f, %.2f, %.2f], \"turn\": [%.1f, %.1f, %.1f]}", q ? ", " : "", k.t,
+                                 k.move[0], k.move[1], k.move[2], k.turn[0], k.turn[1], k.turn[2]); s += c;
+                    }
+                    s += "]}";
+                }
                 if (o.kind == "bridge" && o.mv_size != 1) { snprintf(c, sizeof c, ", \"size\": %.2f", o.mv_size); s += c; }
-                if (o.own_move) {
+                if (o.mo_launch != 1) { snprintf(c, sizeof c, ", \"launch\": %.2f", o.mo_launch); s += c; }
+                if (o.own_move && o.kind != "object") {
                     snprintf(c, sizeof c, ", \"clip\": {\"seconds\": %.2f, \"ease\": %s", o.mv_secs, o.mv_ease ? "true" : "false"); s += c;
                     if (o.kind == "trapdoor" && o.mv_swing2 != o.mv_swing) snprintf(c, sizeof c, ", \"swing\": [%.1f, %.1f]}", o.mv_swing, o.mv_swing2);
                     else if (o.kind != "floodgate") snprintf(c, sizeof c, ", \"swing\": %.1f}", o.mv_swing);
@@ -1827,7 +1887,25 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
                 q.file = o.str("model", ""); q.model.clear(); q.scale = (float)o.num("model_scale", 1); q.mv_swing2 = mk.swing;
                 q.hull_shape = o.str("hull", "") == "shape";
                 q.mv_size = q.kind == "bridge" ? std::clamp((float)o.num("size", 1), 0.4f, 2.5f) : 1.0f;
-                if (const Json* cl = o.get("clip"); cl && cl->kind == Json::Obj) {
+                q.mo_launch = std::clamp((float)o.num("launch", 1), 0.0f, 3.0f);
+                if (q.kind == "object") {                    // (a moving object: its look, its keys)
+                    q.level = o.str("level", ""); q.atomic = (int)o.num("atomic", -1);
+                    if (q.file.empty() && !q.level.empty()) q.scale = std::clamp((float)o.num("scale", 1), 0.05f, 20.0f);
+                    if (const Json* mo = o.get("motion"); mo && mo->kind == Json::Obj) {
+                        const std::string lp = mo->str("loop", "round");
+                        q.mo_loop = lp == "once" ? 0 : lp == "back" ? 1 : 2; q.mo_race = mo->str("start", "race") != "set off"; q.mv_ease = mo->boolean("ease", false);
+                        if (const Json* ks = mo->get("keys"); ks && ks->kind == Json::Arr)
+                            for (const Json& e : ks->a) {
+                                if (e.kind != Json::Obj) continue;
+                                MoveKey k; k.t = std::clamp((float)e.num("t", 0), 0.0f, 600.0f);
+                                if (const Json* a = e.get("move"); a && a->kind == Json::Arr && a->a.size() == 3) for (int i = 0; i < 3; i++) k.move[i] = (float)a->a[i].n;
+                                if (const Json* a = e.get("turn"); a && a->kind == Json::Arr && a->a.size() == 3) for (int i = 0; i < 3; i++) k.turn[i] = (float)a->a[i].n;
+                                q.mo_keys.push_back(k);
+                            }
+                        std::stable_sort(q.mo_keys.begin(), q.mo_keys.end(), [](const MoveKey& a, const MoveKey& b) { return a.t < b.t; });
+                    }
+                }
+                if (const Json* cl = o.get("clip"); q.kind != "object" && cl && cl->kind == Json::Obj) {
                     q.own_move = true;
                     q.mv_secs = std::clamp((float)cl->num("seconds", mk.secs), 0.1f, 60.0f); q.mv_ease = cl->boolean("ease", false);
                     q.mv_swing = q.mv_swing2 = std::clamp((float)cl->num("swing", mk.swing), -180.0f, 180.0f);

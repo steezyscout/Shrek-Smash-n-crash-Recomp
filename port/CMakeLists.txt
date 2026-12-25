@@ -13,13 +13,28 @@ set(CMAKE_C_STANDARD 11)
 # stack references in the skinning loop), so the plain C convention is kept.
 set(SNC_CHUNK_CC "" CACHE STRING "calling convention attribute of the chunk functions (experiments)")
 add_compile_definitions("DOLRECOMP_CHUNK_CC=${SNC_CHUNK_CC}")
-# Target CPU: x86-64-v3 (Haswell / Zen and newer: MOVBE fuses the big-endian loads / stores with their byte swap,
+# CPU level (docs/AVX_PLAN.md): the patcher ships the runtime built both ways and picks one on the player's PC.
+#   v3   the default: SNC_ARCH below, with the FMA instruction
+#   avx  processors with AVX but no AVX2 / FMA (Intel 2011-2012, AMD 2011-2014): x86-64-v2 + AVX and no -mfma
+#        anywhere; runtime/snc_fma.h computes the same fused results without the instruction, so both levels give
+#        the same values bit for bit (they play online together). trial/build_online_avx.sh
+set(SNC_CPU "v3" CACHE STRING "CPU level: v3 (AVX2 + FMA) or avx (AVX only)")
+set_property(CACHE SNC_CPU PROPERTY STRINGS v3 avx)
+# v3: Target CPU: x86-64-v3 (Haswell / Zen and newer: MOVBE fuses the big-endian loads / stores with their byte swap,
 # BMI1/2 and LZCNT serve rlwinm / cntlzw ...): race segment -7% without PGO (6.03 -> 5.62 s), same results. Empty =
-# the x86-64 baseline (older CPUs). No floating-point contraction anywhere: with FMA available the renderer's own
-# arithmetic would otherwise be fused (the exact stock check saw 46 frames differ; the game's RAM did not).
-set(SNC_ARCH "x86-64-v3" CACHE STRING "-march for every target (empty: baseline x86-64)")
-if(SNC_ARCH)
-    add_compile_options("-march=${SNC_ARCH}")
+# the x86-64 baseline (-mfma stays: experiments only; for older CPUs use SNC_CPU=avx). No floating-point
+# contraction anywhere: with FMA available the renderer's own arithmetic would otherwise be fused (the exact stock check saw 46 frames differ; the game's RAM did not).
+set(SNC_ARCH "x86-64-v3" CACHE STRING "-march for every target at SNC_CPU=v3 (empty: baseline x86-64)")
+if(SNC_CPU STREQUAL "v3")
+    if(SNC_ARCH)
+        add_compile_options("-march=${SNC_ARCH}")
+    endif()
+    set(SNC_FP_OPTS -mfma -ffp-contract=off)    # the code that computes the game's fused operations
+elseif(SNC_CPU STREQUAL "avx")
+    add_compile_options(-march=x86-64-v2 -mavx)
+    set(SNC_FP_OPTS -ffp-contract=off)
+else()
+    message(FATAL_ERROR "SNC_CPU must be v3 or avx, not '${SNC_CPU}'")
 endif()
 add_compile_options(-ffp-contract=off)
 set(SNC_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/..")
@@ -29,7 +44,8 @@ set(SNC_GENERATED "${SNC_ROOT}/trial/dolrecomp/generated" CACHE PATH "DolRecomp 
 # DolRecomp's CPU core (state, memory, float / paired-single helpers), GPL-3.
 add_library(dr_cpu STATIC "${DOLRECOMP}/src/cpu/cpu.c")
 target_include_directories(dr_cpu PUBLIC "${DOLRECOMP}/src")
-target_compile_options(dr_cpu PRIVATE -O2 -w -mfma -ffp-contract=off)
+target_include_directories(dr_cpu PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/runtime")    # snc_fma.h
+target_compile_options(dr_cpu PRIVATE -O2 -w ${SNC_FP_OPTS})
 # the prebuilt objects the patchers ship carry no path of the build PC (debug line tables, __FILE__): paths under
 # snc_pc are written relative to it (2026-12-06, public release)
 get_filename_component(SNC_ROOT_ABS "${SNC_ROOT}" ABSOLUTE)
@@ -42,7 +58,7 @@ add_library(snc_game STATIC ${SNC_CHUNKS})
 target_link_libraries(snc_game PUBLIC dr_cpu)
 target_include_directories(snc_game PUBLIC "${SNC_GENERATED}")
 set(SNC_GAME_OPT "-O2" CACHE STRING "optimisation level of the recompiled game code")
-target_compile_options(snc_game PRIVATE ${SNC_GAME_OPT} -gline-tables-only -w -fno-strict-aliasing -mfma -ffp-contract=off)
+target_compile_options(snc_game PRIVATE ${SNC_GAME_OPT} -gline-tables-only -w -fno-strict-aliasing ${SNC_FP_OPTS})
 # extra flags for all chunks (compile-time experiments)
 set(SNC_CHUNK_FLAGS "" CACHE STRING "extra compile flags for the recompiled game code")
 if(SNC_CHUNK_FLAGS)
@@ -113,7 +129,7 @@ else()
     # the tool built in; Dear ImGui (v1.91.8, MIT): the SnC tool panel (overlay.cpp)
     set(SNC_EXTRA_SRC runtime/online.c ${SNC_TOOL_SRC} ${SNC_IMGUI})
 endif()
-add_executable(snc_harness runtime/guest.c runtime/machine.c runtime/hw.c runtime/dsp.c runtime/exi.c runtime/di.c runtime/vi.c runtime/ai.c runtime/gx.c runtime/gfx_vtx.c runtime/gfx_tex.c runtime/gfx_gl.c runtime/gfx_queue.c runtime/thp.c runtime/hle.c runtime/natom.c runtime/nvis.c runtime/natdraw.c runtime/natlight.c runtime/nfx.c runtime/natpart.c runtime/natsort.c runtime/natpq.c runtime/natframe.c runtime/watchdog.c runtime/skin.c runtime/texpack.c runtime/nmodel.c runtime/hats.c runtime/registry.c runtime/behaviours.c runtime/mods.c runtime/quickrace.c runtime/itemodds.c runtime/ailoop.c runtime/aigate.c runtime/botroute.c runtime/botloop.c runtime/botloose.c runtime/packsizes.c runtime/smooth.c runtime/respawn.c runtime/surfaces.c runtime/logiclog.c runtime/settings.c runtime/ui.c runtime/ui_draw.c runtime/ui_page.c runtime/si.c runtime/input.c runtime/ax.c runtime/audio.c runtime/snap.c runtime/prof.c runtime/netx.c runtime/net.c runtime/netsock.c runtime/netmgr.c
+add_executable(snc_harness runtime/guest.c runtime/machine.c runtime/hw.c runtime/dsp.c runtime/exi.c runtime/di.c runtime/vi.c runtime/ai.c runtime/gx.c runtime/gfx_vtx.c runtime/gfx_tex.c runtime/gfx_gl.c runtime/gfx_queue.c runtime/thp.c runtime/hle.c runtime/natom.c runtime/nvis.c runtime/natdraw.c runtime/natlight.c runtime/nfx.c runtime/natpart.c runtime/natsort.c runtime/natpq.c runtime/natframe.c runtime/watchdog.c runtime/skin.c runtime/texpack.c runtime/nmodel.c runtime/hats.c runtime/registry.c runtime/behaviours.c runtime/mods.c runtime/quickrace.c runtime/itemodds.c runtime/ailoop.c runtime/cups.c runtime/aigate.c runtime/botroute.c runtime/botloop.c runtime/botloose.c runtime/movehit.c runtime/packsizes.c runtime/smooth.c runtime/respawn.c runtime/surfaces.c runtime/logiclog.c runtime/settings.c runtime/ui.c runtime/ui_draw.c runtime/ui_page.c runtime/si.c runtime/input.c runtime/ax.c runtime/audio.c runtime/snap.c runtime/prof.c runtime/netx.c runtime/net.c runtime/netsock.c runtime/netmgr.c
     runtime/views.c runtime/harness.c ${SNC_EXTRA_SRC})
 if(SNC_PLAYER)
     target_compile_definitions(snc_harness PRIVATE SNC_PLAYER)
@@ -166,8 +182,9 @@ elseif(SNC_PGO STREQUAL "use")
         set_property(SOURCE ${srcs} TARGET_DIRECTORY ${t} APPEND PROPERTY OBJECT_DEPENDS "${SNC_PGO_DATA}")
     endforeach()
 endif()
-# the native THP decoder repeats the game's fused paired-single ops with fmaf: hardware FMA, no other contraction
-set_source_files_properties(runtime/thp.c PROPERTIES COMPILE_OPTIONS "-mfma;-ffp-contract=off")
+# the native THP decoder repeats the game's fused paired-single ops: fused as in the generated code (the FMA instruction,
+# or snc_fma.h at SNC_CPU=avx), no other contraction
+set_source_files_properties(runtime/thp.c PROPERTIES COMPILE_OPTIONS "${SNC_FP_OPTS}")
 # the native guest routines must compute exactly as the generated code (same fma, no other contraction)
-set_source_files_properties(runtime/hle.c PROPERTIES COMPILE_OPTIONS "-mfma;-ffp-contract=off")
-set_source_files_properties(runtime/natom.c runtime/skin.c runtime/nvis.c PROPERTIES COMPILE_OPTIONS "-mfma;-ffp-contract=off")
+set_source_files_properties(runtime/hle.c PROPERTIES COMPILE_OPTIONS "${SNC_FP_OPTS}")
+set_source_files_properties(runtime/natom.c runtime/skin.c runtime/nvis.c PROPERTIES COMPILE_OPTIONS "${SNC_FP_OPTS}")

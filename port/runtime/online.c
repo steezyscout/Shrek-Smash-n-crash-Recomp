@@ -719,7 +719,7 @@ static void client_pump(void) {
             break;
         case L_REFUSE:
             status(h.a == R_FULL ? "The game is full (4 players)." :
-                   h.a == R_EXE ? "Refused: you and the host have different versions of the port. Use the same build." :
+                   h.a == R_EXE ? "Refused: different versions of the port. Run Update.cmd in the game folder on both PCs." :
                    h.a == R_GAME ? "Refused: your imported game differs from the host's." :
                    h.a == R_MODS ? "Refused: different mods (the mods folders must hold the same packs)." :
                    h.a == R_LANONLY ? "Refused: the host's game is LAN only." :

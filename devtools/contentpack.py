@@ -1,6 +1,6 @@
 """Content packs (docs/CONTENT_PACKS_PLAN.md): read, rebuild and check track / character pack folders.
 
-A pack is a folder with a manifest (track.json or character.json) and its files. Every file the game will get is
+A pack is a folder with a manifest (track.json, character.json or cup.json) and its files. Every file the game will get is
 described by an entry, so a pack carries no original game data:
   {"path": "<file in the pack>", "sha1": ...}                         raw bytes the author made
   {"delta": "<file in the pack>", "base": "<game path>", "sha1": ...}  copy/insert delta (modpatch.delta) against an
@@ -196,7 +196,8 @@ def _r_trm_clip(game, e, lang=None):
     <bone hash, 8 hex digits>, "keys": [[time, [qx, qy, qz, qw], [x, y, z]], ...]}]}] - rotation + translation keys
     (type 6) in the bone's parent space. No "clips": the original's own. "geometry": a pack entry (the modder's own
     model, rwgeom.geometry_chunk bytes) put in the first atomic in place of the original's geometry (the atomic's
-    struct and extension stay): the mover's own model, following the original's bone; "atomics": [{"atomic": n,
+    struct and extension stay): the mover's own model, following the original's bone; "atomics": [{"atomic": n, (or "from": <game .trm path>, "from_atomic": m: a stock
+    model's own geometry, from the player's game - a moving object's game model)
     "geometry": entry}] the same for any atomic (a trapdoor's / bridge's leaves); "empty": [n, ...] atomics left
     empty (the bridge's beams and chains under a model of the modder's own); "scale": f, every atomic's geometry scaled
     by f about its bone (rwgeom.scale_atomic; a drawbridge of another size: the clip's spots are scaled with it);
@@ -219,7 +220,11 @@ def _r_trm_clip(game, e, lang=None):
         new = {}
         for g in geos:
             a, ln = ats[g['atomic']]
-            new[g['atomic']] = G.atomic_chunk(out[a:a + ln], resolve(e['_folder'], g['geometry'], game, lang))
+            if 'from' in g:                      # (a stock model's geometry, from the player's game: a moving object)
+                geo = _stock_geometry(game.get(g['from']), int(g['from_atomic']), g['atomic'], g.get('retex'), g.get('retex_size'))
+            else:
+                geo = resolve(e['_folder'], g['geometry'], game, lang)
+            new[g['atomic']] = G.atomic_chunk(out[a:a + ln], geo)
         for n in e.get('empty', []):
             a, ln = ats[n]
             mesh = dict(arrays={9: [(0.0, 0.0, 0.0)], 11: [(0, 0, 0, 0)], 13: [(0.0, 0.0)]}, corners=[(0, 0, 0)], lists=[[(0, 0, 0)]])
@@ -252,6 +257,26 @@ def _r_trm_clip(game, e, lang=None):
             out = G.replace_atomics(out, {n: G.scale_uvs(out[a:a + ln], list(e['retex']), e['retex_size']) for n, (a, ln) in enumerate(G.atomics(out))})
         out = G.replace_atomics(out, {n: G.retexture(out[a:a + ln], e['retex']) for n, (a, ln) in enumerate(G.atomics(out))})
     return out
+
+
+def _stock_geometry(src, ai, slot, retex=None, retex_size=None):
+    """The geometry chunk of atomic `ai` of a stock model (`src` bytes), its textures renamed (optional), its native
+    mesh's serial set to slot + 1 (as the model's own geometry)."""
+    import rwgeom as G
+    o, ln = G.atomics(src)[ai]
+    sat = src[o:o + ln]
+    geo = next(sat[x:x + 12 + y] for t, x, y in G.X.rw_chunks(sat, 12, len(sat)) if t == 0x0F)
+    if retex and retex_size:
+        geo = G.scale_uvs(geo, list(retex), retex_size)
+    geo = bytearray(G.retexture(geo, retex) if retex else geo)
+    for t, x, y in G.X.rw_chunks(bytes(geo), 12, len(geo)):
+        if t == 3:
+            for t2, x2, y2 in G.X.rw_chunks(bytes(geo), x + 12, x + 12 + y):
+                if t2 == 0x510:
+                    for t3, x3, y3 in G.X.rw_chunks(bytes(geo), x2 + 12, x2 + 12 + y2):
+                        if t3 == 1:
+                            struct.pack_into('>H', geo, x3 + 12 + 14, slot + 1)
+    return bytes(geo)
 
 
 def _r_trm_add(game, e, lang=None):
@@ -342,13 +367,13 @@ def _copied_fraction(base, target, block=64):
 # ---------------- manifests ----------------
 
 def load(folder):
-    for kind in ('track', 'character'):
+    for kind in ('track', 'character', 'cup'):       # (a cup: its name and 3 track packs' ids, no files)
         p = os.path.join(folder, kind + '.json')
         if os.path.exists(p):
             m = json.load(open(p, encoding='utf-8'))
             assert m.get('kind') == kind, p
             return m
-    raise FileNotFoundError('no track.json or character.json in %s' % folder)
+    raise FileNotFoundError('no track.json, character.json or cup.json in %s' % folder)
 
 
 def save(folder, manifest):
@@ -386,6 +411,8 @@ def check(folder, game=None, quiet=False):
     for lang in LANGS:
         if not names.get(lang):
             probs.append('missing the %s name' % lang)
+    if m['kind'] == 'cup' and (not isinstance(m.get('tracks'), list) or len(m['tracks']) != 3):
+        probs.append('a cup needs "tracks": 3 track pack ids')
     if m['kind'] == 'character' and m.get('base_character') not in STOCK_CHARACTERS:
         probs.append('base_character must be one of %s' % ', '.join(STOCK_CHARACTERS))
     for label, e, per_lang in entries(m):

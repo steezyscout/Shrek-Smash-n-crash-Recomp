@@ -134,6 +134,22 @@ static void qr_log(u32 gc) {
         }
         fprintf(stderr, "%c", 10);
     }
+    {   /* (tests, reads only) SNC_LAPLOG=1: a racer's shown lap time (+0xA5C, the HUD's; race time +0xA58) that jumps or
+           differs from its own lap time (+0x1A8, race time +0x1A4) */
+        static int ll = -1; if (ll < 0) ll = getenv("SNC_LAPLOG") != NULL;
+        static float was[8][4]; static u32 who[8]; static int n;
+        for (int k = 0; ll && lv && k < 8; k++) {
+            const u32 e = rd32(lv + 616 + 4u * (u32)k);
+            if (!okp(e + 0xB00) || rd32(e) != 0x802B05D0u) continue;
+            const float v[4] = {rdf(e + 0xA58), rdf(e + 0xA5C), rdf(e + 0x1A4), rdf(e + 0x1A8)};
+            if (who[k] != e) fprintf(stderr, "lap: field %llu racer %d = %08X hud %08X%c", (unsigned long long)fld(), k, e, rd32(e + 0xA54), 10);
+            else for (int j = 0; j < 4; j++)
+                if ((v[j] - was[k][j] > 0.5f || !(v[j] >= 0.0f)) && n++ < 60)
+                    fprintf(stderr, "lap: field %llu racer %d JUMP value %d: %.4f -> %.4f (shown race %.3f lap %.3f, own race %.3f lap %.3f, lap no %u state %u)%c",
+                            (unsigned long long)fld(), k, j, was[k][j], v[j], v[0], v[1], v[2], v[3], rd32(e + 0xAD4), rd32(e + 0xAA0), 10);
+            who[k] = e; memcpy(was[k], v, sizeof v);
+        }
+    }
     {   /* (tests, reads only) SNC_BOTLOG=n: every racer every n fields - "bot: field racer char lap state x y z vx vy vz
            up.y fwd.x fwd.z steer throttle brake grounded section>target" (E:/snc_budget/bots/bench.py reads them) */
         static int bl = -1; if (bl < 0) { const char* e = getenv("SNC_BOTLOG"); bl = e ? (atoi(e) > 0 ? atoi(e) : 4) : 0; }
@@ -305,6 +321,26 @@ static void skip_boot_screens(void) {
 
 void quickrace_tick(void) {
     if (g_log < 0) g_log = getenv("SNC_QRLOG") != NULL;
+    /* SNC_CUPTEST=<level> (tests: the podium on a pack track, user 2026-12-14 "it needs to be an actual cup to have a
+       podium" / "copying the track 3 times and making it a cup"): the first cup's three races (level list entries 0-2:
+       Swamp, Forest, Haunted Woods) all point at that level's descriptor - its name in the menus, its files when they
+       load. Checked every field (the list is written again if the game rebuilds it). */
+    static int cup = -1, cup_k = -1; static char cup_l[64];
+    if (cup < 0) { const char* e = getenv("SNC_CUPTEST"); cup = e && *e; if (cup) snprintf(cup_l, sizeof cup_l, "%s", e); }
+    if (cup) {
+        const u32 list = rd32(LEVEL_LIST), cnt = rd32(LEVEL_COUNT);
+        if (cup_k < 0 && okp(list) && cnt > 3 && cnt < 256) {
+            cup_k = level_by_name(cup_l);
+            if (cup_k < 3) { fprintf(stderr, "qr: SNC_CUPTEST: level %s not found in the list (or one of the first cup's)%c", cup_l, 10); cup = 0; cup_k = -1; }
+        }
+        if (cup_k >= 3 && okp(list) && (u32)cup_k < cnt) {
+            const u32 d = rd32(list + 4u * (u32)cup_k);
+            if (okp(d) && (rd32(list) != d || rd32(list + 4) != d || rd32(list + 8) != d)) {
+                for (u32 i = 0; i < 3; i++) wr32(list + 4 * i, d);
+                fprintf(stderr, "qr: field %llu: SNC_CUPTEST: the first cup's 3 races are %s (level %d)%c", (unsigned long long)fld(), cup_l, cup_k, 10);
+            }
+        }
+    }
     static int state = -1;                               /* -1 unread, 0 off, 1 waiting for the menus, 2 done */
     static char lvl[64]; static int mode = 2, chr = 0; static u64 menus_at;
     if (state < 0) {

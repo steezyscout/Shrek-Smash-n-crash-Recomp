@@ -43,7 +43,7 @@ static inline u8* P(u32 a) { return g_m.cpu->ram + (a - 0x80000000u); }
 static inline bool okp(u32 a, u32 n) { return a - 0x80000000u <= SNC_GAME_RAM - n; }
 static inline u32 W(u32 a) { u32 v; memcpy(&v, P(a), 4); return __builtin_bswap32(v); }
 static inline float F(u32 a) { u32 v = W(a); float f; memcpy(&f, &v, 4); return f; }
-static inline float sfm(float a, float c, float b) { return (float)fma((double)a, (double)c, (double)b); }
+static inline float sfm(float a, float c, float b) { return (float)snc_fma64((double)a, (double)c, (double)b); }
 
 /* the FPRs as the guest routine leaves them: it saves / restores f14..f31 with stfd / lfd, which move ps0 only, so
    their ps1 keep what the last particle computed (game code may read them later: without this the physics

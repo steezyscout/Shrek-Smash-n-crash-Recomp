@@ -7,6 +7,8 @@
 #include <string.h>
 #include <math.h>
 #include <fenv.h>
+#define SNC_FMA_IMPL                  /* the out-of-line versions for a CPU without FMA live here */
+#include "snc_fma.h"
 
 PPCMemWriteJournal g_mem_write_journal = NULL;
 void* g_mem_write_journal_user = NULL;
@@ -1193,7 +1195,7 @@ static f64 correct_single_fma_tie(f64 a, f64 c, f64 addend, f64 result) {
 
     f64 a_prime = addend - result;
     f64 b_prime = result + a_prime;
-    f64 error = fma(a, c, a_prime) + (addend - b_prime);
+    f64 error = snc_fma64(a, c, a_prime) + (addend - b_prime);
     if (error == 0.0)
         return result;
     return f64_value((error > 0.0) == (result > 0.0) ? bits + 1 : bits - 1);
@@ -1201,7 +1203,7 @@ static f64 correct_single_fma_tie(f64 a, f64 c, f64 addend, f64 result) {
 
 static f64 single_fma_value(CPUState* cpu, f64 a, f64 c, f64 addend) {
     f64 rounded_c = force_25_bit(c);
-    f64 result = fma(a, rounded_c, addend);
+    f64 result = snc_fma64(a, rounded_c, addend);
     if ((cpu->fpscr & 3u) == 0)
         result = correct_single_fma_tie(a, rounded_c, addend, result);
     return result;
@@ -1213,7 +1215,7 @@ bool ppc_fma(CPUState* cpu, f64 a, f64 c, f64 b, bool single,
     f64 result;
 
     if (!single) {
-        result = fma(a, c, addend);
+        result = snc_fma64(a, c, addend);
     } else {
         result = single_fma_value(cpu, a, c, addend);
         result = (f64)(f32)result;

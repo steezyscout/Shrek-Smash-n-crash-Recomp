@@ -127,4 +127,10 @@ void dsp_start_timers(void);
 void audio_block(const u8* p, u32 rate);
 void audio_flush(void);
 
+/* The FP registers in the CPU state are the running thread's own (lazy FPU switching, machine.c): before runtime code
+   reads, writes or saves them. */
+bool snc_fp_unavailable(CPUState* c, uint32_t cia);
+void m_own_fpu_swap(CPUState* c);
+static inline void m_own_fpu(CPUState* c) { if (!(c->msr & 0x2000u)) m_own_fpu_swap(c); }
+
 #endif

@@ -26,6 +26,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "snc_fma.h"
+
 extern u8 g_snc_hook_goto;
 #define KB 0x802E0000u
 static int g_mode = -1;
@@ -39,7 +41,7 @@ static inline void SW(u32 a, u32 v) { v = __builtin_bswap32(v); memcpy(P(a), &v,
 static inline float F(u32 a) { u32 v = W(a); float f; memcpy(&f, &v, 4); return f; }
 static inline void SFl(u32 a, float f) { u32 v; memcpy(&v, &f, 4); SW(a, v); }
 static inline float K(s32 o) { return F(KB + (u32)o); }
-static inline float fma1(float a, float c, float b) { return (float)fma((double)a, (double)c, (double)b); }
+static inline float fma1(float a, float c, float b) { return (float)snc_fma64((double)a, (double)c, (double)b); }
 static inline u32 fctiwz(double v) {
     if (v != v) return 0x80000000u;
     if (v >= 2147483647.0) return 0x7FFFFFFFu;

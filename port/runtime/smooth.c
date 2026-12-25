@@ -149,7 +149,7 @@ bool smooth_voice_follow(CPUState* c) {
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;   /* (a call with every register kept:
                                                                                        the player build has no tool.c) */
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = h; c->gpr[4] = kart;
     void m_call_guest(CPUState*, u32);
     m_call_guest(c, 0x8006F114u);

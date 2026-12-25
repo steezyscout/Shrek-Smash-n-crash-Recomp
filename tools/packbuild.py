@@ -360,6 +360,54 @@ def install_tracks(P, game, folders, st=None, pages=(), log=print):
     return ['tracks %d' % len(folders)]
 
 
+TEMPLATE = 'common/globals/template.txt'
+MAX_CUPS = 8                                         # (port/runtime/cups.c CUPS_MAX)
+
+
+def install_cups(P, folders, tracks, log=print):
+    """Cup packs (cup.json: a name in every language, "tracks": 3 track pack ids) as cups 8, 9, ... after the game's 8
+    (level editor plan RE-E16): an EntityStaticCupDescriptor with its name at the end of template.txt's cup list, and
+    a registry line 'cup <level> <level> <level>' - its tracks' race levels (pack tracks are 24 + their place among
+    the track packs); port/runtime/cups.c plays those. A cup whose tracks are not all installed is left out."""
+    import giantgingy_assets as GA
+    if len(folders) > MAX_CUPS:
+        raise SystemExit('At most %d cup packs.' % MAX_CUPS)
+    level = {}
+    for k, t in enumerate(tracks):
+        level.setdefault(C.load(t)['id'], 24 + k)
+    tpl = P.get(TEMPLATE).decode('latin1')
+    i = tpl.index('TEMPLATE EntityStaticCupDescriptorList')
+    j = tpl.index('\n', tpl.index('\t\t}', tpl.index('"NAME_MMOUNTAINS"', i))) + 1    # (after the 8th cup)
+    nl = '\r\n' if tpl[j - 2:j] == '\r\n' else '\n'
+    texts = {lang: P.get(installer.TEXT % lang) for lang in C.LANGS}
+    reg, add = [], ''
+    for f in folders:
+        m = C.load(f)
+        ids = list(m.get('tracks') or [])
+        missing = [t for t in ids if t not in level]
+        if len(ids) != 3 or missing:
+            log('cup %s left out: %s' % (m['id'], 'its tracks %s are not installed' % ', '.join(missing) if missing
+                                         else 'it needs 3 tracks'))
+            continue
+        tid = None
+        for lang in C.LANGS:
+            texts[lang], n = GA.add_string(texts[lang], m['title'][lang])
+            assert tid is None or n == tid, (lang, n, tid)
+            tid = n
+        add += ('\t\tEntityStaticCupDescriptor' + nl + '\t\t{' + nl + '\t\t\tLocalisedText m_nName = %d' % tid + nl +
+                '\t\t}' + nl)
+        lv = [level[t] for t in ids]
+        reg.append('cup %d %d %d' % tuple(lv))
+        log('cup %d: %s (%s), race levels %s' % (8 + len(reg) - 1, m['title']['english'], m['id'], lv))
+    if add:
+        for path, data in [(TEMPLATE, (tpl[:j] + add + tpl[j:]).encode('latin1'))] + \
+                [(installer.TEXT % lang, texts[lang]) for lang in C.LANGS]:
+            if P.get(path) != data:
+                P.put(path, data)
+                P.sync_copies(path)
+    return reg
+
+
 def main(a):
     iso, gamedir, out, folders, online = None, GAME_DIR, os.path.join(SNC, 'build_packs'), [], True
     i = 0
@@ -382,6 +430,7 @@ def main(a):
     # no pack folders: the overlay still carries the port's own menus (tools/portui.py)
     chars = [f for f in folders if C.load(f)['kind'] == 'character']
     tracks = [f for f in folders if C.load(f)['kind'] == 'track']
+    cups = [f for f in folders if C.load(f)['kind'] == 'cup']
     if len(chars) > 4:
         raise SystemExit('At most 4 character packs (the select screen holds 16 characters).')
     if iso:                                          # development: straight from a disc image
@@ -408,6 +457,8 @@ def main(a):
     portui.install(P, online=online)                 # Options > Video (the port's settings)
     import usavoices
     usavoices.install(P, None if iso else gamedir)   # USA voice lines the EU disc dropped (if imported once)
+    import musicfix
+    musicfix.install(P)                              # Dragon's Castle / Lair music on the Music volume (channels)
     icon_sets = []
     for k, f in enumerate(chars):
         lines, icons = install_character(P, game, f, offsets, k)
@@ -416,6 +467,8 @@ def main(a):
     st, pages = install_icons(P, game, icon_sets) if icon_sets else (None, [])
     if tracks:                                       # after the characters: new levels get their HUD pages
         reg += install_tracks(P, game, tracks, st, pages)
+    if cups:                                         # after the tracks: their race levels
+        reg += install_cups(P, cups, tracks)
     os.makedirs(out, exist_ok=True)
     import uiart
     uiart.write(game, out)                           # the port-drawn menu pages' art (horn, flags, fonts)

@@ -332,7 +332,7 @@ static void set_text(CPUState* c, u32 btn, int id) {
     u32 t = write_text(id);
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = btn; c->gpr[4] = t; c->gpr[5] = rd32(btn + 0x11C);
     m_call_guest(c, 0x80179898u);
     memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);
@@ -489,7 +489,7 @@ void settings_refresh_help(CPUState* c, int help, int btn) {
     u32 t = write_text(help);
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = b;
     m_call_guest(c, 0x8017E6A4u);
     u32 scr = c->gpr[3];

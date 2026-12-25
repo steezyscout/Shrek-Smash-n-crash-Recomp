@@ -2,7 +2,8 @@
 
   python tools/make_release_zips.py [out dir]        (default E:/snc_release/downloads)
 
-Makes <out>/ShrekSnC_Patcher.zip from EU ISO/snc_patcher (the names stay the same
+Makes <out>/ShrekSnC_Patcher.zip from EU ISO/snc_patcher and, from the same files, <out>/ShrekSnC_Update.zip (what
+players' Update.cmd downloads: tools/make_update.py; the release must have it under exactly this name) (the names stay the same
 in every release, so the project page's ".../releases/latest/download/<name>.zip" links keep working), then unpacks
 each into <out>/_check/<name> and runs the source tree's checks on it (make_release_src.check: no private content, no game
 files byte for byte, no personal paths or decompiler names in text) plus a byte search of EVERY file, binaries
@@ -19,6 +20,7 @@ import zipfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import make_release_src as R   # noqa: E402
+import make_update   # noqa: E402
 
 PATCHERS = os.path.join(R.ROOT, 'snc_patcher')
 NAMES = ('ShrekSnC_Patcher',)   # (1.1.0: one game build, online included; the old Online zip is gone)
@@ -77,16 +79,21 @@ def main(argv):
                         k += 1
         z = os.path.join(out, n + '.zip')
         zip_dir(stage, z)
+        up = os.path.join(out, 'ShrekSnC_Update.zip')
+        man = make_update.make(stage, up)
         chk = os.path.join(out, '_check', n)
         shutil.rmtree(chk, ignore_errors=True)
         zipfile.ZipFile(z).extractall(os.path.dirname(chk))
+        same = make_update.kit.kit_hashes(os.path.join(chk, 'patcher')) == man['files']   # (the zip's own files, checked below)
         files, hits, private = R.check(chk)
         hits += byte_scan(chk)
         sha = hashlib.sha256(open(z, 'rb').read()).hexdigest()
         lines.append('%s.zip  %.1f MB  sha256 %s  files %d  problems %d  text with a private word: %s' % (
             n, os.path.getsize(z) / 1e6, sha, files, len(hits), ', '.join(private) or 'none'))
         lines += ['  ' + h for h in hits]
-        bad += len(hits)
+        lines.append('ShrekSnC_Update.zip  %.1f MB  sha256 %s  id %s  needs compiler %s  same files as the patcher: %s' % (
+            os.path.getsize(up) / 1e6, make_update.kit.sha256(up), man['id'], man['base'], 'yes' if same else 'NO'))
+        bad += len(hits) + (not same)
     shutil.rmtree(os.path.join(out, '_check'), ignore_errors=True)
     shutil.rmtree(os.path.join(out, '_stage'), ignore_errors=True)
     rep = os.path.join(out, 'release_zips_check.txt')

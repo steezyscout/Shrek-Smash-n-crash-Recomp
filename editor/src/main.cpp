@@ -1867,7 +1867,7 @@ static void nodes_window(float x, float y, float w, float h) {
             for (int q = 0; q < (int)E.trk.objects.size(); q++) {
                 const Obj& m = E.trk.objects[q];
                 if (m.mid != id || !lever_works(m)) continue;
-                const std::string a = m.type == "mover" ? (m.start_open ? "close" : "open") : "on", b = m.type == "mover" ? (m.start_open ? "open" : "close") : "off";
+                const std::string a = m.type == "mover" ? (m.kind == "object" ? "start" : m.start_open ? "close" : "open") : "on", b = m.type == "mover" ? (m.kind == "object" ? "back" : m.start_open ? "open" : "close") : "off";
                 card.push_back({from, on, obj_ref(q), a});
                 if (!back.empty()) card.push_back({from, back, obj_ref(q), b});
             }
@@ -2236,7 +2236,7 @@ static int rule_targets(Obj& o, const char* tag) {
     for (int q = 0; q < (int)E.trk.objects.size(); q++) {
         Obj& m = E.trk.objects[q];
         if (!lever_works(m)) continue;
-        T.push_back({&m.mid, m.type == "mover" ? std::string(m.start_open ? "close " : "open ") + MOVER_KINDS[mover_kind_of(m.kind)].name + " " + std::to_string(m.mid)
+        T.push_back({&m.mid, m.type == "mover" ? std::string(m.kind == "object" ? "start " : m.start_open ? "close " : "open ") + MOVER_KINDS[mover_kind_of(m.kind)].name + " " + std::to_string(m.mid)
                                                : std::string("turn on ") + (m.type == "launch" ? "launch pad" : "speed pad") + " " + std::to_string(q + 1),
                      std::hypot(m.x - o.x, m.z - o.z), q, -1});
     }
@@ -2595,9 +2595,84 @@ static const Mesh* real_mesh(const Obj& o) {
 // a stock mover's game model (Real models; the asset cache poses its parts as its clip's first frame: shut, in the
 // mover's frame - x right, y up, z forward, as mover_point), else null (its box is drawn)
 static const Mesh* mover_mesh(const Obj& o) {
-    static const char* MV[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge"};
+    static const char* MV[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge", "AnimFionaFloodgate"};
     if (!g_real || o.type != "mover" || !o.file.empty()) return nullptr;
     return asset_mesh(false, MV[mover_kind_of(o.kind)]);
+}
+// a mover's "Launch karts it hits" (any kind; trackbuild "launch", port movehit.c)
+static void mover_launch_ui(Obj& o) {
+    ImGui::TextUnformatted("Launches karts it hits"); ImGui::SetNextItemWidth(-1);
+    sl_def(1.0f);
+    if (ImGui::SliderFloat("##mvlaunch", &o.mo_launch, 0, 3, o.mo_launch <= 0 ? "Off" : "%.1f x")) E.changed();
+    if (ImGui::IsItemActivated()) E.snapshot();
+    if (ImGui::IsItemHovered())
+        ImGui::SetTooltip("When it moves into a racer, the racer is thrown the way it moves.\n"
+                          "1: up to the top speed of a kart (more for faster movers, x 3 at most).\n"
+                          "Off: it only pushes (a fast one can still throw racers a bit).\n"
+                          "Its collision always moves exactly with it in the port.");
+}
+// ---------------------------------------------------------------- moving objects (mover kind "object", trackbuild "motion")
+// a new one: it spins round once in 4 s, again and again, from the race start
+static void mo_default(Obj& o) {
+    MoveKey a, b; b.t = 4; b.turn[1] = 360;
+    o.mo_keys = {a, b}; o.mo_loop = 2; o.mo_race = true; o.mv_ease = false;
+}
+static bool mo_game(const Obj& o) { return o.type == "mover" && o.kind == "object" && o.file.empty() && !o.level.empty(); }
+// its look: its mesh (a game model, its own model, or the wooden gate) and how a mesh point goes to its frame (x right,
+// y up, z forward; the middle of its bottom at its spot): ((p.x - mx) * sx, p.y - my, p.z - mz) * k; its size w x h x d;
+// ysign -1: a game model turns the other way round (as trackbuild.place_scenery / mover_models place it). Sets o.mo_h.
+struct MoLook { const Mesh* me = nullptr; float k = 1, sx = 1, mx = 0, my = 0, mz = 0, w = 13.8f, h = 15.4f, d = 0.8f, ysign = 1; };
+static MoLook mo_look(const Obj& o) {
+    MoLook L;
+    const Mesh* me = nullptr;
+    if (!o.file.empty()) { auto it = g_models.find(model_full(o.file, E.path)); if (it != g_models.end() && it->second.loaded) me = &it->second.mesh; L.sx = -1; L.k = o.scale; }
+    else if (!o.level.empty()) { me = asset_mesh(true, "level:" + o.level + ";atomic:" + std::to_string(o.atomic)); L.k = o.scale; L.ysign = -1; }
+    else {                                               // (the wooden gate: its mesh is in the frame already)
+        L.me = mover_mesh(o);
+        if (L.me) { L.w = L.me->hi[0] - L.me->lo[0]; L.h = L.me->hi[1] - L.me->lo[1]; L.d = L.me->hi[2] - L.me->lo[2]; }
+        o.mo_h = L.h;
+        return L;
+    }
+    if (me) {
+        L.me = me; L.mx = (me->lo[0] + me->hi[0]) / 2; L.my = me->lo[1]; L.mz = (me->lo[2] + me->hi[2]) / 2;
+        L.w = (me->hi[0] - me->lo[0]) * L.k; L.h = (me->hi[1] - me->lo[1]) * L.k; L.d = (me->hi[2] - me->lo[2]) * L.k;
+    } else { L.w = L.h = L.d = 4; }
+    o.mo_h = L.h;
+    return L;
+}
+// the editor's Play: every moving object that starts with the race moves (and the picked one), from when Play was pressed
+static bool g_mo_play = false;
+static double g_mo_clock0 = 0;
+static float mo_now(const Obj& o, int oi) {          // how far through its keys (0..1) it is drawn now
+    const float T = mo_total(o);
+    if (T <= 0) return 0;
+    if (g_mo_play && (o.mo_race || oi == E.obj)) {
+        double t = SDL_GetTicks() / 1000.0 - g_mo_clock0;
+        if (o.mo_loop == 0) t = std::min(t, (double)T);
+        else if (o.mo_loop == 1) { t = fmod(t, 2.0 * T); if (t > T) t = 2.0 * T - t; }
+        else t = fmod(t, (double)T);
+        return (float)(t / T);
+    }
+    if (oi == E.obj && E.mv_preview >= 0) return E.mv_preview;
+    return 0;
+}
+// a frame point of it -> the world, at f
+static V3 mo_world(const Obj& o, const MoLook& L, float f, float px, float py, float pz) {
+    const float in[3] = {px, py, pz}; float r[3]; mover_point(o, 0, f, in, r);
+    const float a = L.ysign * o.yaw * 0.01745329f, fx = sinf(a), fz = cosf(a);
+    return V3{o.x + fz * r[0] + fx * r[2], o.y + r[1], o.z - fx * r[0] + fz * r[2]};
+}
+// its model matrix at f (mesh space -> the world)
+static M4 mo_model(const Obj& o, const MoLook& L, float f) {
+    const float bx = -L.mx * L.sx * L.k, by = -L.my * L.k, bz = -L.mz * L.k;
+    const V3 c = mo_world(o, L, f, bx, by, bz), ax = mo_world(o, L, f, bx + L.sx * L.k, by, bz), ay = mo_world(o, L, f, bx, by + L.k, bz),
+             az = mo_world(o, L, f, bx, by, bz + L.k);
+    M4 m{};
+    m.m[0] = ax.x - c.x; m.m[1] = ax.y - c.y; m.m[2] = ax.z - c.z;
+    m.m[4] = ay.x - c.x; m.m[5] = ay.y - c.y; m.m[6] = ay.z - c.z;
+    m.m[8] = az.x - c.x; m.m[9] = az.y - c.y; m.m[10] = az.z - c.z;
+    m.m[12] = c.x; m.m[13] = c.y; m.m[14] = c.z; m.m[15] = 1;
+    return m;
 }
 // the game model an object is (the Picked window: user 2026-12-08, "Tell objects model name on settings panel"); "" none
 static std::string obj_model_name(const Obj& o) {
@@ -2766,7 +2841,7 @@ static void drop_tris(int k, std::vector<V3>& out) {
         }
     }
 }
-static bool drop_picked(const Obj& o) { return o.type == "mover" && o.file.empty(); }   // (picked by drop_tris)
+static bool drop_picked(const Obj& o) { return o.type == "mover" && (o.file.empty() || o.kind == "object"); }   // (picked by drop_tris)
 static ImGuiID g_drop_id = 0, g_drop_for = 0;                  // (the eye dropper: the texture picker waiting for a click; the one the result is for)
 static std::string g_drop_val; static int g_drop_frame = -100;
 static std::string g_dropat_arg;                               // (tests) --dropat x,y: the eye dropper's pick there printed
@@ -2894,8 +2969,8 @@ static std::vector<TexSlot> obj_tex_slots(const Obj& o) {
         add_mesh(asset_mesh(true, "level:" + o.level + ";atomic:" + std::to_string(o.atomic)), o.level);
         if (const auto* gp = group_parts(o)) for (int i = 0; i < (int)gp->size(); i++) if (!part_hidden(o, i)) add_mesh(part_mesh(o, (*gp)[i]), o.level);
     } else if (o.type == "breakable") add_mesh(asset_mesh(false, o.model), "");
-    else if (o.type == "mover" && o.file.empty()) {      // (the stock model's; user 2026-12-09: "Add texture support to gates,
-        static const char* MM[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge"};   // trapdoors, ...")
+    else if (o.type == "mover" && o.file.empty() && o.kind != "object") {      // (the stock model's; user 2026-12-09: "Add texture support to gates,
+        static const char* MM[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge", "AnimFionaFloodgate"};   // trapdoors, ...")
         add_mesh(asset_mesh(false, MM[mover_kind_of(o.kind)]), "");
     } else if (o.type == "lever") add_mesh(asset_mesh(false, "AnimSwitchLever"), "");
     else if (o.type == "piece") {
@@ -3822,13 +3897,15 @@ static bool build_busy() { return g_build_job.running() && !g_build_ahead; }
 static void prep_start();
 static bool g_prep_running();
 static void g_prep_stop();
+static std::string g_packid_arg;
+static std::string g_job_tag;                            // (--cupjob: the cups window's helper - its export's files apart from the editor's own)
 static void start_export(const std::string& folder, bool test, bool ahead = false) {
     const bool was_ahead = g_build_job.running() && g_build_ahead;
     if (g_build_job.running() && !was_ahead) return;
     std::string ver, prob = port_problem(g_port, &ver);
     if (!prob.empty()) { if (!ahead) g_status = "Get game assets first: the exporter builds from your PC port's game files. " + prob; return; }
     if (E.has_errors()) { if (!ahead) g_status = "The track has problems to fix first (hover the Test button to see them)."; return; }
-    std::string proj = g_exe_dir + "test_export.json";   // (the Test's copy of the track: its own file - the user's track was
+    std::string proj = g_exe_dir + g_job_tag + "test_export.json";   // (the Test's copy of the track: its own file - the user's track was
                                                          //  test_project.json itself, written over by every Test, 2026-12-12)
     Track full = E.trk;                                  // (model files: full paths, the project is written elsewhere)
     for (Obj& o : full.objects) if (o.type == "model" || (o.type == "mover" && !o.file.empty())) o.file = model_full(o.file, E.path);
@@ -3869,15 +3946,15 @@ static void start_export(const std::string& folder, bool test, bool ahead = fals
     }
     args.push_back(proj); args.push_back(g_port + "/game"); args.push_back(g_build_out);
     if (test) args.push_back("--fast");
-    remove((g_exe_dir + g_col.file).c_str());            // (the collision view: the .wcol as built, read when it is done)
-    args.push_back("--colcheck"); args.push_back(g_exe_dir + g_col.file);
-    remove((g_exe_dir + "budget.json").c_str());          // (the budget meter: read when it is done)
-    args.push_back("--budget"); args.push_back(g_exe_dir + "budget.json");
+    remove((g_exe_dir + g_job_tag + g_col.file).c_str());   // (the collision view: the .wcol as built, read when it is done)
+    args.push_back("--colcheck"); args.push_back(g_exe_dir + g_job_tag + g_col.file);
+    remove((g_exe_dir + g_job_tag + "budget.json").c_str());   // (the budget meter: read when it is done)
+    args.push_back("--budget"); args.push_back(g_exe_dir + g_job_tag + "budget.json");
     if (test) { args.push_back("--memo"); args.push_back(g_exe_dir + "test_memo"); }   // (the strips of unchanged meshes kept: rwgeom.strips_keep)
     g_col_rev0 = E.rev; g_col_grev0 = E.ground_rev; g_col_path0 = E.path;
     g_build_is_test = test;
     if (g_prep_running()) g_prep_stop();                 // (the pack step of the last build-ahead: it reads the folder this writes)
-    const bool started = g_build_job.start(args, g_exe_dir + "export_log.txt");
+    const bool started = g_build_job.start(args, g_exe_dir + g_job_tag + "export_log.txt");
     g_build_ahead = ahead && started;
     if (!ahead) g_status = started ? (g_col.checking ? "Building the track's collision ..." : test ? "Building the track for the test ..." : "Exporting to " + g_build_out + " ...")
                                    : "Could not start the exporter (" + args[0] + ").";
@@ -3949,9 +4026,10 @@ static void poll_build() {
         const bool check = g_col.checking; g_col.checking = false;
         const bool ahead = g_build_ahead; g_build_ahead = false;
         if (code != 0) { if (!ahead) g_status = "Export failed: " + g_build_job.last_lines(1); g_test_key_pending.clear(); return; }
+        if (!check && !g_build_is_test) fprintf(stderr, "cupjob: exported %s%c", g_build_out.c_str(), 10);   // (the cups window reads its helper's log)
         if (!g_test_key_pending.empty()) { write_text(g_build_out + "/.editor_key", g_test_key_pending); g_test_key_pending.clear(); }
-        bool col = col_load(g_exe_dir + g_col.file, g_col_rev0, g_col_grev0, g_col_path0);
-        budget_load(g_exe_dir + "budget.json", g_col_rev0, g_col_grev0, g_col_path0);
+        bool col = col_load(g_exe_dir + g_job_tag + g_col.file, g_col_rev0, g_col_grev0, g_col_path0);
+        budget_load(g_exe_dir + g_job_tag + "budget.json", g_col_rev0, g_col_grev0, g_col_path0);
         if (check) {
             if (!col) return;
             char t[200]; snprintf(t, sizeof t, "Collision checked: %d polygons, %u with no collision, %u with holes, %u thin wall%s.", (int)g_col.polys.size(),
@@ -5038,7 +5116,7 @@ static std::vector<std::pair<std::string, std::vector<V3>>> face_list(int k) {
     return out;
 }
 static bool face_pickable(const Obj& o) {
-    return o.type == "shape" || o.type == "scenery" || o.type == "breakable" || o.type == "lever" || (o.type == "mover" && o.file.empty()) ||
+    return o.type == "shape" || o.type == "scenery" || o.type == "breakable" || o.type == "lever" || (o.type == "mover" && o.file.empty() && o.kind != "object") ||
            (o.type == "piece" && (piece_tpl(o) != nullptr || piece_kind_of(o.kind) != PIECE_LOOP));
 }
 // one face's own look (a shape's, a plain piece's): its texture, size and Move / Turn, from the whole one's until
@@ -5127,7 +5205,7 @@ static bool rs_scale_range(const Obj& o, float* lo, float* hi) {
                           *hi = (o.type == "knight" || o.type == "creature") ? 4.0f : 5.0f; return true; }
     if (o.type == "scenery") { *lo = 0.1f; *hi = 4.0f; return true; }
     if (o.type == "plant") { *lo = 0.3f; *hi = 3.0f; return true; }
-    if (o.type == "model" || (o.type == "mover" && !o.file.empty())) { *lo = 0.05f; *hi = 20.0f; return true; }
+    if (o.type == "model" || (o.type == "mover" && (!o.file.empty() || mo_game(o)))) { *lo = 0.05f; *hi = 20.0f; return true; }
     return false;
 }
 static int rs_kind(const Obj& o) {                       // 1: its sizes, 2: its Size (in proportion), 0: none
@@ -5511,7 +5589,12 @@ static bool obj_box(const Obj& o, V3 c[8]) {
     float lo[3], hi[3];
     auto from = [&](const Mesh* me) { for (int k = 0; k < 3; k++) { lo[k] = me->lo[k]; hi[k] = me->hi[k]; } };
     auto axes = [&]() { m.m[0] = lx; m.m[2] = lz; m.m[5] = 1; m.m[8] = fx; m.m[10] = fz; };   // (x: its side, z: its front)
-    if (o.type == "plant") {
+    if (o.type == "mover" && o.kind == "object") {      // (a moving object: its box where it is placed)
+        const MoLook L = mo_look(o);
+        const float a = L.ysign * yr, ffx = sinf(a), ffz = cosf(a);
+        lo[0] = -L.w / 2; lo[1] = 0; lo[2] = -L.d / 2; hi[0] = L.w / 2; hi[1] = L.h; hi[2] = L.d / 2;
+        m.m[0] = ffz; m.m[2] = -ffx; m.m[5] = 1; m.m[8] = ffx; m.m[10] = ffz;
+    } else if (o.type == "plant") {
         const Mesh* me = plant_mesh(o.level, o.atomic); if (!me) return false;
         from(me); m.m[0] = cs * o.scale; m.m[2] = sn * o.scale; m.m[5] = o.scale; m.m[8] = -sn * o.scale; m.m[10] = cs * o.scale;
     } else if (g_real && (o.type == "scenery" || o.type == "breakable")) {
@@ -6228,6 +6311,23 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                         prev = p;
                     }
                 }
+        } else if (o.type == "mover" && o.kind == "object") {   // a moving object: a box with no model drawn; picked: its
+            const MoLook L = mo_look(o);                 // collision box (yellow) where the preview has it, and the path its middle takes (blue)
+            const int oi = (int)(&o - &E.trk.objects[0]);
+            const bool sel = E.obj == oi;
+            const float fnow = sel && E.mv_preview >= 0 ? E.mv_preview : 0.0f;
+            auto corner = [&](int q, float f) { return mo_world(o, L, f, (q & 1) ? L.w / 2 : -L.w / 2, (q & 2) ? L.h : 0.0f, (q & 4) ? L.d / 2 : -L.d / 2); };
+            const int f6[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2, 3, 7, 6}, {0, 2, 6, 4}, {1, 5, 7, 3}};
+            const int e12[12][2] = {{0, 1}, {2, 3}, {4, 5}, {6, 7}, {0, 2}, {1, 3}, {4, 6}, {5, 7}, {0, 4}, {1, 5}, {2, 6}, {3, 7}};
+            V3 p[8];
+            for (int q = 0; q < 8; q++) p[q] = corner(q, fnow);
+            if (!L.me) for (auto& q : f6) { quad(tris, p[q[0]], p[q[1]], p[q[2]], p[q[3]], 0x8A6A40FFu); quad(tris, p[q[3]], p[q[2]], p[q[1]], p[q[0]], 0x8A6A40FFu); }
+            if (sel) {
+                for (auto& e : e12) line(lines, p[e[0]].x, p[e[0]].y, p[e[0]].z, p[e[1]].x, p[e[1]].y, p[e[1]].z, o.hull_shape ? 0xFFE04090u : 0xFFE040FFu);
+                const int NS = 64;                       // (the path of its middle)
+                V3 prev = mo_world(o, L, 0, 0, L.h / 2, 0);
+                for (int i = 1; i <= NS; i++) { const V3 c = mo_world(o, L, (float)i / NS, 0, L.h / 2, 0); line(lines, prev.x, prev.y, prev.z, c.x, c.y, c.z, 0x60E0FFFFu); prev = c; }
+            }
         } else if (o.type == "mover") {                  // a gate / trapdoor: its collision hull's box, shut (or open at the start),
             const MoverKind& mk = MOVER_KINDS[mover_kind_of(o.kind)];   // or as far open as its card's preview; selected: its open pose's
             const bool sel = E.obj == (int)(&o - &E.trk.objects[0]);     // outline, and its own collision box (yellow)
@@ -6976,6 +7076,7 @@ static void history_list() {
 // ---- the track's menu picture from the editor's camera: the 3D view (nothing picked) cut to the menu's shape (112 x 96),
 // saved 4 x large beside the project (<name>_picture.png); "menu_image" (trackbuild.menu_pictures: on, and greyed off)
 static int g_thumb_req = 0;
+static int g_preview_arg = 0;                            // (the cups window's helper: --preview) 1 wanted, 2 asked, 3 taken (then saved)
 static void menu_picture_request() {
     if (E.path.empty()) { g_status = "Save the project first: the picture is kept beside it."; return; }
     E.obj = -1; g_multi.clear(); g_thumb_req = 3;              // (a couple of frames: drawn with nothing picked)
@@ -6998,6 +7099,10 @@ static void menu_picture_take(int vx, int vy, int vw, int vh) {
     if (s) SDL_DestroySurface(s);
     if (ok) { E.snapshot(); E.trk.menu_image = model_rel(norm_path(file), E.path); E.dirty = true; g_status = "The track's picture: " + E.trk.menu_image + " (save the project to keep it)."; }
     else g_status = std::string("Could not save the picture: ") + SDL_GetError();
+    if (g_preview_arg == 2) {                             // (the helper: the project saved with it)
+        g_preview_arg = 3;
+        if (ok && save_project(E.path)) fprintf(stderr, "cupjob: picture %s%c", file.c_str(), 10);
+    }
 }
 static void menu_picture_ui() {
     if (ImGui::Button("Use this view as the track's picture")) menu_picture_request();
@@ -7006,6 +7111,344 @@ static void menu_picture_ui() {
         ImGui::TextDisabled("%s", E.trk.menu_image.c_str()); ImGui::SameLine();
         if (ImGui::SmallButton("Drawn map instead")) { E.snapshot(); E.trk.menu_image.clear(); E.dirty = true; }
     } else ImGui::TextDisabled("Now: the roads drawn from above.");
+}
+// ---- custom cups (File > Cups..., level editor plan RE-E16; user 2026-12-14: "in the editor, maybe in File > "button"
+// there's a button you can press and you can manually select the tracks from the custom track save folder. Also we need
+// a generate preview button so the previews would show up in the editor"). A cup is a pack of its own in the PC port's
+// mods folder: cup.json (its name, its 3 tracks' pack ids; "projects": their project files, for the editor) - the
+// game plays it in Cup Challenge after its own 8 cups (port/runtime/cups.c). "Make cup" exports each track (a helper:
+// this program with --shot --project --export, no window) into the mods folder and writes the cup pack; "Generate
+// preview" makes a track's menu picture (the one the game shows in its race menu and cup screen) from its saved camera.
+struct CupProj { std::string path, name, id, picture; long long mtime = -1; bool ok = false; };
+static std::map<std::string, CupProj> g_cup_projs;                 // a project file -> its name, id and picture
+static const CupProj& cup_proj(const std::string& path) {
+    CupProj& p = g_cup_projs[path];
+    const long long mt = file_mtime(path);
+    if (p.mtime == mt) return p;
+    p = CupProj{}; p.path = path; p.mtime = mt;
+    std::string t; Json j;
+    if (mt && read_text(path, t) && json_parse(t, j, nullptr) && j.kind == Json::Obj) {
+        p.ok = j.get("roads") != nullptr; p.name = j.str("name", "Track"); p.id = j.str("id", "track");   // (a track project: it has roads)
+        const std::string mi = j.str("menu_image", "");
+        if (!mi.empty()) p.picture = model_full(mi, path);
+    }
+    return p;
+}
+// the track projects to pick from: the projects folder, the open track's folder and the last one's (the editor's own
+// working copies left out: the Test's copy, Auto Populate's, the helper's)
+static std::vector<std::string> cup_project_files() {
+    std::vector<std::string> dirs = {g_exe_dir + "projects/"}, out;
+    if (!E.path.empty()) dirs.push_back(dir_of(absolute_path(E.path)));
+    if (!g_last_project.empty()) dirs.push_back(dir_of(g_last_project));
+    std::set<std::string> seen;
+    for (const std::string& d : dirs) {
+        std::string key = d; for (char& c : key) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+        if (d.empty() || !seen.insert(key).second) continue;
+        std::vector<std::string> n;
+        SDL_EnumerateDirectory(d.c_str(), [](void* u, const char*, const char* f) -> SDL_EnumerationResult {
+            ((std::vector<std::string>*)u)->push_back(f); return SDL_ENUM_CONTINUE; }, &n);
+        std::sort(n.begin(), n.end());
+        for (const std::string& f : n) {
+            if (f.size() <= 5 || f.compare(f.size() - 5, 5, ".json") != 0) continue;
+            if (f == "test_export.json" || f == "budget.json" || f.rfind("populate_", 0) == 0 || f.rfind("cupjob_", 0) == 0) continue;
+            out.push_back(norm_path(d + f));
+        }
+    }
+    return out;
+}
+static std::string cup_pack_name(const std::string& id) { std::string n; for (char c : id) n += isalnum((unsigned char)c) ? (char)tolower(c) : '_'; return n.empty() ? "track" : n; }
+struct CupThumb { GLuint tex = 0; long long mtime = -1; };
+static std::map<std::string, CupThumb> g_cup_thumbs;
+static GLuint cup_thumb(const std::string& png) {
+    if (png.empty()) return 0;
+    CupThumb& t = g_cup_thumbs[png]; const long long mt = file_mtime(png);
+    if (t.mtime != mt) { if (t.tex) glDeleteTextures(1, &t.tex); t.tex = mt ? load_png(png) : 0; t.mtime = mt; }
+    return t.tex;
+}
+struct CupPack { std::string folder, name; std::vector<std::string> tracks, projects; };
+struct TrackPack { std::string folder, id, title; };
+static std::string cups_mods() { const char* e = getenv("SNC_CUPS_MODS"); return e && *e ? std::string(e) : g_port + "/mods"; }   // ((tests) another mods folder)
+static std::vector<std::string> sub_dirs(const std::string& d) {
+    std::vector<std::string> names, out;
+    SDL_EnumerateDirectory(d.c_str(), [](void* u, const char*, const char* f) -> SDL_EnumerationResult {
+        ((std::vector<std::string>*)u)->push_back(f); return SDL_ENUM_CONTINUE; }, &names);
+    std::sort(names.begin(), names.end());
+    for (auto& n : names) if (!n.empty() && n[0] != '.' && dir_exists(d + "/" + n)) out.push_back(n);
+    return out;
+}
+static void cups_scan(std::vector<CupPack>& cups, std::vector<TrackPack>& tracks) {
+    cups.clear(); tracks.clear();
+    const std::string m = cups_mods();
+    for (const std::string& n : sub_dirs(m)) {
+        std::string t; Json j;
+        if (read_text(m + "/" + n + "/cup.json", t) && json_parse(t, j, nullptr) && j.kind == Json::Obj) {
+            CupPack c; c.folder = n;
+            if (const Json* ti = j.get("title")) c.name = ti->str("english", n); else c.name = n;
+            if (const Json* a = j.get("tracks"); a && a->kind == Json::Arr) for (auto& x : a->a) c.tracks.push_back(x.kind == Json::Str ? x.s : "");
+            if (const Json* a = j.get("projects"); a && a->kind == Json::Arr) for (auto& x : a->a) c.projects.push_back(x.kind == Json::Str ? x.s : "");
+            cups.push_back(c);
+        } else if (read_text(m + "/" + n + "/track.json", t) && json_parse(t, j, nullptr) && j.kind == Json::Obj) {
+            TrackPack tp; tp.folder = n; tp.id = j.str("id", n);
+            if (const Json* ti = j.get("title")) tp.title = ti->str("english", n); else tp.title = n;
+            tracks.push_back(tp);
+        }
+    }
+}
+static std::string self_exe() {
+#ifdef _WIN32
+    wchar_t b[2048]; const DWORD n = GetModuleFileNameW(nullptr, b, 2048);
+    if (!n || n >= 2048) return "";
+    const int k = WideCharToMultiByte(CP_UTF8, 0, b, (int)n, nullptr, 0, nullptr, nullptr);
+    std::string s(k, 0); WideCharToMultiByte(CP_UTF8, 0, b, (int)n, &s[0], k, nullptr, nullptr); return s;
+#else
+    return g_exe_dir + "snc_editor";
+#endif
+}
+static std::string jesc(const std::string& s) {
+    std::string o; for (char c : s) { if (c == '"' || c == '\\') { o += '\\'; o += c; } else if ((unsigned char)c < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", c); o += b; } else o += c; }
+    return o;
+}
+static bool same_file(const std::string& a, const std::string& b) {
+    if (a.empty() || b.empty()) return false;
+    std::string x = absolute_path(a), y = absolute_path(b);
+    for (char& c : x) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+    for (char& c : y) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+    return x == y;
+}
+static bool g_cups_open = false;
+static struct CupEdit {
+    int edit = -1;                                        // -1 none, -2 a new cup, k: the k-th cup in the mods folder
+    char name[64] = "";
+    std::string proj[3], folder;
+} g_cup;
+static Job g_cup_job;
+static std::vector<std::string> g_cup_queue;              // "Make cup": the projects still to export (one helper at a time)
+static std::map<std::string, std::string> g_cup_packid;   // ... a project's pack id when another track of the cup has its id (Save as keeps it)
+static std::string g_cup_job_proj, g_cup_msg;
+static bool g_cup_making = false, g_cup_job_preview = false;
+static std::string g_cup_picked; static int g_cup_pick_slot = -1;   // (Browse...: a project file for that slot)
+static void SDLCALL on_cup_pick(void*, const char* const* l, int) { std::lock_guard<std::mutex> k(g_pick_mx); if (l && l[0]) g_cup_picked = l[0]; }
+static bool cup_job_start(const std::string& proj, bool preview) {
+    if (!g_job_tag.empty() || g_preview_arg) return false;  // (a helper never starts helpers: they inherit its environment)
+    const std::string exe = self_exe();
+    if (exe.empty()) { g_cup_msg = "Could not find the editor's own program."; return false; }
+    std::vector<std::string> a = {exe, "--cupjob", "--shot", g_exe_dir + "cupjob_shot.png", "--project", proj};
+    if (auto it = g_cup_packid.find(proj); !preview && it != g_cup_packid.end()) { a.push_back("--packid"); a.push_back(it->second); }
+    if (preview) a.push_back("--preview");
+    else { a.push_back("--export"); a.push_back(cups_mods()); }
+    g_cup_job_proj = proj; g_cup_job_preview = preview;
+    if (!g_cup_job.start(a, g_exe_dir + "cupjob_log.txt")) { g_cup_msg = "Could not start " + exe; return false; }
+    g_cup_msg = (preview ? "Making the preview of " : "Exporting ") + cup_proj(proj).name + " ...";
+    return true;
+}
+static void cup_write() {                                  // after the exports: the cup pack itself
+    const std::string m = cups_mods();
+    std::string folder = g_cup.folder;
+    if (folder.empty()) {
+        std::string b = "cup_" + cup_pack_name(g_cup.name); folder = b;
+        for (int k = 2; dir_exists(m + "/" + folder) || file_exists(m + "/" + folder); k++) folder = b + "_" + std::to_string(k);
+    }
+    SDL_CreateDirectory((m + "/" + folder).c_str());
+    std::string ids[3];
+    for (int k = 0; k < 3; k++) {
+        std::string pf = cup_pack_name(cup_proj(g_cup.proj[k]).id);
+        for (auto& kv : g_cup_packid) if (same_file(kv.first, g_cup.proj[k])) pf = cup_pack_name(kv.second);
+        std::string t; Json j; ids[k] = pf;
+        if (read_text(m + "/" + pf + "/track.json", t) && json_parse(t, j, nullptr) && j.kind == Json::Obj) ids[k] = j.str("id", pf);
+    }
+    const std::string nm = jesc(g_cup.name);
+    std::string s = "{\n \"format\": 1,\n \"kind\": \"cup\",\n \"id\": \"" + jesc(folder) + "\",\n \"version\": \"1.0\",\n";
+    s += " \"title\": {\"english\": \"" + nm + "\", \"french\": \"" + nm + "\", \"german\": \"" + nm + "\"},\n";
+    s += " \"tracks\": [\"" + jesc(ids[0]) + "\", \"" + jesc(ids[1]) + "\", \"" + jesc(ids[2]) + "\"],\n";
+    s += " \"projects\": [\"" + jesc(absolute_path(g_cup.proj[0])) + "\", \"" + jesc(absolute_path(g_cup.proj[1])) + "\", \"" + jesc(absolute_path(g_cup.proj[2])) + "\"]\n}\n";
+    const std::string f = m + "/" + folder + "/cup.json", fn = f + ".new";
+    std::string back;
+    if (!write_text(fn, s) || !read_text(fn, back) || back != s || !SDL_RenamePath(fn.c_str(), f.c_str())) { g_cup_msg = "Could not write " + f; return; }
+    g_cup.folder = folder;
+    g_cup_msg = "Cup made: \"" + std::string(g_cup.name) + "\" (" + f + "). In the game: Cup Challenge, the last cup in the list.";
+}
+// every frame (the helper's progress, even with the window closed)
+static void cups_tick() {
+    {   std::string p; { std::lock_guard<std::mutex> k(g_pick_mx); p.swap(g_cup_picked); }
+        if (!p.empty() && g_cup_pick_slot >= 0 && g_cup_pick_slot < 3) g_cup.proj[g_cup_pick_slot] = norm_path(p); }
+    int code = 0;
+    if (!g_cup_job.done(&code)) return;
+    std::string lg; read_text(g_exe_dir + "cupjob_log.txt", lg);
+    const std::string nm = cup_proj(g_cup_job_proj).name;
+    auto status_of = [&]() { size_t a = lg.rfind("(status: "); if (a == std::string::npos) return std::string(); a += 9; size_t b = lg.find(')', a); return lg.substr(a, b == std::string::npos ? std::string::npos : b - a); };
+    if (g_cup_job_preview) {
+        g_cup_projs.erase(g_cup_job_proj);                 // (read again: its picture)
+        g_cup_msg = lg.find("cupjob: picture ") != std::string::npos ? "The preview of " + nm + " is made (its saved camera)." : "No preview of " + nm + ": " + status_of();
+        return;
+    }
+    if (lg.find("cupjob: exported ") == std::string::npos) {
+        g_cup_making = false; g_cup_queue.clear();
+        g_cup_msg = "Exporting " + nm + " failed: " + status_of();
+        if (getenv("SNC_CUPTEST_UI")) fprintf(stderr, "cuptest: %s%c", g_cup_msg.c_str(), 10);
+        return;
+    }
+    if (!g_cup_queue.empty()) { const std::string p = g_cup_queue.front(); g_cup_queue.erase(g_cup_queue.begin()); if (!cup_job_start(p, false)) g_cup_making = false; return; }
+    g_cup_making = false;
+    cup_write();
+    if (getenv("SNC_CUPTEST_UI")) fprintf(stderr, "cuptest: %s%c", g_cup_msg.c_str(), 10);
+}
+static void cup_make(const std::vector<TrackPack>& installed) {
+    if (!g_cup.name[0]) { g_cup_msg = "Give the cup a name first."; return; }
+    std::vector<std::string> q; std::set<std::string> folders;
+    g_cup_packid.clear();
+    for (int k = 0; k < 3; k++) {
+        if (g_cup.proj[k].empty()) { g_cup_msg = "Pick a track for race " + std::to_string(k + 1) + "."; return; }
+        const CupProj& p = cup_proj(g_cup.proj[k]);
+        if (!p.ok) { g_cup_msg = "Could not read " + g_cup.proj[k]; return; }
+        if (same_file(p.path, E.path) && E.dirty) { g_cup_msg = "Save the open track first: Make cup exports the saved file."; return; }
+        bool dup = false; for (auto& x : q) dup |= same_file(x, p.path);
+        if (dup) continue;
+        std::string pf = cup_pack_name(p.id);
+        if (folders.count(pf)) {                         // (another track of the cup has this id: a Save as copy) - an id of its own
+            std::string key = absolute_path(p.path); for (char& c : key) c = c == '/' ? '\\' : (char)tolower((unsigned char)c);
+            char h[8]; snprintf(h, sizeof h, "%04x", (unsigned)(fnv64(key) & 0xFFFF));
+            g_cup_packid[p.path] = p.id + "_" + h; pf = cup_pack_name(g_cup_packid[p.path]);
+        }
+        folders.insert(pf); q.push_back(p.path);
+    }
+    for (auto& t : installed) folders.insert(t.folder);
+    if (folders.size() > 3) { g_cup_msg = "The game takes 3 custom tracks and this cup would make " + std::to_string(folders.size()) + ": move a track that is not in the cup out of the mods folder first (below)."; return; }
+    g_cup_queue.assign(q.begin() + 1, q.end());
+    g_cup_making = cup_job_start(q[0], false);
+}
+static bool cup_move_out(const std::string& folder) {    // (to <port>/mods_off: nothing is deleted)
+    const std::string off = g_port + "/mods_off";
+    SDL_CreateDirectory(off.c_str());
+    std::string to = off + "/" + folder;
+    for (int k = 2; dir_exists(to) || file_exists(to); k++) to = off + "/" + folder + "_" + std::to_string(k);
+    if (!SDL_RenamePath((cups_mods() + "/" + folder).c_str(), to.c_str())) { g_cup_msg = "Could not move " + folder + ": " + SDL_GetError(); return false; }
+    g_cup_msg = "Moved " + folder + " to " + to + " (move it back to use it again).";
+    return true;
+}
+static void cup_thumb_ui(const std::string& proj, float w) {
+    const CupProj& p = cup_proj(proj);
+    const GLuint t = p.picture.empty() ? 0 : cup_thumb(p.picture);
+    const ImVec2 sz(w, w * 96.0f / 112.0f);
+    if (t) ImGui::Image((ImTextureID)(intptr_t)t, sz);
+    else {
+        const ImVec2 a = ImGui::GetCursorScreenPos();
+        ImGui::GetWindowDrawList()->AddRectFilled(a, ImVec2(a.x + sz.x, a.y + sz.y), IM_COL32(45, 50, 60, 255));
+        ImGui::GetWindowDrawList()->AddText(ImVec2(a.x + 6, a.y + sz.y / 2 - 8), IM_COL32(150, 150, 160, 255), proj.empty() ? "No track" : "No preview");
+        ImGui::Dummy(sz);
+    }
+}
+static void cups_window(SDL_Window* win, const ImVec2& W) {
+    if (static bool t_once = false; !t_once && getenv("SNC_CUPTEST_UI") && g_job_tag.empty() && !g_preview_arg) {   // (tests) "name;project;project;project[;make]"
+        t_once = true; const auto p = split(getenv("SNC_CUPTEST_UI"), ';');
+        if (p.size() >= 4) { g_cup = CupEdit{}; g_cup.edit = -2; snprintf(g_cup.name, sizeof g_cup.name, "%s", p[0].c_str()); for (int k = 0; k < 3; k++) g_cup.proj[k] = p[1 + k]; }
+        if (p.size() >= 5 && p[4] == "make") { std::vector<CupPack> c; std::vector<TrackPack> t; cups_scan(c, t); cup_make(t); fprintf(stderr, "cuptest: %s%c", g_cup_msg.c_str(), 10); }
+    }
+    ImGui::SetNextWindowPos(ImVec2(W.x / 2, W.y / 2), ImGuiCond_Appearing, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSize(ImVec2(620, 0), ImGuiCond_Appearing);
+    if (!ImGui::Begin("Cups", &g_cups_open, ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings)) { ImGui::End(); return; }
+    if (g_port.empty()) { ImGui::TextWrapped("Choose your PC port first (File > Game assets): the cups go into its mods folder."); ImGui::End(); return; }
+    static std::vector<CupPack> cups; static std::vector<TrackPack> tracks; static double scanned = -10;
+    if (ImGui::IsWindowAppearing() || ImGui::GetTime() - scanned > 2.0) { cups_scan(cups, tracks); scanned = ImGui::GetTime(); }
+    const bool busy = g_cup_job.running();
+    ImGui::TextWrapped("Your own cups: 3 of your tracks each. In the game they come after its own cups in Cup Challenge.");
+    ImGui::TextDisabled("%s", cups_mods().c_str());
+    ImGui::SeparatorText("Cups");
+    if (cups.empty()) ImGui::TextDisabled("No cups yet.");
+    static int remove_k = -1;
+    for (int k = 0; k < (int)cups.size(); k++) {
+        const CupPack& c = cups[k];
+        ImGui::PushID(k);
+        std::string ts; for (auto& t : c.tracks) ts += (ts.empty() ? "" : ", ") + t;
+        ImGui::Text("%s", c.name.c_str()); ImGui::SameLine(); ImGui::TextDisabled("(%s)", ts.c_str());
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 130);
+        ImGui::BeginDisabled(busy);
+        if (ImGui::SmallButton("Edit")) {
+            g_cup.edit = k; snprintf(g_cup.name, sizeof g_cup.name, "%s", c.name.c_str()); g_cup.folder = c.folder;
+            for (int i = 0; i < 3; i++) g_cup.proj[i] = i < (int)c.projects.size() ? c.projects[i] : "";
+            g_cup_msg.clear();
+        }
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Remove")) remove_k = k;
+        ImGui::EndDisabled();
+        ImGui::PopID();
+    }
+    if (remove_k >= 0) { ImGui::OpenPopup("Remove the cup?"); }
+    if (ImGui::BeginPopupModal("Remove the cup?", nullptr, ImGuiWindowFlags_AlwaysAutoResize)) {
+        if (remove_k >= 0 && remove_k < (int)cups.size()) {
+            ImGui::Text("\"%s\" goes out of the mods folder (to mods_off, nothing is deleted).", cups[remove_k].name.c_str());
+            if (ImGui::Button("Remove", ImVec2(120, 0))) { if (cup_move_out(cups[remove_k].folder) && g_cup.folder == cups[remove_k].folder) g_cup = CupEdit{}; scanned = -10; remove_k = -1; ImGui::CloseCurrentPopup(); }
+            ImGui::SameLine();
+        }
+        if (ImGui::Button("Cancel", ImVec2(120, 0))) { remove_k = -1; ImGui::CloseCurrentPopup(); }
+        ImGui::EndPopup();
+    }
+    ImGui::BeginDisabled(busy);
+    if (ImGui::Button("New cup")) { g_cup = CupEdit{}; g_cup.edit = -2; snprintf(g_cup.name, sizeof g_cup.name, "My Cup"); g_cup_msg.clear(); }
+    ImGui::EndDisabled();
+    if (g_cup.edit != -1) {
+        ImGui::SeparatorText(g_cup.edit == -2 ? "New cup" : "Edit cup");
+        ImGui::BeginDisabled(busy);
+        ImGui::SetNextItemWidth(300); ImGui::InputText("Name", g_cup.name, sizeof g_cup.name);
+        static std::vector<std::string> projs;
+        for (int k = 0; k < 3; k++) {
+            ImGui::PushID(100 + k);
+            ImGui::BeginGroup();
+            cup_thumb_ui(g_cup.proj[k], 112);
+            ImGui::EndGroup();
+            ImGui::SameLine();
+            ImGui::BeginGroup();
+            const CupProj& p = cup_proj(g_cup.proj[k]);
+            ImGui::Text("Race %d: %s", k + 1, g_cup.proj[k].empty() ? "(pick a track)" : p.ok ? p.name.c_str() : "(could not read it)");
+            if (!g_cup.proj[k].empty()) ImGui::TextDisabled("%s", g_cup.proj[k].c_str());
+            if (ImGui::Button("Pick...")) { ImGui::OpenPopup("##cuppick"); projs = cup_project_files(); }
+            ImGui::SameLine();
+            if (ImGui::Button("Browse...")) { g_cup_pick_slot = k; SDL_ShowOpenFileDialog(on_cup_pick, nullptr, win, PROJECT_FILTER, 1, (g_exe_dir + "projects").c_str(), false); }
+            if (!g_cup.proj[k].empty() && p.ok) {
+                ImGui::SameLine();
+                if (ImGui::Button("Generate preview")) {
+                    if (same_file(p.path, E.path)) { menu_picture_request(); g_cup_msg = "The open track's picture is the 3D view now: save the track to keep it."; }
+                    else cup_job_start(p.path, true);
+                }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The track's menu picture (the game shows it in the race menu and cup screen), from the camera it was saved with.\nThe open track: from the 3D view now.");
+            }
+            if (ImGui::BeginPopup("##cuppick")) {
+                if (projs.empty()) ImGui::TextDisabled("No track projects found (Browse... picks one anywhere).");
+                for (int i = 0; i < (int)projs.size(); i++) {
+                    const CupProj& q = cup_proj(projs[i]);
+                    if (!q.ok) continue;
+                    ImGui::PushID(i);
+                    const ImVec2 at = ImGui::GetCursorPos();
+                    if (ImGui::Selectable("##pp", false, 0, ImVec2(380, 48))) { g_cup.proj[k] = projs[i]; ImGui::CloseCurrentPopup(); }
+                    ImGui::SetCursorPos(at); cup_thumb_ui(projs[i], 56);
+                    ImGui::SameLine(); ImGui::BeginGroup(); ImGui::Text("%s", q.name.c_str()); ImGui::TextDisabled("%s", projs[i].substr(projs[i].find_last_of("/\\") + 1).c_str()); ImGui::EndGroup();
+                    ImGui::PopID();
+                }
+                ImGui::EndPopup();
+            }
+            ImGui::EndGroup();
+            ImGui::PopID();
+        }
+        if (ImGui::Button(g_cup.edit == -2 ? "Make cup" : "Make cup again", ImVec2(200, 34))) cup_make(tracks);
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Exports the 3 tracks (their saved files) into the mods folder and writes the cup.");
+        ImGui::SameLine(); if (ImGui::Button("Close", ImVec2(100, 34))) g_cup = CupEdit{};
+        ImGui::EndDisabled();
+    }
+    if (busy) ImGui::TextColored(ImVec4(0.6f, 0.8f, 1, 1), "%s", g_cup_msg.c_str());
+    else if (!g_cup_msg.empty()) ImGui::TextWrapped("%s", g_cup_msg.c_str());
+    ImGui::SeparatorText("Custom tracks in the mods folder");
+    ImGui::TextDisabled("The game takes 3. A cup's tracks are installed with it.");
+    for (int k = 0; k < (int)tracks.size(); k++) {
+        ImGui::PushID(1000 + k);
+        std::string used; for (auto& c : cups) for (auto& t : c.tracks) if (t == tracks[k].id && used.find(c.name) == std::string::npos) used += (used.empty() ? "" : ", ") + c.name;
+        ImGui::Text("%s", tracks[k].title.c_str()); ImGui::SameLine(); ImGui::TextDisabled("(%s%s)", tracks[k].folder.c_str(), used.empty() ? "" : (", in " + used).c_str());
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 80);
+        ImGui::BeginDisabled(busy);
+        if (ImGui::SmallButton("Move out")) { cup_move_out(tracks[k].folder); scanned = -10; }
+        ImGui::EndDisabled();
+        if (ImGui::IsItemHovered()) ImGui::SetTooltip("To %s/mods_off (nothing is deleted)%s", g_port.c_str(), used.empty() ? "" : ": its cups are left out of the game until it is back");
+        ImGui::PopID();
+    }
+    ImGui::End();
 }
 static int g_haz0 = -1, g_zone0 = -1;
 static std::vector<std::pair<float, float>> g_vclicks; static int g_vclick_step = 0, g_vclick_frame = 0; static bool g_pitdraw_arg = false;   // (tests: SDL clicks in the 3D view; a pit's outline drawn)
@@ -7143,6 +7586,9 @@ int main(int argc, char** argv) {
         else if (a == "--colarrows") g_col.arrows = true;
         else if (a == "--check") g_check_arg = true;
         else if (a == "--export" && v) g_export_arg = argv[++i];
+        else if (a == "--packid" && v) g_packid_arg = argv[++i];   // (the cups window's helper: the track exported under this id)
+        else if (a == "--cupjob") g_job_tag = "cupjob_";      // (the cups window's helper: its own export files)
+        else if (a == "--preview") g_preview_arg = 1;       // (the cups window's helper: the project's menu picture from its camera, saved)
         else if (a == "--budget" && v) g_budget_arg = argv[++i];
         else if (a == "--testreport" && v) g_testreport_arg = argv[++i];
         else if (a == "--clicks" && v) {
@@ -7296,6 +7742,7 @@ int main(int argc, char** argv) {
     }
     E.new_track();
     if (!g_open_arg.empty()) open_project(g_open_arg);
+    if (!g_packid_arg.empty()) E.trk.id = g_packid_arg;   // (not saved: the helper only exports)
     if (g_road0 > 0 && g_road0 <= (int)E.trk.roads.size()) E.road = g_road0 - 1;
     if (const char* rs = getenv("SNC_ROADSPLIT")) { int r = 0, k = 0; if (sscanf(rs, "%d,%d", &r, &k) == 2) fprintf(stderr, "roadsplit %d %d: %d%c", r, k, (int)road_split(r - 1, k - 1), 10); E.geo_dirty = true; if (!g_save_arg.empty()) save_project(g_save_arg); }   // (tests: road r, point k, 1-based)
     if (g_selobj_arg >= 0 && g_selobj_arg < (int)E.trk.objects.size()) E.obj = g_selobj_arg;
@@ -9618,7 +10065,8 @@ int main(int argc, char** argv) {
                 std::string r = o.type.substr(8); size_t c2 = r.rfind(':');
                 o.level = r.substr(0, c2); o.atomic = atoi(r.c_str() + c2 + 1); o.type = "scenery"; o.yaw = 0;
             }
-            if (o.type.rfind("mover:", 0) == 0) { o.kind = MOVER_KINDS[mover_kind_of(o.type.substr(6))].key; o.type = "mover"; o.mid = next_mover_id(); }
+            if (o.type.rfind("mover:", 0) == 0) { o.kind = MOVER_KINDS[mover_kind_of(o.type.substr(6))].key; o.type = "mover"; o.mid = next_mover_id();
+                                                  if (o.kind == "object") mo_default(o); }
             if (o.type.rfind("unused:", 0) == 0) { o.kind = UNUSED_KINDS[unused_kind_of(o.type.substr(7))].key; o.type = "unused"; o.size = 6; }
             if (o.type == "finish" || o.type == "checkpoint") {   // across the road there (its verges too), else 60 wide
                 std::vector<Hit> hits; E.net.surface(o.x, o.z, 0, hits);
@@ -10996,7 +11444,8 @@ int main(int argc, char** argv) {
             if (tool != 0 || g_gmode != 4) { g_pth_draw = false; if (g_pth_pt >= 0) path_up(); }
             else path_move(bx, by);
         }
-        poll_cache_build(); poll_build(); poll_models(); poll_pieces(); poll_populate();
+        poll_cache_build(); poll_build(); poll_models(); poll_pieces(); poll_populate(); cups_tick();
+        if (static bool c_once = false; !c_once && getenv("SNC_CUPTEST_UI") && g_job_tag.empty() && !g_preview_arg) { c_once = true; g_cups_open = true; }   // (tests)
         thumb_budget = g_cache_job.running() ? 0 : 6;     // (game model pictures drawn this frame, at most)
         if (g_populate_arg && !E.geo_dirty) { g_populate_arg = false; g_save_arg_pop = g_save_arg; start_populate(); }
         rep_sync();                                      // (a repeat's copies, shown)
@@ -11171,7 +11620,13 @@ int main(int argc, char** argv) {
         if (test_pending && !E.geo_dirty && g_clicks.empty()) { test_pending = false; start_export(g_exe_dir + "test_mods", true); }
         if (g_check_arg && !E.geo_dirty && g_clicks.empty()) { g_check_arg = false; start_check(); }
         static int export_wait = 0;                      // (at most 600 frames for the ground)
-        if (!g_export_arg.empty() && !E.geo_dirty && g_clicks.empty() && g_testreport_arg.empty() && !g_build_job.running() && (g_ground_ready || ++export_wait > 600)) { start_export(g_export_arg, false); g_export_arg.clear(); }
+        static int preview_wait = 0;
+        if (static bool pv_once = false; g_preview_arg == 1 && !pv_once) {   // (the game's look: no editor marks, full models)
+            pv_once = true; g_real = true; E.geo_dirty = true;
+            g_view.iwalls = g_view.triggers = g_view.grid = g_view.markers = g_view.handles = g_view.lines = g_view.arrows = g_view.racing = false;
+        }
+        if (g_preview_arg == 1 && !E.geo_dirty && g_clicks.empty() && (g_ground_ready || preview_wait > 600) && gq_empty() && ++preview_wait > 30) { g_preview_arg = 2; menu_picture_request(); }
+        if (!g_export_arg.empty() && (g_preview_arg == 0 || g_preview_arg == 3) && !E.geo_dirty && g_clicks.empty() && g_testreport_arg.empty() && !g_build_job.running() && (g_ground_ready || ++export_wait > 600)) { start_export(g_export_arg, false); g_export_arg.clear(); }
         if (!g_wcol_arg.empty() && !E.geo_dirty) {      // (tests)
             if (col_load(g_wcol_arg, E.rev, E.ground_rev, E.path) && !g_wcoldump_arg.empty())
                 if (FILE* df = fopen(g_wcoldump_arg.c_str(), "w")) {
@@ -11652,6 +12107,7 @@ int main(int argc, char** argv) {
             if (ImGui::MenuItem("Export track...", nullptr, false, !E.has_errors() && !build_busy()))
                 SDL_ShowOpenFolderDialog(on_export, nullptr, win, dir_exists(g_port + "/mods") ? (g_port + "/mods").c_str() : nullptr, false);
             ImGui::Separator();
+            if (ImGui::MenuItem("Cups...", nullptr, g_cups_open)) g_cups_open = !g_cups_open;   // (custom cups: user 2026-12-14)
             if (ImGui::MenuItem("Game assets...", nullptr, g_assets_open)) g_assets_open = !g_assets_open;   // (off the right panel: user 2026-12-08)
             ImGui::EndPopup();
         }
@@ -11931,6 +12387,7 @@ int main(int argc, char** argv) {
             ImGui::End();
         }
 
+        if (g_cups_open) cups_window(win, W);              // File > Cups
         // ---- the 3D view's right-click menu
         if (g_ctx_open) { ImGui::OpenPopup("##viewmenu"); g_ctx_open = false; ImGui::SetNextWindowPos(ImVec2(g_ctx_scr[0], g_ctx_scr[1])); }
         if (ImGui::BeginPopup("##viewmenu")) {
@@ -13603,9 +14060,10 @@ int main(int argc, char** argv) {
                 ImGui::SeparatorText("Moving parts and levers");
                 for (int q = 0; q < MOVER_N; q++) {
                     const std::string key = std::string("mover:") + MOVER_KINDS[q].key;
-                    if (q) ImGui::SameLine();
-                    if (ImGui::Button((E.placing_obj == key ? std::string("Click...##mv") + MOVER_KINDS[q].key : std::string(MOVER_KINDS[q].name) + "##mv").c_str(), ImVec2((LW - 28) / 3, 28)))
+                    if (q && q < 3) ImGui::SameLine();
+                    if (ImGui::Button((E.placing_obj == key ? std::string("Click...##mv") + MOVER_KINDS[q].key : std::string(MOVER_KINDS[q].name) + "##mv").c_str(), ImVec2(q < 3 ? (LW - 28) / 3 : -1, 28)))
                         E.placing_obj = E.placing_obj == key ? "" : key;
+                    if (q == 3 && ImGui::IsItemHovered()) ImGui::SetTooltip("Something that keeps moving: spinning, sliding, swinging...\nOr pick any game model or your own model and press Make it move on its card.");
                 }
                 if (ImGui::Button(E.placing_obj == "lever" ? "Click a road..." : "Lever", ImVec2((LW - 28) / 3, 28))) E.placing_obj = E.placing_obj == "lever" ? "" : "lever";
                 ImGui::SameLine();
@@ -13801,9 +14259,29 @@ int main(int argc, char** argv) {
                     else if (o.type == "scenery") { lab = "##scl"; lo = 0.1f; hi = 4.0f; }
                     else if (o.type == "plant") { lab = "##pls"; lo = 0.3f; hi = 3.0f; }
                     else if (o.type == "model") { lab = "##mscl"; lo = 0.05f; hi = 20.0f; lg = true; }
-                    else if (o.type == "mover" && !o.file.empty()) { lab = "##mvsc"; lo = 0.05f; hi = 20.0f; lg = true; geo = true; }
+                    else if (o.type == "mover" && (!o.file.empty() || mo_game(o))) { lab = "##mvsc"; lo = 0.05f; hi = 20.0f; lg = true; geo = true; }
+                if ((o.type == "scenery" && o.atomic >= 0 && o.atomic < 10000) || o.type == "model") {   // any game model / model of its own: a moving object
+                    if (ImGui::Button("Make it move", ImVec2(-1, 26))) {
+                        E.snapshot();
+                        if (o.type == "model") {             // (a moving object stands on the middle of its bottom)
+                            const ModelView* mv = obj_view(o);
+                            if (mv && mv->loaded) {
+                                const Mesh& me = mv->mesh;
+                                const float yr = o.yaw * 0.01745329f, c = cosf(yr) * o.scale, sn = sinf(yr) * o.scale;
+                                const float mx = (me.lo[0] + me.hi[0]) / 2, mz = (me.lo[2] + me.hi[2]) / 2;
+                                o.x += -c * mx + sn * mz; o.y += me.lo[1] * o.scale; o.z += sn * mx + c * mz;
+                            }
+                        } else o.file.clear();
+                        o.type = "mover"; o.kind = "object"; o.mid = next_mover_id(); o.roll = o.pitch = 0; o.s3[0] = o.s3[1] = o.s3[2] = 1;
+                        o.hull_shape = false; o.own_hull = false; mo_default(o); E.mv_preview = -1;
+                        g_status = "It moves now: set how on its card (Triggers tool, Moving object).";
+                        tool = 7;                                 // (the Triggers tool: moving parts and levers)
+                        E.changed();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Turns it into a moving object: spinning, sliding, swinging, or keys of your own.");
+                }
                     if (lab) {
-                        ImGui::TextUnformatted(o.type == "mover" ? "Size (its own model)" : "Size"); ImGui::SetNextItemWidth(-1);
+                        ImGui::TextUnformatted(o.type == "mover" && o.kind != "object" ? "Size (its own model)" : "Size"); ImGui::SetNextItemWidth(-1);
                         if (ImGui::SliderFloat(lab, &o.scale, lo, hi, "%.2f x", lg ? ImGuiSliderFlags_Logarithmic : 0)) { if (geo) { E.geo_dirty = true; E.dirty = true; } else E.changed(); }
                         if (ImGui::IsItemActivated()) E.snapshot();
                     }
@@ -14253,7 +14731,7 @@ int main(int argc, char** argv) {
                     if (ImGui::Combo("##hwn", &o.window_tex, "Style 1\0Style 2\0Style 3\0")) { E.snapshot(); E.changed(); }
                 }
                 if (o.type == "scenery" || o.type == "breakable" || o.type == "piece" || o.type == "house" ||   // its textures, swapped
-                    (o.type == "mover" && o.file.empty()) || o.type == "lever") {
+                    (o.type == "mover" && o.file.empty() && o.kind != "object") || o.type == "lever") {
                     const auto slots = obj_tex_slots(o);   // (user 2026-12-05: "select texture for kickers, ramps, ... and all the game models")
                     ImGui::SeparatorText("Textures");
                     if (slots.empty()) ImGui::TextDisabled(o.type == "piece" ? "Its model is being made..." : "Its model is not in your game assets yet.");
@@ -14423,6 +14901,115 @@ int main(int argc, char** argv) {
                     if (E.adding_path) ImGui::TextWrapped("Click the road to add points to the end of the loop.");
                     if (ImGui::Button("Clear the path", ImVec2(-1, 28))) { E.snapshot(); o.path.clear(); E.changed(); }
                 }
+                if (o.type == "mover" && o.kind == "object") {   // a moving object (trackbuild mover kind "object", "motion")
+                    const MoLook L = mo_look(o);
+                    ImGui::SeparatorText("Moving object");
+                    {   Obj sc = o; sc.type = o.file.empty() ? "scenery" : "model";
+                        ImGui::TextWrapped("Looks like: %s (%.1f x %.1f x %.1f)", !o.file.empty() || !o.level.empty() ? obj_model_name(sc).c_str() : "the wooden gate", L.w, L.h, L.d); }
+                    if (ImGui::Button("Your own model...##mo", ImVec2((LW - 24) / 2, 24))) {
+                        g_pick_mover = E.obj;
+                        static const SDL_DialogFileFilter MF[] = {{"3D models (.obj .gltf .glb .fbx .dae .blend ...)", MODEL_FILTER_EXT}};
+                        SDL_ShowOpenFileDialog(on_model_pick, nullptr, win, MF, 1, E.path.empty() ? nullptr : dir_of(absolute_path(E.path)).c_str(), false);
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Your own model file for it (up to 15000 triangles).\nFor a game model: place it from Game models, then press Make it move on its card.");
+                    ImGui::SameLine();
+                    ImGui::BeginDisabled(o.file.empty() && o.level.empty());
+                    if (ImGui::Button("Make it still##mo", ImVec2(-1, 24))) {   // (back to a placed game model / model of its own)
+                        E.snapshot();
+                        if (!o.file.empty()) {                   // (its own model: where a "model" object draws its mesh's origin)
+                            const float yr = o.yaw * 0.01745329f, c = cosf(yr) * o.scale, sn = sinf(yr) * o.scale;
+                            if (L.me) { o.x -= -c * L.mx + sn * L.mz; o.y -= L.my * o.scale; o.z -= sn * L.mx + c * L.mz; }
+                            o.type = "model";
+                        } else o.type = "scenery";
+                        o.kind.clear(); o.mid = -1; o.mo_keys.clear(); g_mo_play = false;
+                        g_status = "It no longer moves.";
+                        E.changed();
+                    }
+                    ImGui::EndDisabled();
+                    if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("Back to a model that stands still.");
+                    if (!o.file.empty() || !o.level.empty()) {
+                        int hs = o.hull_shape ? 1 : 0;
+                        ImGui::SetNextItemWidth(-60);
+                        if (ImGui::Combo("Collision##mohs", &hs, "A box round it\0Its own shape\0")) { E.snapshot(); o.hull_shape = hs == 1; E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("What racers hit (yellow), moving with it. Its own shape: the shape wrapped round it\n(no holes or dents). Racers in its way are pushed, on it carried.");
+                    }
+                    ImGui::SeparatorText("How it moves");
+                    {   // quick presets: the keys made for you
+                        auto preset = [&](const char* lab, const char* tip, int loop, bool ease, float t, int what, int axis, float v) {
+                            const float bw = (LW - 28) / 2;
+                            if (ImGui::Button(lab, ImVec2(bw, 24))) {
+                                E.snapshot(); MoveKey a, b; b.t = t;
+                                (what ? b.turn : b.move)[axis] = v;
+                                if (what && loop == 1) { a.turn[axis] = -v; }            // (a swing: from one side to the other)
+                                o.mo_keys = {a, b}; o.mo_loop = loop; o.mv_ease = ease; E.mv_preview = -1; E.changed();
+                            }
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", tip);
+                        };
+                        preset("Spin##mop", "Turns round and round (once in 4 s).", 2, false, 4, 1, 1, 360); ImGui::SameLine();
+                        preset("Slide##mop", "Slides 10 to its right and back, again and again.", 1, true, 3, 0, 0, 10);
+                        preset("Up and down##mop", "Rises 6 and sinks back, again and again.", 1, true, 2, 0, 1, 6); ImGui::SameLine();
+                        preset("Swing##mop", "Leans 30 one way and 30 the other, as a pendulum.", 1, true, 2, 1, 2, 30);
+                        preset("Roll forward##mop", "Tips forward round and round (a wheel rolling the way it faces).", 2, false, 3, 1, 0, 360); ImGui::SameLine();
+                        preset("Back and forth##mop", "Goes 20 forward and back, again and again.", 1, true, 4, 0, 2, 20);
+                    }
+                    {   int lp = o.mo_loop;
+                        ImGui::SetNextItemWidth(-60);
+                        if (ImGui::Combo("Plays##mol", &lp, "Once\0Back and forth\0Round and round\0")) { E.snapshot(); o.mo_loop = lp; E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Once: from the first key to the last, then it stays.\nBack and forth: to the last key and back again, for good.\n"
+                                                                      "Round and round: from the first key to the last, then from the first again (make the last key as the first).");
+                        int st = o.mo_race ? 0 : 1;
+                        ImGui::SetNextItemWidth(-60);
+                        if (ImGui::Combo("Starts##mos", &st, "When the race starts\0When set off\0")) { E.snapshot(); o.mo_race = st == 0; E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("When set off: a lever, a timer, a breakable or a logic node starts it (their cards, Logic nodes).");
+                        if (!o.mo_race) { const std::string by = worked_by(o.mid); ImGui::TextDisabled("%s", by.empty() ? "Nothing sets it off yet: it stays still." : ("Starts when " + by + ".").c_str()); }
+                        bool ez = o.mv_ease;
+                        if (ImGui::Checkbox("Smooth between keys##moe", &ez)) { E.snapshot(); o.mv_ease = ez; E.changed(); }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Slows down into each key and speeds up out of it.\nOff: an even speed (for spinning).");
+                        mover_launch_ui(o);
+                    }
+                    if (o.mo_keys.empty()) mo_default(o);
+                    int del = -1;
+                    for (int i = 0; i < (int)o.mo_keys.size(); i++) {
+                        MoveKey& k = o.mo_keys[i];
+                        ImGui::PushID(i);
+                        ImGui::TextDisabled("Key %d", i + 1);
+                        if (i > 0) {
+                            ImGui::SameLine(); ImGui::SetNextItemWidth(LW - 150);
+                            const float lo = o.mo_keys[i - 1].t + 0.05f, hi = i + 1 < (int)o.mo_keys.size() ? o.mo_keys[i + 1].t - 0.05f : 600.0f;
+                            if (ImGui::DragFloat("##mot", &k.t, 0.02f, lo, hi, "at %.2f s")) { k.t = std::clamp(k.t, lo, hi); E.geo_dirty = true; E.dirty = true; }
+                            if (ImGui::IsItemActivated()) E.snapshot();
+                            if (ImGui::IsItemHovered()) ImGui::SetTooltip("When it gets here, seconds from the start.");
+                            if (o.mo_keys.size() > 2) { ImGui::SameLine(); if (ImGui::SmallButton("x")) del = i; if (ImGui::IsItemHovered()) ImGui::SetTooltip("Take this key out."); }
+                        } else { ImGui::SameLine(); ImGui::TextDisabled("at the start"); }
+                        if (ImGui::DragFloat3("Move##mom", k.move, 0.1f, -500, 500, "%.1f")) { E.geo_dirty = true; E.dirty = true; }
+                        if (ImGui::IsItemActivated()) E.snapshot();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("From where it stands: right, up, forward (forward = the way it faces).");
+                        if (ImGui::DragFloat3("Turn##mor", k.turn, 1, -3600, 3600, "%.0f")) { E.geo_dirty = true; E.dirty = true; }
+                        if (ImGui::IsItemActivated()) E.snapshot();
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Degrees: tip forward, turn round (seen from above), lean sideways.\n360 is a whole turn; 720 two.");
+                        ImGui::PopID();
+                    }
+                    if (del > 0) { E.snapshot(); o.mo_keys.erase(o.mo_keys.begin() + del); E.changed(); }
+                    if (ImGui::Button("Add a key##moa", ImVec2(-1, 24))) {
+                        E.snapshot(); MoveKey k = o.mo_keys.back(); k.t += 1; o.mo_keys.push_back(k); E.changed();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("A new last key, 1 s after the last one (change where it goes).");
+                    if (o.mo_loop == 2 && o.mo_keys.size() >= 2) {   // (round and round: the last key should be the first again)
+                        const MoveKey &a = o.mo_keys.front(), &b = o.mo_keys.back();
+                        bool same = true;
+                        for (int c = 0; c < 3; c++) if (fabsf(a.move[c] - b.move[c]) > 0.01f || fabsf(fmodf(fabsf(a.turn[c] - b.turn[c]) + 0.5f, 360.0f) - 0.5f) > 0.5f) same = false;
+                        if (!same) { ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1, 0.75f, 0.3f, 1)); ImGui::TextWrapped("It jumps back from the last key to the first each time round."); ImGui::PopStyleColor(); }
+                    }
+                    {   const float T = mo_total(o);
+                        float pt = (E.mv_preview < 0 ? 0.0f : E.mv_preview) * T;
+                        ImGui::SetNextItemWidth(-60);
+                        if (ImGui::SliderFloat("Preview##mopv", &pt, 0, T, "%.2f s")) { E.mv_preview = T > 0 ? pt / T : 0; g_mo_play = false; }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Shows it at this time (the yellow box; the blue line: the way its middle goes). Not saved.");
+                        if (ImGui::Button(g_mo_play ? "Stop##mopl" : "Play##mopl", ImVec2(-1, 26))) { g_mo_play = !g_mo_play; g_mo_clock0 = SDL_GetTicks() / 1000.0; }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Plays it (and every moving object that starts with the race) in the 3D view.");
+                        ImGui::TextDisabled("%.2f s from the first key to the last.", T);
+                    }
+                } else
                 if (o.type == "mover") {
                     const MoverKind& mk = MOVER_KINDS[mover_kind_of(o.kind)];
                     { float w = mk.w; if (o.kind == "floodgate" && !o.file.empty()) { auto it = g_models.find(model_full(o.file, E.path));   // (its own model: its width)
@@ -14432,6 +15019,7 @@ int main(int argc, char** argv) {
                     bool so = o.start_open;
                     if (ImGui::Checkbox("Open at the start", &so)) { E.snapshot(); o.start_open = so; E.changed(); }
                     if (ImGui::IsItemHovered()) ImGui::SetTooltip("Open when the race starts: its levers close it for their time.");
+                    mover_launch_ui(o);
                     {   // its movement (trackbuild mover "clip"): the game's own, or ours
                         const bool trap = o.kind == "trapdoor", bridge = o.kind == "bridge";
                         // how it moves: always shown; the game's own movement until a value is changed (then its own)
@@ -16304,8 +16892,25 @@ int main(int argc, char** argv) {
                 }
             }
         if (tool != 3 || !E.preview_alone)
+            for (const Obj& o : E.trk.objects) {                                    // moving objects: their look, posed (mover_point)
+                if (o.type != "mover" || o.kind != "object" || !g_view.triggers || layer_hidden(o)) continue;
+                const MoLook L = mo_look(o);
+                if (!L.me) continue;
+                const int oi = (int)(&o - &E.trk.objects[0]);
+                const M4 model = mo_model(o, L, mo_now(o, oi));
+                g_drop_draws.push_back({L.me, model, oi});
+                M4 mvp = mul(vpm, model);
+                G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, mvp.m);
+                G.BindVertexArray(L.me->vao);
+                for (auto& pt : L.me->parts) {
+                    G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
+                    glBindTexture(GL_TEXTURE_2D, pt.tex);
+                    glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+                }
+            }
+        if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // gates with a model of their own (trackbuild.mover_models)
-                if (o.type != "mover" || o.file.empty() || !g_view.triggers || layer_hidden(o)) continue;
+                if (o.type != "mover" || o.file.empty() || o.kind == "object" || !g_view.triggers || layer_hidden(o)) continue;
                 auto it = g_models.find(model_full(o.file, E.path));
                 if (it == g_models.end() || !it->second.loaded) continue;
                 const Mesh& m = it->second.mesh;
@@ -16337,7 +16942,7 @@ int main(int argc, char** argv) {
             }
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // stock movers: the game's model, moved as
-                if (o.type != "mover" || !o.file.empty() || !g_view.triggers || layer_hidden(o)) continue;   // mover_point (user
+                if (o.type != "mover" || !o.file.empty() || o.kind == "object" || !g_view.triggers || layer_hidden(o)) continue;   // mover_point (user
                 const Mesh* m = mover_mesh(o);                                      // 2026-12-09: "Objects from Moving parts and
                 if (!m) continue;                                                   // levers category don't show their in-game look")
                 const bool sel = E.obj == (int)(&o - &E.trk.objects[0]), two = o.kind != "floodgate", br = o.kind == "bridge";
@@ -16474,7 +17079,7 @@ int main(int argc, char** argv) {
         glViewport(0, 0, pw, ph);
         if (g_thumb_req > 0 && --g_thumb_req == 0) menu_picture_take(vx, vy, vw, vh);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
-        if (shot_fbo && !g_cache_job.running() && !g_build_job.running() && !g_model_job.running() && !g_pop_job.running() && !g_populate_arg && g_clicks.empty() && g_wclicks.empty() && !test_pending && !g_check_arg && g_export_arg.empty() && g_wcol_arg.empty() && g_gstroke_n < 0 && !g_objmove_on && !g_mtest_on && gq_empty() && !g_gt_dirty && ++frame >= g_shot_frames) {   // (tests)
+        if (shot_fbo && g_preview_arg != 1 && g_preview_arg != 2 && !g_cup_job.running() && !g_cache_job.running() && !g_build_job.running() && !g_model_job.running() && !g_pop_job.running() && !g_populate_arg && g_clicks.empty() && g_wclicks.empty() && !test_pending && !g_check_arg && g_export_arg.empty() && g_wcol_arg.empty() && g_gstroke_n < 0 && !g_objmove_on && !g_mtest_on && gq_empty() && !g_gt_dirty && ++frame >= g_shot_frames) {   // (tests)
             std::vector<uint8_t> px((size_t)pw * ph * 4), fl(px.size());
             glPixelStorei(GL_PACK_ALIGNMENT, 1);
             glReadPixels(0, 0, pw, ph, GL_RGBA, GL_UNSIGNED_BYTE, px.data());

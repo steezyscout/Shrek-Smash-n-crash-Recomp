@@ -645,7 +645,7 @@ void m_call_guest(CPUState* c, u32 func);
 static void nested_call(CPUState* c, u32 fn, u32 a3, u32 a4) {
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = a3; c->gpr[4] = a4;
     m_call_guest(c, fn);
     memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);

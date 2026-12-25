@@ -8,8 +8,13 @@ their PC, so NOTHING of the game is in it.
                       Multiplayer > Local is the game's own split screen, Host / Join play online. Every PC compiles
                       its own program, so the lobby compares port_id.txt (written here: the id of this patcher's
                       build) instead of the .exe. The game folder gets mods/ for tracks and characters.
+                      Two CPU levels in one patcher (docs/AVX_PLAN.md), patch.py picks one on the player's PC:
+                      v3 (AVX2 + FMA) from build_online -> lib/obj, lib/libdr_cpu.a; avx (AVX only) from
+                      build_online_avx (bash trial/build_online_avx.sh; SNC_BUILD_AVX=<folder> if it is elsewhere)
+                      -> lib/avx/obj, lib/avx/libdr_cpu.a. One port_id.txt for both: they play online together.
+  python tools/make_patcher.py --no-avx [out dir]    the v3 level only (needs no build_online_avx)
   python tools/make_patcher.py --offline [out dir]   (development only, not released) the old offline player build
-                      (build_player, default .../ShrekSnC_Offline_Patcher) and the SnC tool as a drop-in mod:
+                      (build_player, default .../ShrekSnC_Offline_Patcher; v3 only) and the SnC tool as a drop-in mod:
                       <out>/../SnC_Tool/snc_tool/ (snc_tool.dll, README, licence) for the game folder's mods/.
   (--online is still accepted: it is the default now.)
 
@@ -37,8 +42,13 @@ if not os.path.isdir(DEV):
     DEV = os.path.abspath(os.path.join(SNC, '..', 'shrek_collision_tools', 'devtools'))
 TC = os.path.join(SNC, 'toolchain', 'llvm-mingw')
 ONLINE = '--offline' not in sys.argv[1:]
-ARGS = [a for a in sys.argv[1:] if a not in ('--online', '--offline')]
+AVX = ONLINE and '--no-avx' not in sys.argv[1:]
+ARGS = [a for a in sys.argv[1:] if a not in ('--online', '--offline', '--no-avx')]
+for _a in ARGS:
+    if _a.startswith('--'):
+        raise SystemExit('unknown option %s' % _a)
 BUILD = os.path.join(SNC, 'build_online' if ONLINE else 'build_player')
+BUILD_AVX = os.path.abspath(os.path.join(SNC, os.environ.get('SNC_BUILD_AVX') or 'build_online_avx'))
 GEN = os.path.join(SNC, 'trial', 'dolrecomp_player', 'generated')
 PROFILE = os.path.join(SNC, 'trial', 'snc_player.profdata')
 PY_ZIP = os.path.join(SNC, 'thirdparty', 'python_embed_dl', 'python-3.10.11-embed-amd64.zip')
@@ -56,13 +66,23 @@ PGO_FLAGS = ['-fprofile-instr-use={PROFILE}', '-Wno-profile-instr-unprofiled', '
 CHUNK_FLAGS = ['-DDOLRECOMP_CHUNK_CC=', '-DDOLRECOMP_CPU_HEADER="snc_cpu.h"', '-DDOLRECOMP_C_MAX_CALL_DEPTH=1024',
                '-DDOLRECOMP_C_STACK_FLOOR', '-I{GEN}', '-I{INC_RT}', '-I{INC_DR}', '-O3', '-DNDEBUG', '-std=gnu11',
                '-march=x86-64-v3', '-ffp-contract=off', '-DSNC_FASTFLOAT', '-O2', '-gline-tables-only', '-w', '-fno-strict-aliasing', '-mfma']
-LIBS = ['-lwinmm', '-lpsapi', '-lgdi32', '-lws2_32', '-lcabinet', '-limm32', '-lopengl32', '{LIB}/libdr_cpu.a',
+# the CPU levels: build folder, the flags that differ (port/CMakeLists.txt SNC_CPU), flags no command may have, and the
+# folder in patcher/ with the level's runtime objects (obj/) and libdr_cpu.a
+V3_CPU = ['-march=x86-64-v3', '-mfma']
+AVX_CPU = ['-march=x86-64-v2', '-mavx']
+AVX_NEVER = re.compile(r'-march=(?!x86-64-v2[\s"])\S*|-mtune=\S*|-m(?:fma4?|avx2|avx512\S*|bmi2?|lzcnt|movbe|f16c)(?=[\s"]|$)')
+LEVELS = {'v3': {'build': BUILD, 'lib': 'lib', 'chunk_flags': CHUNK_FLAGS}}
+if AVX:
+    LEVELS['avx'] = {'build': BUILD_AVX, 'lib': 'lib/avx',
+                     'chunk_flags': [g for f in CHUNK_FLAGS if f != '-mfma'
+                                     for g in (AVX_CPU if f == '-march=x86-64-v3' else [f])]}
+LIBS = ['-lwinmm', '-lpsapi', '-lgdi32', '-lws2_32', '-lcabinet', '-limm32', '-lopengl32', '{CPULIB}/libdr_cpu.a',
         '-lkernel32', '-luser32', '-lgdi32', '-lwinspool', '-lshell32', '-lole32', '-loleaut32', '-luuid', '-lcomdlg32',
         '-ladvapi32']
-SCRIPTS = [(os.path.join(HERE, 'patcher', 'patch.py'), 'patch.py'), (os.path.join(HERE, 'import_game.py'), 'import_game.py'),
+SCRIPTS = [(os.path.join(HERE, 'patcher', m), m) for m in ('patch.py', 'update.py', 'kit.py')] + [ (os.path.join(HERE, 'import_game.py'), 'import_game.py'),
            (os.path.join(HERE, 'packbuild.py'), 'packbuild.py'), (os.path.join(HERE, 'portui.py'), 'portui.py'),
            (os.path.join(HERE, 'class_fields.py'), 'class_fields.py'), (os.path.join(HERE, 'uiart.py'), 'uiart.py'),
-           (os.path.join(HERE, 'usavoices.py'), 'usavoices.py')] + \
+           (os.path.join(HERE, 'usavoices.py'), 'usavoices.py'), (os.path.join(HERE, 'musicfix.py'), 'musicfix.py')] + \
           [(os.path.join(DEV, m + '.py'), m + '.py') for m in ('gcdisc', 'pak', 'contentpack', 'installer', 'modpatch', 'rwtex', 'diskmemo')] + \
           [(os.path.join(HERE, 'hudicons.py'), 'hudicons.py')] + \
           [(os.path.join(DEV, m + '.py'), m + '.py') for m in ('giantgingy_assets', 'trackmenu', 'mongoicon', 'mongoskin', 'trm2gltf',
@@ -96,26 +116,81 @@ def cptree(src, dst, skip=lambda rel: False):
                 cp(s, os.path.join(dst, rel))
 
 
-def ninja_cmds():
+def ninja(build, *args):
     env = dict(os.environ)
     env['PATH'] = os.pathsep.join([os.path.join(TC, 'bin'), os.path.join(SNC, 'toolchain', 'cmake', 'bin'), env['PATH']])
-    ninja = shutil.which('ninja', path=env['PATH'])
-    return subprocess.run([ninja, '-C', BUILD, '-t', 'commands', 'snc_harness'], env=env, capture_output=True,
-                          text=True, check=True).stdout.splitlines()
+    exe = shutil.which('ninja', path=env['PATH'])
+    return subprocess.run([exe, '-C', build] + list(args), env=env, capture_output=True, text=True, check=True).stdout.splitlines()
 
 
-def main():
-    cache = open(os.path.join(BUILD, 'CMakeCache.txt')).read()
+def same_cmd(line):
+    """A compile command without what may differ between the levels."""
+    for f in V3_CPU + AVX_CPU:
+        line = re.sub(re.escape(f) + r'(?=\s)', '', line)
+    return ' '.join(line.split())
+
+
+def check_fresh(level, build, objs):
+    """Every shipped object is newer than its source, the headers it includes and the profile (ninja's own records)."""
+    how = 'run  bash trial/%s  again' % {'v3': 'build_online.sh' if ONLINE else 'pgo_player.sh', 'avx': 'build_online_avx.sh'}[level]
+    deps, cur = {}, None
+    for l in ninja(build, '-t', 'deps'):
+        m = re.match(r'(\S.*): #deps \d+, deps mtime \d+ \((\w+)\)', l)
+        if m:
+            cur = deps.setdefault(m.group(1), [])
+            if m.group(2) != 'VALID':
+                cur.append(None)
+        elif l.startswith('    ') and cur is not None:
+            cur.append(l.strip())
+    core = [o for o in deps if o.startswith('CMakeFiles/dr_cpu.dir/')]
+    if not core:
+        raise SystemExit('%s: no record of the CPU core\'s object: %s' % (build, how))
+    mt = {}
+
+    def mtime(p):
+        p = os.path.join(build, p)
+        if p not in mt:
+            mt[p] = os.path.getmtime(p) if os.path.exists(p) else None
+        return mt[p]
+    for o in objs + core:
+        t = mtime(o)
+        if t is None or o not in deps or None in deps[o]:
+            raise SystemExit('%s: %s is missing or unfinished: %s' % (build, o, how))
+        for d in deps[o] + ([PROFILE] if 'SNC_PGO:STRING=use' in open(os.path.join(build, 'CMakeCache.txt')).read() else []):
+            if mtime(d) is None or mtime(d) > t:
+                raise SystemExit('%s: %s is older than %s: %s' % (build, o, d, how))
+        if o in core and (mtime('libdr_cpu.a') is None or mtime('libdr_cpu.a') < t):
+            raise SystemExit('%s: libdr_cpu.a is missing or old: %s' % (build, how))
+
+
+def check_there(level):
+    build = LEVELS[level]['build']
+    if not os.path.exists(os.path.join(build, 'CMakeCache.txt')) or not os.path.exists(os.path.join(build, 'build.ninja')):
+        if level == 'avx':
+            raise SystemExit('The AVX build is missing (%s): run  bash trial/build_online_avx.sh  first, or make a patcher\n'
+                             'for AVX2 processors only with --no-avx.' % build)
+        raise SystemExit('The build is missing (%s): run  bash trial/%s  first.' % (build, 'build_online.sh' if ONLINE else 'pgo_player.sh'))
+
+
+def check_build(level):
+    """The build of a CPU level is what the patcher will repeat on the player's PC. Returns (runtime objects, PGO?,
+    its compile commands without the CPU flags)."""
+    build, flags = LEVELS[level]['build'], LEVELS[level]['chunk_flags']
+    cache = open(os.path.join(build, 'CMakeCache.txt')).read()
     if 'SNC_PLAYER:BOOL=ON' not in cache:
-        raise SystemExit('%s is not configured with -DSNC_PLAYER=ON' % BUILD)
+        raise SystemExit('%s is not configured with -DSNC_PLAYER=ON' % build)
     if ONLINE != ('SNC_ONLINE:BOOL=ON' in cache):
-        raise SystemExit('%s: SNC_ONLINE must be %s' % (BUILD, 'ON' if ONLINE else 'OFF'))
+        raise SystemExit('%s: SNC_ONLINE must be %s' % (build, 'ON' if ONLINE else 'OFF'))
+    m = re.search(r'^SNC_CPU:STRING=(.*)$', cache, re.M)            # (a build from before the option is v3)
+    if (m.group(1).strip() if m else 'v3') != level:
+        raise SystemExit('%s: SNC_CPU must be %s' % (build, level))
     pgo = re.search(r'SNC_PGO:STRING=use', cache) is not None
     if not pgo:
-        print('WARNING: build_player has no PGO profile (bash trial/pgo_player.sh)')
-    cmds = ninja_cmds()
-    chunk_line = next(l for l in cmds if 'chunk_0000_text0_80003100.c' in l)
-    for f in CHUNK_FLAGS + (PGO_FLAGS[1:] if pgo else []):
+        print('WARNING: %s has no PGO profile (bash trial/pgo_player.sh)' % build)
+    cmds = ninja(build, '-t', 'commands', 'snc_harness')
+    compiles = [l for l in cmds if re.search(r'\s-c\s', l)]
+    chunk_line = next(l for l in compiles if 'chunk_0000_text0_80003100.c' in l)
+    for f in flags + (PGO_FLAGS[1:] if pgo else []):
         if '{' in f:
             continue
         want = f.replace('"', '\\"') if 'snc_cpu' in f else f
@@ -123,11 +198,37 @@ def main():
             raise SystemExit('chunk flag %s not in the build\'s command: update make_patcher.py\n%s' % (f, chunk_line))
     if pgo and '-fprofile-instr-use=' not in chunk_line:
         raise SystemExit('PGO flag missing from the chunk command')
+    for l in compiles:
+        for f in AVX_CPU if level == 'avx' else V3_CPU[:1]:
+            if f + ' ' not in l:
+                raise SystemExit('%s: a command without %s:\n%s' % (build, f, l))
+        bad = AVX_NEVER.search(l) if level == 'avx' else None
+        if bad:
+            raise SystemExit('%s: %s in a command of the AVX build:\n%s' % (build, bad.group(0), l))
     link_line = cmds[-1]
     objs = re.findall(r'(CMakeFiles/snc_harness\.dir/[^ ]+\.obj)', link_line)
     for l in LIBS[:7] + ['libdr_cpu.a', 'libSDL3.dll.a', '--stack,268435456']:
-        if l.replace('{LIB}/', '') not in link_line:
+        if l not in link_line:
             raise SystemExit('link item %s not in the build\'s link command: update make_patcher.py' % l)
+    check_fresh(level, build, objs)
+    return objs, pgo, sorted(same_cmd(l) for l in compiles)
+
+
+def main():
+    for level in LEVELS:
+        check_there(level)
+    objs, pgo, compiles = check_build('v3')
+    for level in LEVELS:
+        if level != 'v3':
+            o, p, c = check_build(level)
+            if o != objs:
+                raise SystemExit('%s and %s have different runtime objects: %s' % (BUILD, LEVELS[level]['build'],
+                                                                                   sorted(set(o) ^ set(objs)) or 'the order'))
+            if p != pgo:
+                raise SystemExit('only one of %s and %s has the PGO profile' % (BUILD, LEVELS[level]['build']))
+            if c != compiles:
+                raise SystemExit('%s and %s are built with different options:\n%s' % (
+                    BUILD, LEVELS[level]['build'], '\n'.join(sorted(set(c) ^ set(compiles))[:2])))
     if os.path.exists(OUT):
         shutil.rmtree(OUT)
     P = os.path.join(OUT, 'patcher')
@@ -153,10 +254,14 @@ def main():
 
     # headers the chunks include (clang -M on one chunk): the port's runtime and DolRecomp's
     inc_rt, inc_dr = os.path.join(SNC, 'port', 'runtime'), os.path.join(SNC, 'thirdparty', 'DolRecomp', 'src')
-    dep = subprocess.run([os.path.join(TC, 'bin', 'clang.exe'), '-M'] +
-                         [f.replace('{GEN}', GEN).replace('{INC_RT}', inc_rt).replace('{INC_DR}', inc_dr) for f in CHUNK_FLAGS] +
-                         [os.path.join(GEN, 'chunks', 'chunk_0000_text0_80003100.c')], capture_output=True, text=True, check=True).stdout
-    heads = [h.replace('\\ ', ' ') for h in re.findall(r'((?:[A-Za-z]:)?(?:[^ \\\n]|\\ |\\(?!\n))+\.h)', dep)]
+    heads = []                                        # (of every level: snc_fma.h's software side may include more)
+    for level in LEVELS.values():
+        dep = subprocess.run([os.path.join(TC, 'bin', 'clang.exe'), '-M'] +
+                             [f.replace('{GEN}', GEN).replace('{INC_RT}', inc_rt).replace('{INC_DR}', inc_dr) for f in level['chunk_flags']] +
+                             [os.path.join(GEN, 'chunks', 'chunk_0000_text0_80003100.c')], capture_output=True, text=True, check=True).stdout
+        for h in re.findall(r'((?:[A-Za-z]:)?(?:[^ \\\n]|\\ |\\(?!\n))+\.h)', dep):
+            if h.replace('\\ ', ' ') not in heads:
+                heads.append(h.replace('\\ ', ' '))
     n_h = 0
     for h in heads:
         hn = os.path.normcase(os.path.abspath(h))
@@ -175,8 +280,10 @@ def main():
         if n in names:
             raise SystemExit('two runtime objects named %s' % n)
         names.append(n)
-        cp(os.path.join(BUILD, o), os.path.join(lib, 'obj', n))
-    cp(os.path.join(BUILD, 'libdr_cpu.a'), os.path.join(lib, 'libdr_cpu.a'))
+    for level in LEVELS.values():
+        for o, n in zip(objs, names):
+            cp(os.path.join(level['build'], o), os.path.join(P, level['lib'], 'obj', n))
+        cp(os.path.join(level['build'], 'libdr_cpu.a'), os.path.join(P, level['lib'], 'libdr_cpu.a'))
     sdl = os.path.join(SNC, 'toolchain', 'SDL3-3.4.20', 'x86_64-w64-mingw32')
     cp(os.path.join(sdl, 'lib', 'libSDL3.dll.a'), os.path.join(lib, 'libSDL3.dll.a'))
     if pgo:
@@ -187,6 +294,7 @@ def main():
     cp(os.path.join(sdl, 'bin', 'SDL3.dll'), os.path.join(fl, 'SDL3.dll'))
     cp(os.path.join(SNC, 'sys', 'dsp_coef.bin'), os.path.join(fl, 'sys', 'dsp_coef.bin'))
     cp(os.path.join(HERE, 'patcher', 'Play.cmd'), os.path.join(fl, 'Play.cmd'), crlf=True)
+    cp(os.path.join(HERE, 'patcher', 'Update.cmd'), os.path.join(fl, 'Update.cmd'), crlf=True)
     readme = os.path.join(HERE, 'patcher', 'README.txt')
     cp(readme, os.path.join(fl, 'README.txt'), crlf=True)
     cp(os.path.join(HERE, 'patcher', 'mods_README.txt'), os.path.join(fl, 'mods', 'README.txt'), crlf=True)   # (tracks)
@@ -231,25 +339,35 @@ def main():
         'game_id': 'G4IP52', 'dol_sha1': sha1(os.path.join(SNC, 'orig', 'main.dol')),
         'generated_sha1': {'generated.h': sha1(os.path.join(GEN, 'generated.h'))},
         'chunks': len(chunks), 'nojoin': NOJOIN, 'nojoin_flags': ['-mllvm', '-join-liveintervals=false'],
-        'chunk_cmd': ['clang.exe'] + CHUNK_FLAGS + (PGO_FLAGS if pgo else []) + ['-c', '{SRC}', '-o', '{OBJ}'],
+        # per CPU level: the chunks' compile command, the folder of the runtime objects (obj/) and libdr_cpu.a, the objects
+        'levels': {k: {'chunk_cmd': ['clang.exe'] + v['chunk_flags'] + (PGO_FLAGS if pgo else []) + ['-c', '{SRC}', '-o', '{OBJ}'],
+                       'lib': v['lib'], 'runtime_objs': names} for k, v in LEVELS.items()},
         'link_cmd': ['clang.exe', '-O3', '-DNDEBUG', '-static-libgcc', '-static-libstdc++', '-Wl,--stack,268435456',
                      '{RSP}', '-o', '{OUT}', '{LIB}/libSDL3.dll.a'] + LIBS,
-        'runtime_objs': names, 'exe': EXE, 'out_folder': 'Shrek SnC PC',
-        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'README.txt', 'mods/README.txt'] + (['port_id.txt'] if ONLINE else []),
+        'exe': EXE, 'out_folder': 'Shrek SnC PC',
+        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'Update.cmd', 'README.txt', 'mods/README.txt'] + (['port_id.txt'] if ONLINE else []),
         'online': ONLINE,
     }
-    if ONLINE:                                        # the build's id for the lobby: everything that makes the program
+    if ONLINE:                                        # the build's id for the lobby: everything that makes the program,
+                                                      # of both CPU levels (they compute the same: one id)
         h = hashlib.sha1(json.dumps(cfg, sort_keys=True).encode())
-        for n in names:
-            h.update(open(os.path.join(lib, 'obj', n), 'rb').read())
-        for f in ('libdr_cpu.a', 'libSDL3.dll.a', 'snc.profdata'):
+        for k in sorted(LEVELS):
+            for f in [os.path.join('obj', n) for n in names] + ['libdr_cpu.a']:
+                h.update(open(os.path.join(P, LEVELS[k]['lib'], f), 'rb').read())
+        for f in ('libSDL3.dll.a', 'snc.profdata'):
             if os.path.exists(os.path.join(lib, f)):
                 h.update(open(os.path.join(lib, f), 'rb').read())
         for f in ('dolrecomp.exe', 'entries.txt', 'hooks.txt', 'patches.txt', 'functions.txt'):
             h.update(open(os.path.join(rc, f), 'rb').read())
         with open(os.path.join(fl, 'port_id.txt'), 'w', newline='\r\n') as f:
             f.write('Shrek SnC PC port, build %s\n(the online lobby compares this: every player needs the same '
-                    'patcher)\n' % h.hexdigest()[:16])
+                    'version)\n' % h.hexdigest()[:16])
+    # for updates (tools/patcher/kit.py): when it was made, and which compiler + Python an update may count on. After the
+    # lobby's id: they do not change the program.
+    sys.path.insert(0, os.path.join(HERE, 'patcher'))
+    import kit
+    import time
+    cfg['made'], cfg['base'] = int(time.time()), kit.base_id(P)
     json.dump(cfg, open(os.path.join(P, 'build.json'), 'w'), indent=1)
     with open(os.path.join(OUT, 'Patch.cmd'), 'w', newline='\r\n') as f:
         f.write('@echo off\nrem Makes the PC port from your own disc image: drag the .iso onto this file (see README.txt).\n'
@@ -267,7 +385,7 @@ def main():
     if bad:
         raise SystemExit('game data in the patcher: %s' % bad[:5])
     size = sum(os.path.getsize(os.path.join(r, f)) for r, _, fs in os.walk(OUT) for f in fs)
-    print('%s: %.0f MB, %d runtime objects, PGO %s' % (OUT, size / 1e6, len(names), 'yes' if pgo else 'no'))
+    print('%s: %.0f MB, %d runtime objects, CPU levels %s, PGO %s' % (OUT, size / 1e6, len(names), ' + '.join(LEVELS), 'yes' if pgo else 'no'))
     if not ONLINE:
         make_tool()
 

@@ -1399,7 +1399,7 @@ static bool g_hud_frame, g_hud_paused, g_hud_panel;
    A run then takes the placement of last frame's group that holds its centre (the nearest within 0.3 in height:
    result rows slide in), or the same rule on its own. SNC_HUDRUNS=0: the old per-run rule only. */
 static int g_hudlog = -1;                                      /* SNC_HUDLOG=n: the runs of n frames (stderr) */
-typedef struct { float lo, hi, ylo, yhi; int side; } HudRun;
+typedef struct { float lo, hi, ylo, yhi; int side; bool text; } HudRun;
 static HudRun g_runs[512], g_groups[512];
 static int g_nruns, g_ngroups;
 static int hud_side(float lo, float hi, bool centre_rule) {
@@ -1412,15 +1412,18 @@ static int hud_side(float lo, float hi, bool centre_rule) {
 static void hud_frame_start(void) {
     if (g_hudlog > 0 && g_nruns) { g_hudlog--; fprintf(stderr, "HUDFRAME end%c", 10); }
     int n = 0;
-    for (int i = 0; i < g_nruns; i++) g_groups[n++] = g_runs[i];
+    for (int i = 0; i < g_nruns; i++) { g_groups[n] = g_runs[i]; g_groups[n].text = g_runs[i].yhi - g_runs[i].ylo < 0.1f; n++; }
     for (bool merged = true; merged;) {                        /* merge until nothing touches */
         merged = false;
         for (int a = 0; a < n; a++)
             for (int b = a + 1; b < n; b++) {
                 HudRun *p = &g_groups[a], *q = &g_groups[b];
-                /* text only (both under 0.1 high): a table's icon column must not join the text beside it
-                   (one results row whose portrait came within 0.12 of its time was centred) */
-                if (p->yhi - p->ylo < 0.1f && q->yhi - q->ylo < 0.1f &&
+                /* text only (every run in both under 0.1 high): a table's icon column must not join the text
+                   beside it (one results row whose portrait came within 0.12 of its time was centred). Per run, not
+                   the merged height: a raised glyph (the apostrophe in DRAGON'S LAIR, user 2026-12-12) made the
+                   title's group 0.103 high, its "D" then stayed a run of its own in the left third and went to the
+                   screen's left edge */
+                if (p->text && q->text &&
                     q->ylo < p->yhi && q->yhi > p->ylo && q->lo < p->hi + 0.12f && q->hi > p->lo - 0.12f) {
                     if (q->lo < p->lo) p->lo = q->lo;
                     if (q->hi > p->hi) p->hi = q->hi;
@@ -1451,6 +1454,7 @@ static float hud_run_shift(float lo, float hi, float ylo, float yhi, float edge)
         float d = ymid < g->ylo ? g->ylo - ymid : ymid > g->yhi ? ymid - g->yhi : 0;
         if (mid >= g->lo - 0.01f && mid <= g->hi + 0.01f && d < bestd) { bestd = d; side = g->side; }
     }
+    if (g_hudlog > 0) fprintf(stderr, "HUDSIDE %d%c", side, 10);
     return edge * (float)side;
 }
 /* LOADING SCREENS IN WIDESCREEN (user 2026-11-29: "client loading screen wrong in widescreen. No black bars on the

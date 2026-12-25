@@ -17,6 +17,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "snc_fma.h"
+
 static const u8 ZZ[64] = {0,  1,  8,  16, 9,  2,  3,  10, 17, 24, 32, 25, 18, 11, 4,  5,  12, 19, 26, 33, 40, 48,
                           41, 34, 27, 20, 13, 6,  7,  14, 21, 28, 35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23,
                           30, 37, 44, 51, 58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63};
@@ -102,9 +104,9 @@ typedef struct { float a, b; } P;
 static inline P padd(P x, P y) { return (P){x.a + y.a, x.b + y.b}; }
 static inline P psub(P x, P y) { return (P){x.a - y.a, x.b - y.b}; }
 static inline P pmul(P x, P y) { return (P){x.a * y.a, x.b * y.b}; }
-static inline P pmadd(P x, P c, P y) { return (P){fmaf(x.a, c.a, y.a), fmaf(x.b, c.b, y.b)}; }   /* x*c + y */
-static inline P pmsub(P x, P c, P y) { return (P){fmaf(x.a, c.a, -y.a), fmaf(x.b, c.b, -y.b)}; } /* x*c - y */
-static inline P pnmsub(P x, P c, P y) { return (P){-fmaf(x.a, c.a, -y.a), -fmaf(x.b, c.b, -y.b)}; }
+static inline P pmadd(P x, P c, P y) { return (P){snc_fma32(x.a, c.a, y.a), snc_fma32(x.b, c.b, y.b)}; }   /* x*c + y */
+static inline P pmsub(P x, P c, P y) { return (P){snc_fma32(x.a, c.a, -y.a), snc_fma32(x.b, c.b, -y.b)}; } /* x*c - y */
+static inline P pnmsub(P x, P c, P y) { return (P){-snc_fma32(x.a, c.a, -y.a), -snc_fma32(x.b, c.b, -y.b)}; }
 static inline P m00(P x, P y) { return (P){x.a, y.a}; }
 static inline P m01(P x, P y) { return (P){x.a, y.b}; }
 static inline P m10(P x) { return (P){x.b, x.a}; }

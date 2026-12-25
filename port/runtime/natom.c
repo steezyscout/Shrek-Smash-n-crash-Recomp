@@ -426,15 +426,22 @@ bool natom_replay_direct(CPUState* c) {
     return true;
 }
 
+/* F7 (harness.c): a savestate loaded while the game runs; its RAM was made with other keys, so the table starts
+   over at the next atomic, as a fresh process would */
+static bool g_keys_restart;
+void natom_after_load(void) { g_keys_restart = true; }
+
 bool natom_begin(CPUState* c) {
     if (g_mode < 0) init_mode();
     if (!g_mode || !g_gfx_on) return false;
     st_begin++;
     if (g_mode == 1) { marker(c, 0x7B, 0); g_capturing = true; st_capture++; return false; }
-    if (g_nids >= 60000) {                                   /* full (animated materials make one-off keys): start
-                                                                over; the decode thread drops its recipes at the marker */
+    if (g_nids >= 60000 || g_keys_restart) {                 /* full (animated materials make one-off keys), or a
+                                                                savestate was loaded while running: start over; the
+                                                                decode thread drops its recipes at the marker */
         keys_alloc(); memset(g_keys, 0, KEYS * sizeof(KeyEnt));
         g_nids = 0;
+        g_keys_restart = false;
         marker(c, 0x78, 0);
         st_resets++;
     }

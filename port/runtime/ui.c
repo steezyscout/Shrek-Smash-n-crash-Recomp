@@ -65,11 +65,39 @@ static int g_sd;                           /* the device row is chosen */
 static unsigned g_sd_ev;                   /* presses for it from input.c (GC_ bits; 0x10000: Up from Music Volume) */
 static u16 g_sd_swallow;                   /* a direction it took, kept from the game until let go */
 /* HATS ON THE CHARACTER SELECT (hats.c; user 2026-11-29: "hat models that can be applied to any character by pressing
-   up or down on character select before picking the character"): this PC's player's hat; while its character is not
-   picked yet Up / Down (the pad's, the keys') choose it - kept from the game; its name under the panel (picker_draw);
-   online it goes to the other players (netmgr.c, M_HAT) */
+   up or down on character select before picking the character"): this PC's player's hat; since 2026-12-14 chosen in
+   its own step after the character (and its skin: below); its name under the panel (picker_draw); online it goes
+   to the other players (netmgr.c, M_HAT) */
+/* SKIN AND HAT STEPS (user 2026-12-14: "after you select the character, you choose the skin, then after next A press
+   you select the hat, then the profile"): A on a character opens its skin step (a character pack with outfits:
+   nmodel_skins) or else the hat step; A on the skin step opens the hat step; A on the hat step is given to the game
+   (the character picked: SELECT PROFILE next). B goes one step back. Left / Right (or Up / Down) choose. This PC's
+   player only (the pad's and keys' port 1, the mouse's clicks); the game sees none of it but the last A. The skin is
+   nmodel.c's outfit (live on the screen's model, kept in outfit.cfg) */
 static int g_my_hat;
-static volatile bool g_cs_hat_on;
+static volatile bool g_cs_open;            /* this PC's character select is up and its character not picked yet */
+static volatile int g_cs_step;             /* 0 choosing the character (the game's), 1 the skin, 2 the hat */
+static volatile int g_cs_type = -1;        /* the character under its cursor (the selector's +0xD4) */
+const char* nmodel_outfit_now(void);
+bool ui_cs_step_on(void) { return g_cs_open && g_cs_step; }   /* (input.c: the stick kept from the game) */
+static int cs_skins(const char** out) {
+    int nmodel_skins(int type, const char** out, int max);
+    return g_cs_type >= 0 ? nmodel_skins(g_cs_type, out, 12) : 0;
+}
+static int cs_skin_now(const char* const* names, int n) {   /* (the chosen outfit's place in the list; 0 the own) */
+    const char* nmodel_outfit_now(void);
+    const char* o = nmodel_outfit_now();
+    for (int i = 1; i < n; i++) if (!strcmp(names[i], o)) return i;
+    return 0;
+}
+static void my_skin_step(int d) {
+    const char* names[12];
+    int n = cs_skins(names);
+    if (n < 2) return;
+    int k = ((cs_skin_now(names, n) + d) % n + n) % n;
+    void nmodel_set_outfit(const char* name);
+    nmodel_set_outfit(names[k]);
+}
 static void my_hat_set(int h) {
     int hats_count(void); void hats_set_player(int p, int h); int net_mgr_me(void);
     int n = hats_count();
@@ -84,10 +112,22 @@ u16 ui_menu_filter(u16 b) {
     prev = b;
     g_sd_swallow &= b;
     u16 out = b & (u16)~g_sd_swallow;
-    if (g_cs_hat_on) {
-        if (e & GC_UP) my_hat_set(g_my_hat - 1);
-        if (e & GC_DOWN) my_hat_set(g_my_hat + 1);
-        out &= (u16)~(GC_UP | GC_DOWN);
+    if (g_cs_open) {                                           /* (the skin and hat steps, above) */
+        const u16 M = GC_UP | GC_DOWN | GC_LEFT | GC_RIGHT | GC_A | GC_B;
+        const char* names[12];
+        const bool skins = cs_skins(names) > 1;
+        if (g_cs_step == 0) {
+            if (e & GC_A) { g_cs_step = skins ? 1 : 2; g_sd_swallow |= GC_A; out &= (u16)~GC_A; }
+        } else {
+            const int d = (e & (GC_LEFT | GC_UP)) ? -1 : (e & (GC_RIGHT | GC_DOWN)) ? 1 : 0;
+            if (d && g_cs_step == 1) my_skin_step(d);
+            else if (d) my_hat_set(g_my_hat + d);
+            bool give_a = false;
+            if (e & GC_B) g_cs_step = g_cs_step == 2 && skins ? 1 : 0;
+            else if (e & GC_A) { if (g_cs_step == 1) g_cs_step = 2; else { g_cs_step = 0; give_a = true; } }
+            g_sd_swallow |= b & (give_a ? (u16)(M & ~GC_A) : M);
+            out &= give_a ? (u16)~(M & ~GC_A) : (u16)~M;
+        }
     }
     if (!g_snd_on) return out;
     const u16 M = GC_UP | GC_DOWN | GC_LEFT | GC_RIGHT | GC_A;
@@ -404,7 +444,7 @@ static bool rep_edge(int d, bool held) {
 static void call_guest(CPUState* c, u32 func, u32 a0, u32 a1) {
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = a0; c->gpr[4] = a1;
     m_call_guest(c, func);
     memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);
@@ -502,30 +542,35 @@ static int picker_at(int pk, float x, float y) {
    highlighted. Press should make a small animation" - the yellow is the highlighted one): hot = the arrow under the
    cursor; ak / at = the arrow being pressed and how far its press is (0..1: it squashes and nudges its way, back) */
 static int g_other_hat = -1; static float g_other_cx;            /* (online: the other player's hat, under its panel) */
-static void picker_draw(int pk, int hot, int ak, float at, int hat, bool hat_open) {
+#define SKIN_Y 380.0f                               /* the skin's name above the hat's (a character with skins) */
+static float cs_label_sc(void) { return g_cs_w < 150.0f ? 0.5f : 0.6f; }
+static float cs_label_half(const char* t) {         /* (from the label's middle to its Left / Right marks) */
+    float page_text_width(const char* t, float sc);
+    return page_text_width(t, cs_label_sc()) * 0.5f + 14.0f;
+}
+/* a skin / hat line under the panel: yellow with Left / Right marks beside it while it is the step being chosen */
+static void cs_label_draw(const char* t, float cy, bool open) {
+    void page_text_at(const char* t, float cx, float cy, float sc, unsigned tint);
+    page_text_at(t, g_cs_cx, cy, cs_label_sc(), open ? 0xFFE04A : 0xC8C8C8);   /* (solid: see-through grey was hard to read on the banner) */
+    if (!open) return;
+    const float half = cs_label_half(t);
+    for (int k = -1; k <= 1; k += 2) {
+        const char* g = k < 0 ? "\xE2\x97\x80" : "\xE2\x96\xB6";
+        const int x = (int)(g_cs_cx + (float)k * half);
+        for (int ox = -1; ox <= 1; ox++) for (int oy = -1; oy <= 1; oy++)
+            uid_text((x - 12 + ox) * S, ((int)cy - 10 + oy) * S, 24 * S, 20 * S, g, 15 * S, 0, 0x3A2008, 1, 1);
+        uid_text((x - 12) * S, ((int)cy - 10) * S, 24 * S, 20 * S, g, 15 * S, 0, 0xFFC030, 1, 1);
+    }
+}
+static void picker_draw(int pk, int hot, int ak, float at, int hat, int step, const char* skin) {
     const int W = 640 * S, H = 480 * S;
     if (!uid_begin(W, H)) return;
     if (g_other_hat > 0) {
         const char* hats_name(int h); void page_text_at(const char* t, float cx, float cy, float sc, unsigned tint);
         page_text_at(hats_name(g_other_hat), g_other_cx, HAT_Y, 0.5f, 0x78B4B4B4);
     }
-    if (hat >= 0) {                                       /* the hat: its name under the panel, Up / Down marks beside it while open */
-        const char* hats_name(int h); void page_text_at(const char* t, float cx, float cy, float sc, unsigned tint);
-        float page_text_width(const char* t, float sc);
-        const float cy = HAT_Y, sc = g_cs_w < 150.0f ? 0.5f : 0.6f;
-        const char* nm = hats_name(hat);
-        page_text_at(nm, g_cs_cx, cy, sc, hat_open ? 0xFFE04A : 0x78B4B4B4);
-        if (hat_open) {
-            const float half = page_text_width(nm, sc) * 0.5f + 14.0f;
-            for (int k = -1; k <= 1; k += 2) {
-                const char* g = k < 0 ? "\xE2\x96\xB2" : "\xE2\x96\xBC";
-                const int x = (int)(g_cs_cx + (float)k * half);
-                for (int ox = -1; ox <= 1; ox++) for (int oy = -1; oy <= 1; oy++)
-                    uid_text((x - 12 + ox) * S, ((int)cy - 10 + oy) * S, 24 * S, 20 * S, g, 15 * S, 0, 0x3A2008, 1, 1);
-                uid_text((x - 12) * S, ((int)cy - 10) * S, 24 * S, 20 * S, g, 15 * S, 0, 0xFFC030, 1, 1);
-            }
-        }
-    }
+    if (skin) cs_label_draw(skin, SKIN_Y, step == 1);    /* (the skin and hat steps: above) */
+    if (hat >= 0) { const char* hats_name(int h); cs_label_draw(hats_name(hat), HAT_Y, step == 2); }
     for (int k = -1; k <= 1 && pk; k += 2) {
         const bool lit = hot == k || ak == k;
         float px = lit ? 53.0f : 46.0f, dx = 0;          /* (the glyph's size: a seventh bigger when lit) */
@@ -1235,7 +1280,12 @@ void ui_button_update(CPUState* c) {
                 if (ow >= 0x8000000Cu && ow < SNC_GRAM_END && rd32(ow - 0xC) == 0x802BA530u) my_sel = ow - 0xC;
                 if (my_sel && rd32(my_sel) != 0x802BA530u) my_sel = 0;
                 hopen = !(my_sel && (rd32(my_sel + 484) & 0x80000000u));
+                /* (its +0xCC: 0x8032BE64 choosing the character, 0x8032BE70 its SELECT PROFILE list - the same selector) */
+                if (my_sel && rd32(my_sel + 0xCC) == 0x8032BE70u) hopen = false;
                 hshow = g_my_hat;
+                {   int t = my_sel ? (int)rd32(my_sel + 0xD4) : -1;   /* (the character under the cursor: its skins) */
+                    if (t != g_cs_type && getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu character %d%c", (unsigned long long)f, t, 10);
+                    g_cs_type = t; }
                 if (!pk2) cs_panel();
                 {   int net_mgr_me(void), net_mgr_players(void), hats_of_player(int p);   /* (the other player's: two players) */
                     int me = net_mgr_me();
@@ -1244,8 +1294,37 @@ void ui_button_update(CPUState* c) {
                 {   int net_mgr_me(void); static u64 sent;                   /* (online: told again now and then) */
                     if (net_mgr_me() >= 0 && f - sent > 180) { sent = f; void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); } }
             }
-            g_cs_hat_on = pk_now == 3 && hopen;
+            {   const bool was = g_cs_open; const int st = g_cs_step;
+                g_cs_open = pk_now == 3 && hopen;
+                if (!g_cs_open) g_cs_step = 0;
+                static int logged = -1;
+                if (getenv("SNC_PICKLOG") && (g_cs_open != was || (g_cs_open ? g_cs_step : -1) != logged)) {
+                    logged = g_cs_open ? g_cs_step : -1;
+                    fprintf(stderr, "picklog: field %llu character select %s, step %d (skin \"%s\", hat %d)%c", (unsigned long long)f,
+                            g_cs_open ? "open" : "closed", g_cs_open ? g_cs_step : st, nmodel_outfit_now(), g_my_hat, 10);
+                }
+            }
+            /* the skin and hat steps: the skin's name (a character with skins) and the hat's; the click on a step's
+               Left / Right marks */
+            const char* sk_names[12];
+            const int sk_n = pk_now == 3 ? cs_skins(sk_names) : 0;
+            static char sk_text[80];
+            if (sk_n > 1) {
+                const char* nmodel_skin_label(int type, const char* outfit);
+                snprintf(sk_text, sizeof sk_text, "Skin: %s", nmodel_skin_label(g_cs_type, sk_names[cs_skin_now(sk_names, sk_n)]));
+            }
+            const char* sk_show = sk_n > 1 && hshow >= 0 ? sk_text : NULL;
+            const int step = g_cs_open ? g_cs_step : 0;
+            int lab_hit = 0;
+            if (step && has_mouse) {
+                const char* hats_name(int h);
+                const char* lt = step == 1 ? sk_text : hats_name(g_my_hat);
+                const float ly = step == 1 ? SKIN_Y : HAT_Y, half = cs_label_half(lt);
+                for (int k = -1; k <= 1; k += 2)
+                    if (fabsf(gx - (g_cs_cx + (float)k * half)) < 16.0f && fabsf(gy - ly) < 14.0f) lab_hit = k;
+            }
             int hot = pk2 && has_mouse ? picker_at(pk2, gx, gy) : 0;
+            if (step && (hot == -1 || hot == 1)) hot = 0;              /* (the character's arrows are gone meanwhile) */
             /* the main menu (its Single Player, Multiplayer and Options buttons) or the race's pause menu (Resume,
                Restart Race, Quit): the port's Quit To Desktop button at the bottom left (ui_page.c page_quit_draw). It
                shows once that screen has been up a few fields and goes only when it has been gone a while: a screen's
@@ -1270,7 +1349,8 @@ void ui_button_update(CPUState* c) {
             const bool mm = !pk2 && (mm_on || quitting);
             const bool qhot = mm && ((has_mouse && page_quit_at(gx, gy)) || quitting);
             int want = pk2 ? pk2 * 4 + (hot == -1 || hot == 1 ? hot + 1 : 1) + 16 * (int)g_cs_cx : mm ? 100 + qhot + 2 * (int)(gfx_ui_wide() * 100) : g_snd_key ? 100000 + g_snd_key : -9;
-            if (hshow >= 0) want = (want == -9 ? 0 : want) + 1000000 * (1 + hshow) + (hopen ? 500000 : 0) + 16 * (int)g_cs_cx + 100000 * (g_other_hat + 1);   /* (the arrow / Quit under the cursor is lit) */
+            if (hshow >= 0) want = (want == -9 ? 0 : want) + 1000000 * (1 + hshow) + (hopen ? 500000 : 0) + 16 * (int)g_cs_cx + 100000 * (g_other_hat + 1)   /* (the arrow / Quit under the cursor is lit) */
+                                + 10000000 * step + 30000000 * (sk_show ? 1 + cs_skin_now(sk_names, sk_n) : 0);   /* (the skin / hat step, the skin) */
             if (mm && qhot && click && !quitting && !input_capturing()) {   /* Quit: its press, then the game closes */
                 quitting = true; q0 = g_m.cycles; click = false;
                 fprintf(stderr, "ui: Quit To Desktop%c", 10);
@@ -1283,11 +1363,12 @@ void ui_button_update(CPUState* c) {
             int press = 0;
             if (pk2 && click && !input_capturing()) {
                 if (getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu picker %d click at (%.0f %.0f) spot %d%c", (unsigned long long)f, pk2, gx, gy, hot, 10);
-                if (hot == -1 || hot == 1) { input_inject(hot < 0 ? GC_LEFT : GC_RIGHT, 3); press = hot; }
+                if (lab_hit) input_inject(lab_hit < 0 ? GC_LEFT : GC_RIGHT, 3);   /* (a skin / hat step's marks) */
+                else if (hot == -1 || hot == 1) { input_inject(hot < 0 ? GC_LEFT : GC_RIGHT, 3); press = hot; }
                 else if (hot == 2) input_inject(GC_A, 3);
                 click = false;                                 /* (elsewhere on a picker: nothing) */
             }
-            if (pk2 && !input_capturing()) {
+            if (pk2 && !step && !input_capturing()) {
                 if (key_edge(SDL_SCANCODE_LEFT, ks) || key_edge(SDL_SCANCODE_A, ks)) press = -1;
                 if (key_edge(SDL_SCANCODE_RIGHT, ks) || key_edge(SDL_SCANCODE_D, ks)) press = 1;
             }
@@ -1298,7 +1379,7 @@ void ui_button_update(CPUState* c) {
             if (want != ta_shown || anim || anim_was || quitting) {
                 if (want != ta_shown && getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu arrows %s (picker %d)%c", (unsigned long long)f, pk2 ? "shown" : "hidden", pk2, 10);
                 ta_shown = want;
-                if (pk2 || hshow >= 0) picker_draw(pk2, hot, ak, at, hshow, hopen);
+                if (pk2 || hshow >= 0) picker_draw(step ? 0 : pk2, hot, ak, at, hshow, step, sk_show);
                 else if (mm) page_quit_draw(qhot, qat);
                 else if (g_snd_key) {
                     const char* nl[10]; for (int k = 0; k < 10; k++) nl[k] = g_dd_names[k];
@@ -1499,8 +1580,26 @@ static void hud_hats_tick(bool off) {
     shown = true; sig_shown = sig;
     if (ut) fprintf(stderr, "uitime: hud hats field %llu %.3f ms%c", (unsigned long long)vi_fields(), (SDL_GetTicksNS() - now) / 1e6, 10);
 }
+/* (tests) SNC_VOLAT=field:music:sfx[,field:music:sfx...]: set the game's two volumes at those fields, as the sliders do */
+static void vol_test_tick(void) {
+    static const char* e;
+    static int init;
+    if (!init) { init = 1; e = getenv("SNC_VOLAT"); }
+    if (!e || !*e) return;
+    u64 vi_fields(void);
+    unsigned long long f = strtoull(e, NULL, 10);
+    if (vi_fields() < f) return;
+    float m = 1.0f, s = 1.0f;
+    const char* p = strchr(e, ':');
+    if (p) { m = (float)atof(p + 1); p = strchr(p + 1, ':'); if (p) s = (float)atof(p + 1); }
+    op_volume_raw(VOL_MUSIC, m); op_volume_raw(VOL_SFX, s);
+    fprintf(stderr, "voltest: field %llu music %.2f sfx %.2f%c", f, m, s, 10);
+    e = strchr(e, ',');
+    if (e) e++;
+}
+
 void ui_op_tick(void) {
-    classlog(); classdiff(); boot_skip(); op_volume_apply_tick();
+    classlog(); classdiff(); boot_skip(); vol_test_tick(); op_volume_apply_tick();
     {   /* (hats_tune.txt's my_hat: this PC's hat, as soon as the file says another - in a race too) */
         int hats_tune_my_hat(void); static int last = -2; int v = hats_tune_my_hat();
         if (v != last) { last = v; if (v >= 0) my_hat_set(v); } }

@@ -38,9 +38,10 @@ Get them from the [latest release](https://github.com/steezyscout/Shrek-Smash-n-
 - A 1:1 disc image (`.iso`) of the **PAL** GameCube version, game id **G4IP52**, unmodified. Other versions
   (USA, other regions, modified images) are refused.
 - Windows 10 or 11, 64-bit
-- A processor with AVX2 (Intel from 2013, AMD from 2015 onwards)
+- A processor with AVX (Intel and AMD from 2011 onwards; some Pentium and Celeron models have none). AVX2 (Intel from
+  2013, AMD from 2015) is recommended: without it the patcher makes a version for older processors that may run slower
 - Graphics with OpenGL 3.3
-- About 2 GB of free disk space while patching (about 0.9 GB afterwards)
+- About 2 GB of free disk space (the game folder takes about 1.3 GB, 1.5 GB after an update)
 
 ## Install
 
@@ -54,11 +55,18 @@ Get them from the [latest release](https://github.com/steezyscout/Shrek-Smash-n-
 Your save game is `memcard_a.raw` in the game folder. Video and control settings are in the game's Options menu
 and are saved to `settings.txt`.
 
+## Update
+
+Start **Update.cmd** in the game folder. It downloads the newest version from this page (about 7 MB) and installs it: no
+disc image, and usually only seconds of compiling. Settings, saves and mods stay. `Update.cmd --undo` goes back to the
+version before. Without internet on that PC, drag a downloaded `ShrekSnC_Update.zip` onto Update.cmd. Games made with
+1.4.0 or older have no Update.cmd: make the game once more with the newest patcher.
+
 ## Online play
 
 Main menu > **Multiplayer**: **Local** is split screen on one PC, **Host** and **Join** play online. **Every player
-must make their game with the same patcher release** from the same PAL disc, and have the same custom tracks in
-their `mods` folder: the lobby checks this.
+must have the same version of the game** (run `Update.cmd` on every PC), made from the same PAL disc, and have the
+same custom tracks in their `mods` folder: the lobby checks this.
 
 - **LAN**: one player hosts (main menu > Multiplayer > Host), the others pick the game from the LAN list.
 - **Over the internet**: the host forwards **UDP port 7100** on their router to their PC and tells the others their
@@ -74,8 +82,6 @@ their `mods` folder: the lobby checks this.
 Offline:
 - Vsync options are worded poorly
 - Forgot to test local split-screen so it might have problems between 2 input devices
-- On the tracks Dragon's Castle and Dragon's Lair, the track title is messed up
-- There's a bug on Dragon's Castle and Dragon's Lair, where the music slider doesn't affect the music there. This is an actual bug that the original game had
 
 Online:
 - Flickering Boot on Swamp
@@ -86,7 +92,6 @@ Online:
 Track Editor:
 - Odd word choices or excessive information on some editor settings
 - Editor lighting does not fully represent the look of during race
-- When placing invisible walls, in certain scenarios, the editor would add extra collision polygons. Workaround for now is to use the collision tool and manually disable the collision for those.
 
 ## Track editor (work in progress)
 
@@ -108,7 +113,9 @@ installed (`.obj`, `.gltf` and `.glb` work without it). Please attach `export_lo
 
 - *"This is not the PAL disc ..."* or *"The game code on this disc image is not the one the port was made for"*:
   only the unmodified PAL image (G4IP52) works.
-- *"This PC's processor has no AVX2"*: the port needs a processor with AVX2.
+- The patcher says the processor has no AVX: the port needs a processor with AVX.
+- The game does not start on another, older PC: a game folder made on a PC with AVX2 needs AVX2. Run the patcher on
+  the older PC, or use `Patch.cmd <disc image> --cpu avx`.
 - The online game closes or stops: `port_log.txt` and `online_log.txt` in the game folder say why. Please include
   them when you report a problem on the
   [issue tracker](https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/issues).

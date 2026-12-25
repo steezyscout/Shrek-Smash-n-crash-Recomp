@@ -132,8 +132,8 @@ typedef __m128 V;                                    /* lanes 0, 1 = ps0, ps1 */
 static inline V bc0(V m) { return _mm_shuffle_ps(m, m, 0x00); }
 static inline V bc1(V m) { return _mm_shuffle_ps(m, m, 0x55); }
 static inline V muls0(V a, V m) { return _mm_mul_ps(a, bc0(m)); }
-static inline V madds0(V a, V m, V b) { return _mm_fmadd_ps(a, bc0(m), b); }
-static inline V madds1(V a, V m, V b) { return _mm_fmadd_ps(a, bc1(m), b); }
+static inline V madds0(V a, V m, V b) { return snc_fmadd_ps(a, bc0(m), b); }
+static inline V madds1(V a, V m, V b) { return snc_fmadd_ps(a, bc1(m), b); }
 static inline f32 lane0(V v) { return _mm_cvtss_f32(v); }
 static inline f32 lane1(V v) { return _mm_cvtss_f32(_mm_shuffle_ps(v, v, 0x55)); }
 static inline bool is_f32(f64 x) { return (f64)(f32)x == x; }

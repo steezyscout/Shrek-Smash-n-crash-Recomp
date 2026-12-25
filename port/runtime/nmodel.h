@@ -104,6 +104,12 @@ int nmodel_find(u64 key);
 extern char g_outfit[48];
 const char* nmodel_outfit_name(int i);      /* the outfits found (i = 0.. ; NULL past the last) */
 void nmodel_set_outfit(const char* name);   /* "" = the pack's own; saved */
+const char* nmodel_outfit_now(void);        /* the chosen outfit ("" = the packs' own models) */
+/* (2026-12-14) SKINS on the character select (ui.c): character number type's (12, 13, ...: the character packs in name
+   order, as mods.c / packbuild number them) own look ("") and its pack's outfits into out[]; 0 = it has none.
+   nmodel_skin_label: a skin's shown name (the outfit folder's name.txt, else the folder's name; "" = "Original") */
+int nmodel_skins(int type, const char** out, int max);
+const char* nmodel_skin_label(int type, const char* outfit);
 NModel* nmodel_get(int id);
 bool nmodel_dumping(void);
 bool nmodel_any(void);

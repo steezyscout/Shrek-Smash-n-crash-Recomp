@@ -22,7 +22,8 @@ static bool okp(u32 a) { return a >= 0x80000000u && a + 4 <= SNC_GRAM_END; }
 const char* ailoop_race_level(void) {
     static u32 seen_d;
     static char name[40];
-    const u32 list = r32(LEVEL_LIST), cnt = r32(LEVEL_COUNT), idx = r32(GAMEDB + 0x14);
+    u32 cups_map(u32);                                   /* (a custom cup: its own tracks, cups.c) */
+    const u32 list = r32(LEVEL_LIST), cnt = r32(LEVEL_COUNT), idx = cups_map(r32(GAMEDB + 0x14));
     if (!okp(list) || cnt > 256 || idx >= cnt) return "";
     const u32 d = r32(list + 4 * idx);
     if (d == seen_d) return name;

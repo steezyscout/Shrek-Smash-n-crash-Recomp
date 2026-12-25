@@ -77,6 +77,8 @@ static inline uint32_t snc_selrec_off(uint32_t t, uint32_t obj) {
 }
 #define SNC_SELREC_OFF(t, obj) snc_selrec_off((uint32_t)(t), (uint32_t)(obj))
 void registry_select_pass(uint32_t* gpr);        /* loader 0x8005DC2C, first extra pass (r22 = 12) */
+/* custom cups (cups.c): cup menu items 8 .. 8 + g_snc_cups - 1; the GetLevel index in a cup, their pictures */
+extern uint32_t g_snc_cups;
 void registry_select_clean_pass(uint32_t* gpr);  /* cleanup 0x8005E2E0, first extra pass (r27 = 12) */
 void registry_select_scale(uint32_t* gpr);       /* 0x8005EC24: placing type r25's instance with matrix r4 */
 /* best-time records (20 bytes: name[12], character byte at +12, time at +16): the stock game marks its default

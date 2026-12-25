@@ -46,6 +46,7 @@ the upstream commit named at its top.
 bash tools/regen.sh trial/dolrecomp_player trial/dolrecomp_patches.txt trial/dolrecomp_hooks_player.txt
 bash trial/pgo_player.sh        # trains the speed profile (and builds the offline player build -> build_player/)
 bash trial/build_online.sh      # THE game build (online lobby included) with that profile -> build_online/
+bash trial/build_online_avx.sh  # the same for processors with only AVX -> build_online_avx/ (after build_online.sh)
 ```
 
 - `tools/regen.sh` recompiles `orig/main.dol` into C under `trial/dolrecomp_player/generated` (generated from your
@@ -59,13 +60,20 @@ bash trial/build_online.sh      # THE game build (online lobby included) with th
   (the patcher's `Play.cmd` shows the other options).
 
 CMake options: `SNC_PLAYER` (a player build), `SNC_ONLINE` (with the online lobby: the patcher's build), `SNC_PGO`
-(`gen` / `use`), `SNC_ARCH` (default `x86-64-v3`, needs AVX2). Without `SNC_PLAYER` you get the developer build,
+(`gen` / `use`), `SNC_CPU` (`v3`, the default, needs AVX2 and FMA; `avx` for older processors: same
+results, `port/runtime/snc_fma.h` replaces the FMA instruction), `SNC_ARCH` (another `-march` for `v3`). Without `SNC_PLAYER` you get the developer build,
 which has the SnC tool (F1 panel: collision, triggers, camera, photo mode) built in.
 
 ## 5. The patcher
 
+`python tools/make_update.py <patcher folder> ShrekSnC_Update.zip` makes the small update from it (`make_release_zips.py`
+does both). A finished game folder keeps the patcher in `tools/`; `Update.cmd` (`tools/patcher/update.py`) downloads the
+newest release's `ShrekSnC_Update.zip`, checks it and runs its `patch.py --update`. Compiled chunks are reused by a hash
+of their C, the headers, the flags, the speed profile and the compiler: retraining the profile (`pgo_player.sh`) or
+changing `snc_cpu.h` makes every player compile everything again.
+
 ```bash
-python tools/make_patcher.py            # -> ../snc_patcher/ShrekSnC_Patcher (from build_online)
+python tools/make_patcher.py            # -> ../snc_patcher/ShrekSnC_Patcher (from build_online + build_online_avx; --no-avx: AVX2 only)
 ```
 
 Since 1.1.0 there is one game build: single player, split screen and online play. The patcher holds DolRecomp, the recompile settings, the runtime as prebuilt objects, the compiler kit cut down to

@@ -370,6 +370,9 @@ static void scan(const char* dir, int depth) {
 
 static bool g_dump;
 static void init_packs(void);
+/* (2026-12-14) the character packs (a character.json), sorted by name: character numbers 12, 13, ... (nmodel_skins) */
+static char g_cpack[32][512];
+static int g_ncpack;
 static u32 g_nm_cap;
 #define NM_RUNTIME 160
 void nmodel_init(void) {
@@ -391,12 +394,18 @@ static void init_packs(void) {
         if (e->d_name[0] == '.') continue;
         char mdir[1024];
         snprintf(mdir, sizeof mdir, "%s/%s/character.json", root, e->d_name);
+        {   FILE* cj = fopen(mdir, "rb");
+            if (cj) { fclose(cj); if (g_ncpack < 32) snprintf(g_cpack[g_ncpack++], sizeof g_cpack[0], "%s/%s", root, e->d_name); } }
         read_pack_look(mdir, g_pack_look);
         snprintf(mdir, sizeof mdir, "%s/%s/models", root, e->d_name);
         scan(mdir, 0);
         memset(g_pack_look, 0, sizeof g_pack_look);
     }
     closedir(d);
+    for (int i = 1; i < g_ncpack; i++)                       /* (name order, as mods.c numbers them) */
+        for (int j = i; j > 0 && strcmp(g_cpack[j - 1], g_cpack[j]) > 0; j--) {
+            char t[512]; memcpy(t, g_cpack[j], 512); memcpy(g_cpack[j], g_cpack[j - 1], 512); memcpy(g_cpack[j - 1], t, 512);
+        }
     if (g_nmodels) fprintf(stderr, "model packs: %u replacement models\n", g_nmodels);
 }
 
@@ -444,6 +453,54 @@ void nmodel_set_outfit(const char* name) {
     if (getenv("SNC_OUTFIT")) return;                     /* (tests: not saved) */
     FILE* f = fopen("outfit.cfg", "w");
     if (f) { fprintf(f, "%s\n", g_outfit); fclose(f); }
+}
+const char* nmodel_outfit_now(void) { outfit_init(); return g_outfit; }
+/* (2026-12-14) the character select's skins (nmodel.h) */
+static const char* type_pack(int type) { int k = type - 12; return k >= 0 && k < g_ncpack ? g_cpack[k] : NULL; }
+int nmodel_skins(int type, const char** out, int max) {
+    const char* p = type_pack(type);
+    if (!p || max < 2) return 0;
+    int n = 1;
+    out[0] = "";
+    for (u32 a = 0; a < g_nmodels && n < max; a++) {
+        if (!g_models[a].outfit[0] || strcmp(g_models[a].pack, p)) continue;
+        bool seen = false;
+        for (int k = 1; k < n; k++) if (!strcmp(out[k], g_models[a].outfit)) seen = true;
+        if (!seen) out[n++] = g_models[a].outfit;
+    }
+    for (int i = 2; i < n; i++)                               /* (in name order, after the pack's own) */
+        for (int j = i; j > 1 && strcmp(out[j - 1], out[j]) > 0; j--) { const char* t = out[j]; out[j] = out[j - 1]; out[j - 1] = t; }
+    return n > 1 ? n : 0;
+}
+const char* nmodel_skin_label(int type, const char* outfit) {
+    if (!outfit || !outfit[0]) return "Original";
+    static struct { int type; char outfit[48]; char label[48]; } seen[16];
+    static int ns;
+    for (int i = 0; i < ns; i++) if (seen[i].type == type && !strcmp(seen[i].outfit, outfit)) return seen[i].label;
+    char lab[48];
+    snprintf(lab, sizeof lab, "%s", outfit);
+    const char* p = type_pack(type);
+    if (p) {
+        char path[700];
+        snprintf(path, sizeof path, "%s/models/outfits/%s/name.txt", p, outfit);
+        FILE* f = fopen(path, "r");
+        if (f) {
+            char b[64] = {0};
+            if (fgets(b, sizeof b, f)) {
+                size_t l = strlen(b);
+                while (l && (b[l - 1] == '\n' || b[l - 1] == '\r' || b[l - 1] == ' ')) b[--l] = 0;
+                const char* s = b;
+                if ((u8)s[0] == 0xEF && (u8)s[1] == 0xBB && (u8)s[2] == 0xBF) s += 3;   /* (a UTF-8 mark: Notepad) */
+                if (*s) snprintf(lab, sizeof lab, "%s", s);
+            }
+            fclose(f);
+        }
+    }
+    if (ns == 16) return outfit;
+    seen[ns].type = type;
+    snprintf(seen[ns].outfit, sizeof seen[ns].outfit, "%s", outfit);
+    snprintf(seen[ns].label, sizeof seen[ns].label, "%s", lab);
+    return seen[ns++].label;
 }
 NModel* nmodel_get(int id) { return id >= 0 && (u32)id < g_nmodels ? &g_models[id] : NULL; }
 /* a model made at run time (hats.c, decode thread): copied into the list - which has room kept for them (made at the

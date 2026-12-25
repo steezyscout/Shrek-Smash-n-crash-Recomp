@@ -469,7 +469,7 @@ static void fairy_frame(void) {
 u32 tool_call_guest(CPUState* c, u32 func, const u32* args, int n) {    /* (behaviours.c call_guest_saved): r3 after */
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     for (int i = 0; i < n; i++) c->gpr[3 + i] = args[i];
     void m_call_guest(CPUState* c, u32 func);
     m_call_guest(c, func);

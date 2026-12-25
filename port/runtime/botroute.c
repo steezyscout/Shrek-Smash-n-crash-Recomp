@@ -433,7 +433,7 @@ static void unstick(CPUState* c, int k, u32 e) {
     fprintf(stderr, "botroute: field %llu racer %08X wedged at (%.0f, %.0f, %.0f) with the gas down: respawned%c", (unsigned long long)vi_fields(), e, p[0], p[1], p[2], 10);
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
-    memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+    memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
     c->gpr[3] = e;
     m_call_guest(c, 0x800465C4u);
     memcpy(c->gpr, gpr, sizeof gpr); memcpy(c->fpr, fpr, sizeof fpr); memcpy(c->ps1, ps1, sizeof ps1);
@@ -625,7 +625,7 @@ bool botroute_search(CPUState* c) {
         const char* lv = ailoop_race_level();
         u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer;
         f64 fpr[32], ps1[32];
-        memcpy(gpr, c->gpr, sizeof gpr); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
+        memcpy(gpr, c->gpr, sizeof gpr); m_own_fpu(c); memcpy(fpr, c->fpr, sizeof fpr); memcpy(ps1, c->ps1, sizeof ps1);
         sp_apply2(k, lv, 1);
         g_in_fast = 1;
         for (int i = 0; i < fast; i++) {

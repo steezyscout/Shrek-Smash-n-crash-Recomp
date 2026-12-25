@@ -26,6 +26,8 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "snc_fma.h"
+
 void m_call_guest(CPUState* c, u32 func);
 void snc_gx_gather8(CPUState* c, u32 v);
 void snc_gx_gather32(CPUState* c, u32 v);
@@ -50,7 +52,7 @@ static inline void S8(u32 a, u32 v) { P(a)[0] = (u8)v; }
 static inline float LF(u32 a) { u32 v = L32(a); float f; memcpy(&f, &v, 4); return f; }
 static inline void SF(u32 a, float f) { u32 v; memcpy(&v, &f, 4); S32(a, v); }
 static inline float K(s32 off) { return LF(R13 + (u32)off); }
-static inline float sfma(float a, float c, float b) { return (float)fma((double)a, (double)c, (double)b); }
+static inline float sfma(float a, float c, float b) { return (float)snc_fma64((double)a, (double)c, (double)b); }
 
 /* RwV3dTransformVector / Point (0x800E46B4 / 0x800E4608): paired-single sums in the guest's order */
 static void xform(float* o, u32 v, u32 m, bool point) {
