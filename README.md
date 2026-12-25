@@ -1,7 +1,5 @@
 # Shrek Smash n' Crash Racing – PC Recomp
 
-Development is currently on pause
-
 An **unofficial** Windows PC port of the GameCube game *Shrek Smash n' Crash Racing* (PAL, game id `G4IP52`),
 made by static recompilation. The game's PowerPC code is translated to C on **your own PC** from **your own disc
 image**, then compiled together with this project's runtime (graphics, sound, input, online play).
