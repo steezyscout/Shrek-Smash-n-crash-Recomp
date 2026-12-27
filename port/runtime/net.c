@@ -929,11 +929,12 @@ static void kart_pull(u32 k, const float* s, float age) {
 #define ENT_RECV_FN 0x80165438u
 #define ENT_BUF 0x83FE0000u                    /* guest scratch for a received message (registry RAM, 64 KB) */
 #define ENT_MAGIC 0x45434E53u                  /* "SNCE" */
-#define ENT_RING 8192                          /* (a level's spawns come in one burst in host / client mode) */
+#define ENT_RING 32768                         /* (a level's spawns come in one burst in host / client mode; a full ring stops the stream for good) */
 typedef struct { u32 seq; u16 len; u8* p; } EntMsg;
 static int g_ent_on = -1;
 static bool g_ent_nodeliver;
-static bool g_ent;
+static bool g_ent, g_ent_fresh = true;          /* fresh: a new session - the stream starts from message 0 (free_begin) */
+static u32 g_ent_most;                         /* (the log) the most messages waiting for an answer */
 static EntMsg g_eout[ENT_RING];                /* sent, not yet acked by everyone: seq -> message */
 static u32 g_eout_next, g_eout_acked[NPMAX];   /* my next seq; per peer: everything below acked */
 static u64 g_esent[NPMAX][ENT_RING];            /* per peer: when each message last went out (0: not yet) */
@@ -983,11 +984,17 @@ void snc_entnet_send(CPUState* c) {
 static void ent_begin(void) {
     if (g_ent_on < 0) { const char* e = getenv("SNC_ENTNET"); g_ent_on = !(e && *e == '0'); }
     if (!g_ent_on) return;
+    /* THE SAME SESSION AGAIN (user 2026-12-26: "the race will get stuck on the loading screen forever"): the game's mode
+       left 5 / 6 and came back. The stream goes on where it was: started over from message 0 on one side only, the other
+       side took the new messages for old ones and nothing more ever arrived. */
+    if (g_ent_fresh) {
+    g_ent_fresh = false; g_ent_most = 0;
     for (int i = 0; i < ENT_RING; i++) { free(g_eout[i].p); g_eout[i].p = NULL; }
     for (int q = 0; q < NPMAX; q++) for (int i = 0; i < EIN; i++) { free(g_ein[q][i].p); g_ein[q][i].p = NULL; }
     g_eout_next = 0;
     memset(g_eout_acked, 0, sizeof g_eout_acked); memset(g_esent, 0, sizeof g_esent);
     memset(g_ein_next, 0, sizeof g_ein_next);
+    } else fprintf(stderr, "net: the replication goes on (from message %u)%c", g_eout_next, 10);
     g_ent = true;
     const char* md = getenv("SNC_ENTNET_MODE");              /* tests: noflag (clients stay servers), nodeliver */
     g_ent_nodeliver = md && !strcmp(md, "nodeliver");
@@ -1000,6 +1007,7 @@ static void ent_end(void) {
     if (!g_ent) return;
     g_ent = false;
     w32g(ENT_CB, 0); w32g(ENT_SERVER, 1);
+    fprintf(stderr, "net: entity replication: at most %u messages waiting\n", g_ent_most);
     fprintf(stderr, "net: entity replication: %llu messages out (%llu bytes; %llu bytes sent in all), %llu in (%llu bytes), %llu dropped\n",
             (unsigned long long)st_ent_out, (unsigned long long)st_ent_bytes_out, (unsigned long long)st_ent_wire, (unsigned long long)st_ent_in,
             (unsigned long long)st_ent_bytes_in, (unsigned long long)st_ent_drop);
@@ -1019,6 +1027,11 @@ static void ent_send_all(void) {
         u64 again = (u64)(rtt * 1300.0);                                   /* (us: 1.3 round trips) */
         if (again < 40000) again = 40000;
         u32 s = g_eout_acked[q];
+        if (ent_to(q) && g_eout_next - s > g_ent_most) {
+            g_ent_most = g_eout_next - s;
+            static u32 said; if (g_ent_most < said) said = 0;
+            if (g_ent_most >= said + 2000) { said = g_ent_most; fprintf(stderr, "net: %u messages waiting for player %d's answer%c", g_ent_most, q + 1, 10); }
+        }
         for (int pk = 0; pk < 8; pk++) {
             u8 b[1400];
             u32 hd[5] = {ENT_MAGIC, (u32)g_token, (u32)g_me, g_ein_next[q], 0};     /* magic, token, from, my ack, count */
@@ -1153,6 +1166,7 @@ static u32 g_mgr_gone;                                    /* the players seen le
 void net_mgr_leave(void) { if (g_sess && g_mgr) g_mgr_leave = true; }
 bool net_mgr_present(int q) { return g_sess && g_mgr && q >= 0 && q < g_np && (q == g_me || !g_rs[q].left); }
 double net_mgr_rtt(int q) { return g_sess && q >= 0 && q < NPMAX ? g_rtt[q] : 0; }   /* (ms; netmgr.c) */
+void net_mgr_waiting(int q, u32* out, u32* in) { *out = g_eout_next - g_eout_acked[q]; *in = g_ein_next[q]; }   /* (netmgr.c: the start's watch) */
 int net_mgr_players(void) { int n = 0; for (int q = 0; q < g_np; q++) n += net_mgr_present(q); return n; }
 void net_mgr_send(const u8* b, int n) {
     if (!g_sess || !g_mgr || n <= 0 || n > 200) return;
@@ -1438,6 +1452,7 @@ static void free_receive(void) {
 static void free_begin(u64 t) {
     g_free = true;
     g_free_T = t;
+    g_ent_fresh = true;
     g_free_t0_us = ns_now_us();
     g_free_adj_us = 0;
     memset(g_rs, 0, sizeof g_rs);

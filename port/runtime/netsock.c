@@ -2,6 +2,11 @@
    Test shim SNC_NETSIM=<latency ms>:<jitter ms>:<loss percent> (e.g. 50:10:2): every outgoing packet is dropped
    with that probability, else held back for latency +- jitter and sent when due (so packets can also arrive out of
    order, as on the internet). The shim uses its own random numbers (host side; nothing of the guest).
+   THE PING SIMULATOR (user 2026-12-26: "We need better tools to simulate high ping"): the same from one copy only,
+   both ways, and while playing - the SnC tool's "Online" tab (F1), or SNC_PING=<ping ms>[:<jitter ms>[:<loss %>
+   [:<stall ms>:<every s>]]] at the start. Half of the ping is added to what this copy sends and half to what it gets;
+   a packet each way is lost with that chance; a stall holds everything back that long, every so often, then lets it
+   all through at once (Wi-Fi, a busy line).
 
    STAR (SNC_NETSTAR=1, sessions started from the online lobby, online.c): player 1 is the host and the only one
    whose address is known (and the only one that needs a forwarded port). Every packet goes wrapped (RELAY header:
@@ -28,6 +33,10 @@ typedef struct { uint64_t due; int peer, n; uint8_t d[1400]; } Held;
 #define HELD 4096
 static Held g_held[HELD];
 static int g_nheld;
+typedef struct { int on, ping, jitter, loss, stall, every; } NetSim;   /* (= net_sim in tool.c) */
+static NetSim g_sim;
+static Held g_in[HELD];                        /* received, not yet due (the ping simulator) */
+static int g_nin;
 static uint64_t g_sent, g_dropped, g_recvd, g_relayed;
 static bool g_star, g_known[MAXPEER];
 static int g_self;
@@ -36,6 +45,7 @@ typedef struct { uint32_t magic; uint8_t from, to, pad[2]; } RHead;
 static bool (*g_check)(const void*, int);
 void ns_set_check(bool (*f)(const void*, int)) { g_check = f; }
 
+void online_logf(const char* fmt, ...);
 static uint64_t now_us(void) {
     static LARGE_INTEGER f;
     LARGE_INTEGER c;
@@ -55,6 +65,25 @@ static bool parse(const char* s, struct sockaddr_in* a) {
     a->sin_family = AF_INET;
     a->sin_port = htons((u_short)atoi(c + 1));
     return inet_pton(AF_INET, host, &a->sin_addr) == 1;
+}
+
+void ns_sim_get(int* v) { memcpy(v, &g_sim, sizeof g_sim); }
+void ns_sim_set(const int* v) {
+    if (!memcmp(&g_sim, v, sizeof g_sim)) return;
+    memcpy(&g_sim, v, sizeof g_sim);
+    online_logf("ping simulator: %s, ping +%d ms, jitter %d ms, loss %d%%, stalls %d ms every %d s", g_sim.on ? "on" : "off",
+                g_sim.ping, g_sim.jitter, g_sim.loss, g_sim.stall, g_sim.every);
+}
+/* when a packet that goes out / came in now is let through (0: lost) */
+static uint64_t sim_due(uint64_t t) {
+    if (g_sim.loss && (int)(rnd() % 100) < g_sim.loss) return 0;
+    int j = g_sim.jitter > 1 ? (int)(rnd() % (uint32_t)(g_sim.jitter + 1)) - g_sim.jitter / 2 : 0, d = g_sim.ping / 2 + j;
+    uint64_t due = t + (uint64_t)(d < 0 ? 0 : d) * 1000u;
+    if (g_sim.stall && g_sim.every) {
+        const uint64_t per = (uint64_t)g_sim.every * 1000000u, len = (uint64_t)g_sim.stall * 1000u, at = due % per;
+        if (at < len) due += len - at;
+    }
+    return due ? due : 1;
 }
 
 /* bind to `self` (host:port) and remember the peers (host:port each, index = player) */
@@ -93,6 +122,15 @@ bool ns_open(const char* self, int npeer, const char* const* peers, uint32_t see
         if (c) { g_jit = atoi(c + 1); c = strchr(c + 1, ':'); if (c) g_loss = atoi(c + 1); }
         fprintf(stderr, "net: shim: %d ms latency, +-%d ms jitter, %d%% loss\n", g_lat, g_jit, g_loss);
     }
+    static bool ping_read;
+    e = getenv("SNC_PING");
+    if (e && *e && !ping_read) {
+        int v[6] = {1, 0, 0, 0, 0, 5};
+        sscanf(e, "%d:%d:%d:%d:%d", &v[1], &v[2], &v[3], &v[4], &v[5]);
+        ns_sim_set(v);
+    }
+    ping_read = true;
+    if (g_sim.on) fprintf(stderr, "net: ping simulator: +%d ms, jitter %d ms, loss %d%%, stalls %d ms every %d s\n", g_sim.ping, g_sim.jitter, g_sim.loss, g_sim.stall, g_sim.every);
     g_rng ^= (uint64_t)seed * 0xBF58476D1CE4E5B9ull;
     return true;
 }
@@ -126,11 +164,18 @@ void ns_pump(void) {
 
 static int g_maxsz;                                /* the largest packet sent (online_log.txt) */
 static bool g_first[MAXPEER];                      /* the first packet from each player logged */
-void online_logf(const char* fmt, ...);
 void ns_send(int peer, const void* p, int n) {
     if (n <= 0 || n > 1400) { if (n > 1400) online_logf("session: a %d-byte packet was too big to send", n); return; }
     g_sent++;
     if (n > g_maxsz) g_maxsz = n;
+    if (g_sim.on) {
+        uint64_t due = sim_due(now_us());
+        if (!due || g_nheld >= HELD) { g_dropped++; return; }
+        Held* h = &g_held[g_nheld++];
+        h->due = due; h->peer = peer; h->n = n;
+        memcpy(h->d, p, (size_t)n);
+        return;
+    }
     if (!g_lat && !g_jit && !g_loss) { raw_send(peer, p, n); return; }
     if (g_loss && (int)(rnd() % 100) < g_loss) { g_dropped++; return; }
     if (g_nheld >= HELD) { g_dropped++; return; }
@@ -143,7 +188,30 @@ void ns_send(int peer, const void* p, int n) {
 }
 
 /* one received packet (0: none); *peer = its sender's index, -1 = unknown address */
+static int recv_now(void* buf, int cap, int* peer);
 int ns_recv(void* buf, int cap, int* peer) {
+    if (!g_sim.on && !g_nin) return recv_now(buf, cap, peer);
+    for (;;) {                                     /* (the ping simulator: what came is held back first) */
+        if (g_nin >= HELD) break;
+        Held* h = &g_in[g_nin];
+        int n = recv_now(h->d, (int)sizeof h->d, &h->peer);
+        if (n <= 0) break;
+        h->due = g_sim.on ? sim_due(now_us()) : 1;
+        h->n = n;
+        if (h->due) g_nin++; else g_dropped++;
+    }
+    const uint64_t t = now_us();
+    int b = -1;
+    for (int i = 0; i < g_nin; i++) if (g_in[i].due <= t && (b < 0 || g_in[i].due < g_in[b].due)) b = i;
+    if (b < 0) return 0;
+    const int n = g_in[b].n < cap ? g_in[b].n : cap;
+    memcpy(buf, g_in[b].d, (size_t)n);
+    *peer = g_in[b].peer;
+    g_nin--;
+    memmove(&g_in[b], &g_in[b + 1], (size_t)(g_nin - b) * sizeof(Held));
+    return n;
+}
+static int recv_now(void* buf, int cap, int* peer) {
     ns_pump();
     if (g_s == INVALID_SOCKET) return 0;
     struct sockaddr_in from;
@@ -206,7 +274,7 @@ void ns_close(void) {
     g_maxsz = 0;
     if (g_s != INVALID_SOCKET) closesocket(g_s);
     g_s = INVALID_SOCKET;
-    g_npeer = 0; g_nheld = 0; g_star = false; g_lat = g_jit = g_loss = 0;
+    g_npeer = 0; g_nheld = g_nin = 0; g_star = false; g_lat = g_jit = g_loss = 0;
     g_sent = g_dropped = g_recvd = g_relayed = 0;
     for (int i = 0; i < MAXPEER; i++) g_known[i] = false;
 }

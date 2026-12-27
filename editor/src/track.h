@@ -229,6 +229,9 @@ struct Atmos {
 // (forward = (sin, cos) in x, z); force 1-16 = always that item; respawn -1 never, 0 as usual, N times; launch target
 // a moving object's key (kind "object", trackbuild "motion"): at t seconds it is moved (right, up, forward) and turned
 // (tip forward, turn round, lean; degrees) from where it is placed; between keys the values go straight (or smooth)
+// the start camera (user 2026-12-26: "make your own flying camera that plays at the start of the race before countdown"):
+// where it is, the way it looks (radians, as the view's camera) and the seconds from the point before
+struct IntroKey { float secs = 3, pos[3] = {0, 0, 0}, yaw = 0, pitch = 0; };
 struct MoveKey { float t = 0, move[3] = {0, 0, 0}, turn[3] = {0, 0, 0}; };
 struct Obj {
     std::string type = "item", model; float x = 0, y = 4, z = 0, yaw = 0;
@@ -255,6 +258,7 @@ struct Obj {
     std::string colside;                                  // scenery: its collision's sides ("" auto, front, back, both; trackbuild obj_col_side)
     float roll = 0;                     // turned over about its front-back line, degrees (obj_flippable; "roll", 180: upside down;
                                         // the old "upside_down": true = 180): its box stays centred where it was, bottom on the ground
+    bool visible = true;                // false ("visible": false): not drawn in the race - it still collides and works (user 2026-12-26); see-through in the editor
     float pitch = 0;                    // tipped forward about the level line across it, degrees (obj_flippable; "pitch"; 2026-12-05,
                                         // user: "rotate objects in any direction like in blender"): its turn is its facing (yaw),
                                         // turned over (roll) about its front-back line, then tipped (pitch) about the level line
@@ -364,7 +368,12 @@ inline bool fixed_creature(const Obj& o) { return o.type == "creature" && (o.kin
 //  have visual zyx rotation spheres. Same for kickers, ramps etc."; a tipped piece is rigid: its own shape at its height)
 inline bool obj_flippable(const Obj& o) { return o.type == "scenery" || o.type == "model" || o.type == "sign" || o.type == "shape" ||
                                                  (o.type == "piece" && o.kind != "loop" && (!o.pstyle.empty() || o.kind == "shack" || o.kind == "house")) ||
-                                                 o.type == "breakable" || o.type == "house" || o.type == "boost" || o.type == "launch" || o.type == "effect"; }
+                                                 o.type == "breakable" || o.type == "house" || o.type == "boost" || o.type == "launch" || o.type == "effect" ||
+                                                 o.type == "mover"; }   // (a moving object: user 2026-12-26, "can't be rotated without key framing"; the
+                                                                         //  game's own - gate, trapdoor, drawbridge: 2026-12-27, "you can't rotate the opening and closing bridge upside down")
+// can be made invisible in the race ("visible": false; pads: "hidden")
+inline bool obj_hidable(const Obj& o) { for (const char* t : {"scenery", "model", "sign", "shape", "piece", "house", "plant", "breakable", "mover", "lever", "boost", "launch"}) if (o.type == t) return true; return false; }
+inline bool obj_shown(const Obj& o) { return o.type == "boost" || o.type == "launch" ? !o.pad_hidden : o.visible; }
 inline bool obj_sizable(const Obj& o) {   // (and the giant frog: user 2026-12-09, "frog can't be scaled"; trackbuild: its
     return o.type == "item" || o.type == "potion" || o.type == "row" || o.type == "breakable" ||   //  transform, 20 x its size)
            o.type == "knight" || (o.type == "creature" && (!fixed_creature(o) || o.kind == "frog"));
@@ -380,6 +389,25 @@ static const MoverKind MOVER_KINDS[MOVER_N] = {
     {"trapdoor", "Trapdoor", 15.9f, 0.8f, 19.3f, 0, "Swamp's trapdoor: its leaves swing down when a lever opens it.", 0.5f, 90},
     {"bridge", "Drawbridge", 32.0f, 2.0f, 64.0f, 0, "Suburbs' drawbridge: raised it is a jump; a lever lowers it.", 6.0f, 30},
     {"object", "Moving object", 13.8f, 15.4f, 0.8f, 0, "Any game model or your own model, moving the way you set: spinning, sliding, swinging...", 4.0f, 0}};
+// the start camera's flight (as trackbuild.intro_pose): its length, and where it is at t seconds (x, y, z, yaw, pitch)
+inline float intro_secs(const std::vector<IntroKey>& K) { float t = 0; for (size_t i = 1; i < K.size(); i++) t += std::max(0.1f, K[i].secs); return K.size() == 1 ? 3.0f : t; }
+inline void intro_pose(const std::vector<IntroKey>& K, bool smooth, float t, float out[5]) {
+    const int n = (int)K.size(); if (!n) return;
+    std::vector<std::array<float, 5>> v(n); std::vector<float> T(n, 0.0f);
+    for (int i = 0; i < n; i++) {
+        float y = K[i].yaw;
+        if (i) { const float p = v[i - 1][3]; y = p + remainderf(y - p, 6.2831853f); T[i] = T[i - 1] + std::max(0.1f, K[i].secs); }
+        v[i] = {K[i].pos[0], K[i].pos[1], K[i].pos[2], y, K[i].pitch};
+    }
+    int i = 0; while (i + 2 < n && T[i + 1] <= t) i++;
+    if (n < 2 || t <= 0) { for (int c = 0; c < 5; c++) out[c] = v[0][c]; return; }
+    if (t >= T[n - 1]) { for (int c = 0; c < 5; c++) out[c] = v[n - 1][c]; return; }
+    const float h = T[i + 1] - T[i], u = (t - T[i]) / h, u2 = u * u, u3 = u2 * u;
+    auto tan = [&](int j, int c) { return j <= 0 || j >= n - 1 ? 0.0f : (v[j + 1][c] - v[j - 1][c]) / (T[j + 1] - T[j - 1]); };
+    for (int c = 0; c < 5; c++)
+        out[c] = !smooth ? v[i][c] + (v[i + 1][c] - v[i][c]) * u
+                         : (2 * u3 - 3 * u2 + 1) * v[i][c] + (u3 - 2 * u2 + u) * h * tan(i, c) + (3 * u2 - 2 * u3) * v[i + 1][c] + (u3 - u2) * h * tan(i + 1, c);
+}
 // a moving object's movement at t seconds (its keys, straight or smooth between them; before the first / after the last: theirs)
 inline float mo_total(const Obj& o) { return o.mo_keys.empty() ? 0.0f : std::max(0.1f, o.mo_keys.back().t); }
 inline void mo_pose(const Obj& o, float t, float mv[3], float tn[3]) {
@@ -417,10 +445,30 @@ inline void mv_turn_point(const float turn[3], const float mv[3], const float in
 // (the gate: the model's x is mirrored, turns scaled along the way: q = turn_quat(tip, -turn, -lean), v' = v * rows(q)
 // + move; the trapdoor: leaf 0 (z < 0) hinged at its back edge, leaf 1 at its front edge, swinging down by mv_swing /
 // mv_swing2; the bridge: its leaves hinged at z -32 / +32, raised mv_swing when shut, flat when open)
-inline void mover_point(const Obj& o, int part, float f, const float in[3], float out[3]) {
+// A gate, trapdoor or drawbridge tipped / turned over (its Rotation; user 2026-12-27): the whole of it - its movement too -
+// turned about its middle over its spot (mover_pivot: the gate's half height, the middle of a floor's thickness; a model
+// of its own: half its height, mo_h) - as trackbuild.mover_place turns its entity.
+inline float mover_pivot(const Obj& o) {
+    const bool own = !o.file.empty();
+    if (o.kind == "floodgate") return own ? o.mo_h / 2 : 7.7f;
+    return (own ? -o.mo_h / 2 : o.kind == "bridge" ? -1.0f : 0.4f) * (o.kind == "bridge" ? o.mv_size : 1.0f);
+}
+inline void mover_stand(const Obj& o, float v[3]) {
+    if (o.kind == "object" || (o.roll == 0 && o.pitch == 0)) return;
+    const float no[3] = {0, 0, 0}, piv[3] = {0, mover_pivot(o), 0}, tr[3] = {0, 0, o.roll}, tp[3] = {o.pitch, 0, 0}; float a[3];
+    mv_turn_point(tr, no, v, piv, a); mv_turn_point(tp, no, a, piv, v);
+}
+inline void mover_pose(const Obj& o, int part, float f, const float in[3], float out[3]);
+inline void mover_point(const Obj& o, int part, float f, const float in[3], float out[3]) { mover_pose(o, part, f, in, out); mover_stand(o, out); }
+inline void mover_pose(const Obj& o, int part, float f, const float in[3], float out[3]) {
     if (o.kind == "object") {                            // (a moving object: f of its keys' time, turned about its middle)
         float mv[3], tn[3]; mo_pose(o, f * mo_total(o), mv, tn);
         const float piv[3] = {0, o.mo_h / 2, 0};
+        if (o.roll != 0 || o.pitch != 0) {               // (how it stands, its Rotation: turned over, then tipped - as roll_model -
+            const float no[3] = {0, 0, 0}, tr[3] = {0, 0, o.roll}, tp[3] = {o.pitch, 0, 0}; float a[3], b[3];   //  its keys turn it from there)
+            mv_turn_point(tr, no, in, piv, a); mv_turn_point(tp, no, a, piv, b); mv_turn_point(tn, mv, b, piv, out);
+            return;
+        }
         mv_turn_point(tn, mv, in, piv, out);
         return;
     }
@@ -940,6 +988,8 @@ struct Track {
                                          // descriptor's m_fpAiCatchupMultiplier / m_fpAiReverseCatchupMultiplier; stock 1, Swamp 0.25)
     bool spawn_on = false, spawn_test = false;   // the Test's start flag (project "editor_spawn" [x, y, z, yaw]); spawn_test: only
     float spawn[4] = {0, 0, 0, 0};       // in the Test's own project file, as "test_spawn" (trackbuild.test_spawn moves the grid there)
+    int intro_mode = 0; bool intro_smooth = true, test_intro = false;   // the start camera: 0 automatic, 1 own (intro), 2 none; test_intro: a Test shows it
+    std::vector<IntroKey> intro;
     bool cam_on = false;                 // the editor's camera when it was saved (project "editor_camera" [x, y, z, yaw, pitch, map
     float cam[7] = {0, 0, 0, 0, 0, 0, 900};   // view 0/1, map height]; user 2026-12-09 "Save camera position when saving the track")
     std::string sky, music;              // a stock race level whose sky; the music stream (trackbuild MUSIC_STREAMS); "" = Suburbs'
@@ -1358,6 +1408,15 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
     if (t.ai_catchup != 1 || t.ai_reverse != 1) {
         char ab[120]; snprintf(ab, sizeof ab, ",\n \"ai_catchup\": %.2f, \"ai_reverse_catchup\": %.2f", t.ai_catchup, t.ai_reverse); s += ab;
     }
+    if (t.intro_mode || !t.intro.empty()) {
+        s += std::string(",\n \"intro\": {\"mode\": \"") + (t.intro_mode == 1 ? "own" : t.intro_mode == 2 ? "none" : "auto") + "\", \"smooth\": " + (t.intro_smooth ? "true" : "false") + ", \"keys\": [";
+        for (size_t k = 0; k < t.intro.size(); k++) {
+            const IntroKey& q = t.intro[k]; char ib[200];
+            snprintf(ib, sizeof ib, "%s{\"secs\": %.2f, \"at\": [%.2f, %.2f, %.2f], \"yaw\": %.2f, \"pitch\": %.2f}", k ? ", " : "", q.secs, q.pos[0], q.pos[1], q.pos[2], q.yaw * 57.29578f, q.pitch * 57.29578f); s += ib;
+        }
+        s += "]}";
+    }
+    if (t.test_intro) s += ",\n \"test_intro\": true";
     if (t.cam_on && with_ground) {
         char cb[200]; snprintf(cb, sizeof cb, ",\n \"editor_camera\": [%.2f, %.2f, %.2f, %.4f, %.4f, %d, %.0f]", t.cam[0], t.cam[1], t.cam[2], t.cam[3], t.cam[4], t.cam[5] != 0 ? 1 : 0, t.cam[6]); s += cb;
     }
@@ -1528,6 +1587,7 @@ static inline std::string track_to_json(const Track& t, bool with_ground = true)
             if (o.type == "plant") { snprintf(c, sizeof c, ", \"atomic\": %d, \"scale\": %.3f", o.atomic, o.scale); s += c;
                                      if (!o.level.empty() && o.level != "r04_suburbs") s += ", \"level\": " + json_quote(o.level); }
             if (o.autop) s += ", \"auto\": true";
+            if (!o.visible && obj_hidable(o)) s += ", \"visible\": false";
             if (!o.layer.empty()) s += ", \"layer\": " + json_quote(o.layer);
             if (o.link > 0) s += ", \"link\": " + std::to_string(o.link);
             if (!o.retex.empty()) {
@@ -1772,6 +1832,15 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
     n.ai_catchup = std::clamp((float)j.num("ai_catchup", 1), 0.0f, 3.0f); n.ai_reverse = std::clamp((float)j.num("ai_reverse_catchup", 1), 0.0f, 3.0f);
     if (const Json* ly = j.get("layers"); ly && ly->kind == Json::Arr)
         for (const Json& L : ly->a) if (L.kind == Json::Obj) { Layer l; l.name = L.str("name", "Layer"); l.hidden = L.boolean("hidden", false); l.locked = L.boolean("locked", false); n.layers.push_back(l); }
+    if (const Json* it = j.get("intro"); it && it->kind == Json::Obj) {
+        const std::string m = it->str("mode", "auto"); n.intro_mode = m == "own" ? 1 : m == "none" ? 2 : 0; n.intro_smooth = it->boolean("smooth", true);
+        if (const Json* ks = it->get("keys"); ks && ks->kind == Json::Arr)
+            for (const Json& e : ks->a) if (const Json* at = e.get("at"); at && at->kind == Json::Arr && at->a.size() >= 3) {
+                IntroKey q; for (int k = 0; k < 3; k++) q.pos[k] = (float)at->a[k].n;
+                q.secs = std::clamp((float)e.num("secs", 3), 0.1f, 60.0f); q.yaw = (float)e.num("yaw", 0) / 57.29578f; q.pitch = (float)e.num("pitch", 0) / 57.29578f;
+                n.intro.push_back(q);
+            }
+    }
     if (const Json* cm = j.get("editor_camera"); cm && cm->kind == Json::Arr && cm->a.size() >= 5) {
         n.cam_on = true; for (int k = 0; k < 7 && k < (int)cm->a.size(); k++) n.cam[k] = (float)cm->a[k].n;
     }
@@ -1803,7 +1872,7 @@ static inline bool track_from_json(const std::string& text, Track& t, std::strin
             q.force = (int)o.num("force", 0); q.respawn = (int)o.num("respawn", 0); q.count = (int)o.num("count", 3);
             q.spacing = (float)o.num("spacing", 10); q.size = (float)o.num("size", 10);
             q.odds = (int)o.num("odds", -1);
-            q.pad_hidden = o.boolean("hidden", false); q.pad_anydir = o.boolean("any_direction", false);
+            q.visible = o.boolean("visible", true); q.pad_hidden = o.boolean("hidden", false); q.pad_anydir = o.boolean("any_direction", false);
             q.cw = std::clamp((float)o.num("width", 60), 4.0f, 1000.0f);
             q.ch = o.get("height") ? std::clamp((float)o.num("height", 30), 4.0f, 400.0f) : 0.0f;
             if (q.type == "finish" && !o.get("height")) q.cw = FINISH_W;   // (made before it had a size: the game's, as it was)

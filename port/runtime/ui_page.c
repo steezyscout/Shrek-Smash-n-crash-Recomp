@@ -172,19 +172,20 @@ void uid_keep(void); int uid_kept(void); void uid_restore_rect(int x, int y, int
 const unsigned char* uid_end_rect(int x, int y, int w, int h);
 void gfx_ui_overlay_rect(const u8* bgra, int w, int h, int x, int y, int rw, int rh);
 static void (*g_mov)(int k, float cy, bool sel);
-static int g_mov_rows;
+static int g_mov_rows, g_mov_first;
 static float g_mov_x0, g_mov_x1, g_mov_dy0, g_mov_dy1;
-static struct { void (*fn)(int, float, bool); int rows, sel; float x0, x1, dy0, dy1, y0, step; } g_kept;
+static struct { void (*fn)(int, float, bool); int rows, sel, first; float x0, x1, dy0, dy1, y0, step; } g_kept;
 void page_moving(void (*fn)(int k, float cy, bool sel), int rows, float x0, float x1, float dy0, float dy1) {
-    g_mov = fn; g_mov_rows = rows; g_mov_x0 = x0; g_mov_x1 = x1; g_mov_dy0 = dy0; g_mov_dy1 = dy1;
+    g_mov = fn; g_mov_first = 0; g_mov_rows = rows; g_mov_x0 = x0; g_mov_x1 = x1; g_mov_dy0 = dy0; g_mov_dy1 = dy1;
 }
+void page_moving_from(int first) { g_mov_first = first; }         /* (after page_moving: rows first .. rows - 1) */
 bool page_redraw_moving(void) {
     if (!g_kept.fn || !uid_kept()) return false;
     const int W = 640 * S, H = 480 * S;
     int x = (int)(g_kept.x0 * S), w = (int)((g_kept.x1 - g_kept.x0) * S);
-    int y = (int)((g_kept.y0 + g_kept.dy0) * S), y1 = (int)((g_kept.y0 + g_kept.step * (g_kept.rows - 1) + g_kept.dy1) * S);
+    int y = (int)((g_kept.y0 + g_kept.step * g_kept.first + g_kept.dy0) * S), y1 = (int)((g_kept.y0 + g_kept.step * (g_kept.rows - 1) + g_kept.dy1) * S);
     uid_restore_rect(x, y, w, y1 - y);
-    for (int k = 0; k < g_kept.rows; k++) g_kept.fn(k, g_kept.y0 + g_kept.step * k, k == g_kept.sel);
+    for (int k = g_kept.first; k < g_kept.rows; k++) g_kept.fn(k, g_kept.y0 + g_kept.step * k, k == g_kept.sel);
     gfx_ui_overlay_rect(uid_end_rect(x, y, w, y1 - y), W, H, x, y, w, y1 - y);
     return true;
 }
@@ -234,9 +235,9 @@ void page_draw(const char* const* rows, const bool* arrows, int n, int sel, floa
     }
     if (mov) {
         uid_keep();
-        g_kept.fn = mov; g_kept.rows = g_mov_rows < n ? g_mov_rows : n; g_kept.sel = sel;
+        g_kept.fn = mov; g_kept.first = g_mov_first; g_kept.rows = g_mov_rows < n ? g_mov_rows : n; g_kept.sel = sel;
         g_kept.x0 = g_mov_x0; g_kept.x1 = g_mov_x1; g_kept.dy0 = g_mov_dy0; g_kept.dy1 = g_mov_dy1; g_kept.y0 = y0; g_kept.step = step;
-        for (int k = 0; k < g_kept.rows; k++) mov(k, y0 + step * k, k == sel);
+        for (int k = g_kept.first; k < g_kept.rows; k++) mov(k, y0 + step * k, k == sel);
     }
     gfx_ui_overlay(uid_end(), W, H, true);
 }

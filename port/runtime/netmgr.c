@@ -422,7 +422,10 @@ bool netmgr_receive(int q, const u8* b, int n, u32* fn, u32* r3, u32* r4, u32* r
         if (host) { extern void netmgr_pickup_from(int q, u32 box, u32 item); netmgr_pickup_from(q, w[0], w[1]); }
         break;
     case 0x2B:       /* M_FIRE: player q's item press / release on its own PC, with its item as it was there */
-        if (host) { extern void netmgr_fire_from(int q, u32 w0, u32 w1); netmgr_fire_from(q, w[0], w[1]); }
+        if (host) { extern void netmgr_fire_from(int q, u32 w0, u32 w1, u32 n, u32 dly); netmgr_fire_from(q, w[0], w[1], w[2], w[3]); }
+        break;
+    case 0x2F:       /* M_THROW: the host's object of a player's numbered throw (player, number, its id or 0, throw time) */
+        if (!host) { extern void netmgr_throw_answer(u32 q, u32 n, u32 id, u32 learnt); netmgr_throw_answer(w[0], w[1], w[2], w[3]); }
         break;
     case 0x27:       /* M_BREAK: player q broke a breakable on its own PC (entity id) */
         if (host) { extern void netmgr_break_from(int q, u32 id); netmgr_break_from(q, w[0]); }
@@ -697,7 +700,6 @@ bool netmgr_pickup_hook(CPUState* c, u32 a);
 int net_ent_from(void);
 static u32 g_spd_r; static u64 g_spd_f;                 /* (SNC_ITEMLOG tests) speeds after a fire press */
 static float kart_speed(u32 racer);
-static u64 g_fire_f;                               /* this PC's last fire press (a player's PC) */
 static u32 g_my_item;                              /* this PC's own item (a player's PC: item_tick) */
 static u64 g_my_take_f;                            /* ... and when its own take gave it */
 bool netmgr_entity_hook(CPUState* c, u32 a) {
@@ -721,8 +723,9 @@ bool netmgr_entity_hook(CPUState* c, u32 a) {
         return false;
     }
     if (a == 0x80034CEC || a == 0x80034E80 || a == 0x800AFBF0) { extern bool netmgr_mine_hook2(CPUState*, u32); return netmgr_mine_hook2(c, a); }
+    if (a == 0x8004B64C || a == 0x8004B9D4) { extern bool netmgr_act_hook(CPUState*, u32); return netmgr_act_hook(c, a); }
     if (a == 0x8004B2F0 || a == 0x80052A58 || a == 0x80052B20 || a == 0x80052C50 || a == 0x80052D08) { extern bool netmgr_throw_hook(CPUState*, u32); return netmgr_throw_hook(c, a); }
-    if (a == 0x80053008 && mode() == 6 && active() && (u32)c->gpr[3] == racer_of_player(my_number())) g_fire_f = vi_fields();   /* (its own use: item_tick) */
+    if ((a == 0x80053008 || a == 0x80055170) && mode() == 6 && active() && (u32)c->gpr[3] == racer_of_player(my_number())) { extern void netmgr_own_fire(u32 r, bool press); netmgr_own_fire((u32)c->gpr[3], a == 0x80053008); }
     if (a == 0x80053008 || a == 0x80055170) {         /* (SNC_ITEMLOG tests) a racer's fire press / release */
         static int on = -1; if (on < 0) on = getenv("SNC_ITEMLOG") != NULL;
         u32 r = (u32)c->gpr[3];
@@ -956,7 +959,54 @@ static void quit_check(void) {
     seen = 0; racing = over = false;
 }
 static void pickup_pending_tick(void);
+/* THE START WAITS TOO LONG (user 2026-12-26: "the race will get stuck on the loading screen forever", seen on real
+   connections only): after 15 s at one checkpoint, and every 5 s then, its signals go out again (the host's go, a
+   player's ready: a second one changes nothing) and the log says who waits for what. */
+static void start_watch(void) {
+    extern void net_mgr_waiting(int q, u32* out, u32* in); extern double net_mgr_rtt(int q);
+    static u64 since, next; static int at = -1; static u32 lv;
+    bool host = mode() == 5; int i = -1; u32 l = active() ? level() : 0;
+    if (l) for (int k = 0; k < NCHK; k++) {
+        const u32 r = r32(T_READY + 4u * k), all = r32(CONN_MASK);
+        if (host ? r && (r & all) != all : r32(T_SENT + 4u * k) != 0) i = k;
+    }
+    u64 now = SDL_GetTicks();
+    if (i < 0 || i != at || l != lv) { at = i; lv = l; since = now; next = now + 15000; return; }
+    if (now < next) return;
+    next = now + 5000;
+    send(host ? M_GO : M_READY, (u8)i, NULL, 0);
+    for (int q = 0; q < 8; q++) if (q != net_mgr_me() && net_mgr_present(q) && (host || q == 0)) {
+        u32 out, in; net_mgr_waiting(q, &out, &in);
+        fprintf(stderr, "netmgr: START STILL WAITING after %d s: %s, checkpoint %d, ready %X of %X, go %X, sent %X; player %d: %u messages of ours unanswered, %u of theirs taken, ping %.0f ms%c",
+                (int)((now - since) / 1000), host ? "host" : "player", i, r32(T_READY + 4u * i), r32(CONN_MASK), r32(T_GO + 4u * i), r32(T_SENT + 4u * i), q + 1, out, in, net_mgr_rtt(q), 10);
+    }
+}
+/* (tests, SNC_MELEELOG) the players' racers: the action asked for (+0xAC4), the one to play (+0xAC8), what plays (+0x3C4
+   its entry, +0x3CC the animation, +0x3D0 its time) when any but the time changes */
+static void melee_log(void) {
+    static int on = -1; if (on < 0) on = getenv("SNC_MELEELOG") != NULL;
+    if (!on || !active() || !level()) return;
+    static u32 was[2][4]; static float t0[2];
+    for (int q = 1; q <= 2; q++) {
+        u32 r = racer_of_player(q); if (!r) continue;
+        u32 v[4] = {r32(r + 0xAC4), r32(r + 0xAC8), r32(r + 0x3C4), r32(r + 0x3CC)}; float t = rfl(r + 0x3D0);
+        if (memcmp(v, was[q - 1], sizeof v) || t < t0[q - 1])
+            fprintf(stderr, "melee: field %llu: player %d action %d play %d entry %08X anim %08X time %.3f%c", (unsigned long long)vi_fields(), q, (int)v[0], (int)v[1], v[2], v[3], t, 10);
+        memcpy(was[q - 1], v, sizeof v); t0[q - 1] = t;
+    }
+}
+/* the host's players' spin-outs as this PC shows them, for the late hurt lines (smooth.c smooth_late_sound) */
+static void spin_seen_tick(void) {
+    extern void smooth_spin_seen(u32, float); extern u32 vi_get_hz(void);
+    static u64 last; const u64 f = vi_fields(); const float dt = (float)(f - last) / (float)vi_get_hz();
+    last = f;
+    if (mode() != 6 || !active() || !level()) return;
+    u32 n = r32(0x802B05D0u + 0x70);                      /* every racer (the class's list, linked at +0x2C) */
+    for (int k = 0; k < 8 && n >= 0x80000000u + 0x2C && n < SNC_GRAM_END - 0x400u; k++, n = r32(n)) smooth_spin_seen(n - 0x2C, dt);
+}
 void netmgr_tick(void) {
+    melee_log(); spin_seen_tick();
+    start_watch();
     results_press(); quit_check(); cs_tick(); pickup_tick(); pickup_pending_tick(); boost_tick(); spin_tick(); break_tick(); enemy_send_tick(); item_tick(); throw_tick(); mine_tick(); enemy_smooth_tick(); rate_tick(); if (lg()) netmgr_level_log(); finish_rest(); if (getenv("SNC_NETMGR_FORCEMENUS")) client_leave(); }
 /* (also vi.c, every field, SNC_LEVELLOG=1: outside online sessions) */
 void netmgr_level_log(void) {
@@ -1027,7 +1077,7 @@ void netmgr_level_log(void) {
    straight on to 0x80044050(box, item)), so every PC sees the box go and the host's copy holds the same item; and it
    skips its own takes for a remote player's racer (0x800439C8 hook). (The level's entities are at the same addresses
    on every PC.) */
-enum { M_PICKUP = 0x26, M_FIRE = 0x2B };
+enum { M_PICKUP = 0x26, M_FIRE = 0x2B, M_THROW = 0x2F };
 #define PICKUP_CLASS 0x802B0120u
 #define BOX_R 4.5f                              /* (the host's takes: 2.2 - 4.1 units from the kart) */
 bool net_mgr_local_call_here(u32 fn, u32 a3, u32 a4, u32 a5);
@@ -1592,6 +1642,9 @@ bool netmgr_echo_skip(u32 id, u8 ev) {
 }
 u32 netmgr_own_racer(void) { return mode() == 6 && active() && level() ? racer_of_player(my_number()) : 0; }
 bool netmgr_netevent_hook(CPUState* c) {
+    if (c->gpr[4] == 38 && mode() == 6 && active() && net_ent_from() == my_number() && (u32)c->gpr[3] == racer_of_player(my_number())) {
+        extern void netmgr_own_used(u32 r); netmgr_own_used((u32)c->gpr[3]);   /* (the game took this PC's fire press) */
+    }
     if (mode() == 6 && active() && c->gpr[4] != 31 && net_ent_from() == my_number()) {
         u32 me = racer_of_player(my_number()), e = (u32)c->gpr[3];
         if (me && (e == me || e == r32(me + 0xABC))) {
@@ -1818,9 +1871,12 @@ static void enemy_smooth_tick(void) {
         for (int c = 0; c < 3; c++) { float v = a->p[c] + (b->p[c] - a->p[c]) * w; u32 u; memcpy(&u, &v, 4); w32(body + 0x90 + 4u * (u32)c, u); }
     }
 }
+/* the level is set up here (its states from 6 on: waiting for the others, then the race) */
+static bool level_set_up(void) { u32 lv = level(); return lv && (r32(lv + 272) - LEVEL_STATES) / 12u >= 6; }
 void netmgr_enemy_from(const u8* b, int n) {
     int t = b[1];
     if (t >= NENEMY || n < 2 + 4 * (1 + 16 + ENEMIES[t].n + 1) || mode() != 6 || !active()) return;
+    if (!level_set_up()) return;                     /* (this PC still loads: its enemies are not finished) */
     u32 w[1 + 16 + 12 + 1]; memcpy(w, b + 2, 4u * (u32)(1 + 16 + ENEMIES[t].n + 1));
     u32 hf = w[1 + 16 + ENEMIES[t].n];
     u32 head = ENEMIES[t].cls + 112, nn = r32(head);
@@ -1852,20 +1908,13 @@ bool netmgr_sendevent_hook(CPUState* c) {
                                        (unsigned long long)vi_fields(), who, (u32)c->gpr[4], (u32)c->gpr[6], (u32)c->lr, 10);
     if (on && mode() == 6 && e == r32(me + 0xB28) && c->gpr[4] == 2) { u32 it = r32(me + 0xAF4); if (it >= 1 && it <= 16) { g_spd_r = me; g_spd_f = vi_fields(); } }   /* (tests: speeds after using an item) */
     /* THE FIRE IS THE PLAYER'S OWN (user 2026-11-28: "Rework the system on how item slots work"): its press /
-       release runs here (the local handler, no server context) and the host is sent M_FIRE - the event and this
-       PC's item as it was at the press (type, uses left, the slot's flags and time left) - instead of the game's
-       event: the host gives its copy of this racer exactly that item and runs the same press, so what it throws is
-       what this PC threw, once; a press with no item here throws nothing there (spamming the button while taking a
-       box threw an item twice and one vanished) */
+       release runs here (the local handler, no server context), not the game's own event to the host. Only what the
+       game then takes here is told to the host (M_FIRE, netmgr_own_fire / netmgr_own_used below): with a press sent
+       at once, one that was refused on one PC only (a racer spinning, busy in another animation) threw twice */
     if (mode() == 6 && e == r32(me + 0xB28) && (c->gpr[4] == 2 || c->gpr[4] == 4) && c->gpr[6] == 0) {
-        u32 it = r32(me + 0xAF4), uses = r32(me + 0x190), sb = r32(me + 0x1BC), sl = sb + 0x28, fl = 0, left = 0;
-        if (sb) { fl = (r32(sl + 4) ? 1u : 0u) | (r32(sl + 8) ? 2u : 0u) | (r32(sl + 0xC) ? 4u : 0u); left = r32(sl + 0x14); }
-        if (!(it >= 1 && it <= 16)) it = 0;
-        u32 w[2] = {(u32)c->gpr[4] | it << 8 | (uses & 0xFF) << 16 | fl << 24, left};
-        send(M_FIRE, 0, w, 2);
-        net_mgr_local_call_here(0x8015DD2Cu, e, (u32)c->gpr[4], 0);
-        if (on) fprintf(stderr, "itemlog: client field %llu: own fire %s with item %u (uses %u, flags %X) - the host is told%c", (unsigned long long)vi_fields(),
-                        c->gpr[4] == 2 ? "press" : "release", it, uses, fl, 10);
+        bool ok = net_mgr_local_call_here(0x8015DD2Cu, e, (u32)c->gpr[4], 0);
+        if (on || !ok) fprintf(stderr, "itemlog: client field %llu: own fire %s with item %u%s%c", (unsigned long long)vi_fields(),
+                        c->gpr[4] == 2 ? "press" : "release", r32(me + 0xAF4), ok ? "" : ": the calls are full, not run", 10);
         return ret(c, 0);                                           /* (the game's own send of it: not) */
     }
     /* THE ATTACK IS SEEN AND HEARD HERE TOO (user 2026-11-29: "The client currently can't hear it's own attack"): its
@@ -1889,16 +1938,18 @@ bool netmgr_sendevent_hook(CPUState* c) {
    0x801638B4 = after its id and send check; so is any other spawn this PC makes itself in a race, e.g. the gnome's
    particle emitters - only the level's own spawns, in its first ~4 s, keep the host's ids): an id from the local pool, never sent (before: sent, and the host
    adopted it under this PC's id - next to its own ids, a collision waiting - and kept a second object). When the
-   host's copy arrives (a spawn of the same class from the host within a second, starting within 30 units of this
-   PC's kart - its position (+0x60) +0; the host's copies do not say who threw them), the local one is destroyed
-   (0x80163DE0) and the host's goes on. Hits by a local copy are skipped (netmgr_hit_skip): the host's copy does them. Items:
+   host's copy arrives (a throw: by its number, NUMBERED THROWS below; a shield: the same class on this PC's own car,
+   its parent), the local one is destroyed (0x80163DE0) and the host's goes on. Hits by a local copy are skipped (netmgr_hit_skip): the host's copy does them. Items:
    2 fairy dust, 4 / 5 / 6 / 8 the other self effects, 7 shield, 9 goose, 10 frog, 11 pumpkin bomb, 12 jack in the
    box, 13 gnome, 15 melee, 16 beanstalk (fire switch 0x80053008; spawns 0x80052A58..0x80052E00). */
 static const u32 ITEM_CLASSES[] = { 0x802AC2A0u /* Dwarf (gnome) */, 0x802ACC00u /* FrogBalloon */, 0x802AB490u /* Chicken (goose) */,
     0x802AEB40u /* MeleeProjectile */, 0x802ADEC0u /* JackInTheBox */, 0x802AECD0u /* Mine (pumpkin) */, 0x802AA9A0u /* BeanStalk */,
     0x802B7B00u /* SwampGas */, 0x802B08F0u /* PlayerEffectShield */ };
 static bool item_class(u32 c) { for (unsigned i = 0; i < sizeof ITEM_CLASSES / 4; i++) if (ITEM_CLASSES[i] == c) return true; return false; }
-typedef struct { u32 e, cls, id; u64 f; int near; float p[3]; } ItemCopy;   /* (p: a local copy - this PC's kart then; a host copy - its start) */
+typedef struct { u32 e, cls, id, par; u64 f; } ItemCopy;   /* (par: its parent entity - the car / racer it is on) */
+static u32 g_sp_par;                             /* (the parent of the spawn going on) */
+static bool throw_made(u32 e);
+static bool throw_class(u32 c) { return c == 0x802AC2A0u || c == 0x802ACC00u || c == 0x802AB490u || c == 0x802AEB40u; }
 #define NIC 16
 static ItemCopy g_loc[NIC], g_hst[NIC];
 #define ITEM_BLOCK (SCRATCH + 0xF800u)               /* a player's racer's item block here (the host's is server data) */
@@ -1907,15 +1958,21 @@ static u32 g_ls_cls, g_ls_flags;
 static u64 g_lvl_f; static u32 g_lvl_v;          /* when this level began (spawns before ~4 s: the level's own, ids as the host's) */
 static void ic_add(ItemCopy* t, u32 e, u32 cls) {
     int k = 0; for (int i = 1; i < NIC; i++) if (t[i].f < t[k].f) k = i;   /* (the oldest slot) */
-    t[k].e = e; t[k].cls = cls; t[k].id = r32(e + 4); t[k].f = vi_fields() | 1; t[k].near = -1;
-    t[k].p[0] = t[k].p[1] = t[k].p[2] = 0;
+    t[k].e = e; t[k].cls = cls; t[k].id = r32(e + 4); t[k].f = vi_fields() | 1; t[k].par = g_sp_par;
 }
 static bool kart_pos(u32 racer, float* p);
 double net_mgr_rtt(int q);
 bool netmgr_spawn_hook(CPUState* c, u32 a) {
-    if (!active() || mode() != 6) return false;
+    if (!active()) return false;
+    if (mode() == 5) {                                /* (the host: a numbered throw's object - its id to the players) */
+        u32 e5 = (u32)c->gpr[30];
+        if (a == 0x801638B4 && e5 >= 0x80000000u && e5 < SNC_GRAM_END && throw_class(r32(e5))) throw_made(e5);
+        return false;
+    }
+    if (mode() != 6) return false;
     if (a == 0x8016377C) {
         u32 cls = (u32)c->gpr[3];
+        g_sp_par = (u32)c->gpr[4];
         if (g_ls_cls) { w32(g_ls_cls + 0x50, g_ls_flags); g_ls_cls = 0; }
         if (!level() || !g_lvl_f || vi_fields() - g_lvl_f < 240 || !racer_of_player(my_number())) return false;   /* (not while the level loads: its ids match the host's) */
         if (cls < 0x802AA360u || cls >= 0x802C0000u || (r32(cls + 0x50) & 4)) return false;
@@ -1932,14 +1989,13 @@ bool netmgr_spawn_hook(CPUState* c, u32 a) {
     if (g_ls_cls) {
         w32(g_ls_cls + 0x50, g_ls_flags);
         if (r32(e) == g_ls_cls && item_class(g_ls_cls)) {
-            ic_add(g_loc, e, g_ls_cls);
-            {   u32 me = racer_of_player(my_number());       /* (where this PC's kart is as it throws: the host's copy starts there) */
-                for (int i = 0; i < NIC; i++) if (g_loc[i].e == e && g_loc[i].f) { if (me) kart_pos(me, g_loc[i].p); break; } }
-            if (lg()) fprintf(stderr, "netmgr: client: item object %08X (class %08X) made here as a local copy, id %08X%c", e, g_ls_cls, r32(e + 4), 10);
+            if (!(throw_class(g_ls_cls) && throw_made(e))) ic_add(g_loc, e, g_ls_cls);
+            if (lg()) fprintf(stderr, "netmgr: client: item object %08X (class %08X) made here as a local copy, id %08X, parent %08X%c", e, g_ls_cls, r32(e + 4), g_sp_par, 10);
         }
         g_ls_cls = 0;
     } else if (item_class(r32(e)) && net_ent_from() == 0 && level()) {
-        ic_add(g_hst, e, r32(e));
+        if (!throw_class(r32(e))) ic_add(g_hst, e, r32(e));
+        if (lg()) fprintf(stderr, "netmgr: client: field %llu: the host's item object %08X (class %08X, id %08X, parent %08X) came%c", (unsigned long long)vi_fields(), e, r32(e), r32(e + 4), g_sp_par, 10);
     }
     return false;
 }
@@ -2042,8 +2098,10 @@ static float item_time(u32 it) {
 /* THE HOST: a player's M_FIRE. Its copy of that racer gets the item the player had (+0xAF4, uses +0x190, its server
    slot 1 = block +0x28: type, flags, time, as the give and the player's own use left it), at once; the press /
    release then runs in the server context (queued: what it spawns is replicated - the player's own copies give way
-   to these). A press with no item: nothing. */
-void netmgr_fire_from(int q, u32 w0, u32 w1) {
+   to these). A press with no item: nothing. n: the throw's number there (0: not a throw), dly: the fields from the press
+   to its object there (NUMBERED THROWS, below). */
+static void throw_host_new(int q, u32 r, u32 it, u32 n, u32 dly);
+void netmgr_fire_from(int q, u32 w0, u32 w1, u32 n, u32 dly) {
     if (mode() != 5 || !active() || !level()) return;
     u32 r = racer_of_player(q), ev = w0 & 0xFF, it = w0 >> 8 & 0xFF, uses = w0 >> 16 & 0xFF, fl = w0 >> 24;
     u32 ctl = r ? r32(r + 0xB28) : 0;
@@ -2069,13 +2127,15 @@ void netmgr_fire_from(int q, u32 w0, u32 w1) {
         }
         w32(r + 0xAF4, it); w32(r + 0x190, uses ? uses : 1);
     }
+    if (ev == 2 && n) throw_host_new(q, r, it, n, dly);
     net_mgr_local_call(0x8015DD2Cu, ctl, ev, 0);
-    if (lg() || getenv("SNC_ITEMLOG")) fprintf(stderr, "netmgr: host: player %d's fire %s with item %u (uses %u) runs here%c", q + 1, ev == 2 ? "press" : "release", it, uses, 10);
+    if (lg() || getenv("SNC_ITEMLOG")) fprintf(stderr, "netmgr: host: player %d's fire %s with item %u (uses %u, throw %u) runs here%c", q + 1, ev == 2 ? "press" : "release", it, uses, n, 10);
 }
 /* A CLIENT'S OWN ITEM (net.c keeps it through every message from the host): its item +0xAF4, bar +0xAF0, uses +0x190
    and item block +0x1BC are this PC's alone - the host's copy follows the player's fire, and its updates of them
    (sent when its copy changes, a moment later) used to come back over what this PC had done since: items given twice,
    thrown twice, or held for ever (its "empty" after a long Pixie Dust came too late to count) */
+static void act_save(u32 me); static void act_restore(u32 me);   /* (THE OWN ACTION AT ONCE, below) */
 static u32 g_own_r, g_own_v[5];
 #define OWN_EFFECTS 0x205u                       /* (the item effects' bits in +0xB00: item 1 -> 1, 3 -> 4, Pixie Dust 6 -> 512, as 0x80052E38 takes them off) */
 static bool g_own_ok;
@@ -2087,12 +2147,14 @@ void netmgr_own_save(void) {
     g_own_r = me;
     g_own_v[0] = r32(me + 0xAF4); g_own_v[1] = r32(me + 0xAF0); g_own_v[2] = r32(me + 0x190); g_own_v[3] = r32(me + 0x1BC); g_own_v[4] = r32(me + 0xB00);
     g_own_ok = true;
+    act_save(me);
 }
 void netmgr_own_restore(void) {
     if (!g_own_ok) return;
     g_own_ok = false;
     u32 me = g_own_r;
     if (racer_of_player(my_number()) != me) return;
+    act_restore(me);
     const u32 off[4] = {0xAF4, 0xAF0, 0x190, 0x1BC};
     for (int k = 0; k < 4; k++) {
         u32 v = r32(me + off[k]);
@@ -2205,6 +2267,18 @@ static void item_tick(void) {
             w32(me + 0x1BC, ITEM_BLOCK);
             if (lg()) fprintf(stderr, "netmgr: client: racer %08X gets an item block of its own at %08X%c", me, ITEM_BLOCK, 10);
         }
+        if (me && r32(me + 0xAA0) != 0) {             /* (tests) SNC_GIVEITEM=<item>[,<item>...]:<uses>: this PC's racer never without one */
+            static u8 gv[16]; static int gn = -1, gu = 1, gk;
+            if (gn < 0) { const char* e = getenv("SNC_GIVEITEM"); gn = 0; while (e && *e >= '0' && *e <= '9' && gn < 16) { char* q; gv[gn++] = (u8)strtoul(e, &q, 10); e = q; if (*e == ',') e++; else break; } if (e && *e == ':') gu = atoi(e + 1); }
+            static int ge = -1; static u64 gf;       /* (SNC_GIVEEVERY=<fields>: at most that often) */
+            if (ge < 0) { const char* e = getenv("SNC_GIVEEVERY"); ge = e && *e ? atoi(e) : 0; }
+            if (gn && !(r32(me + 0xAF4) >= 1 && r32(me + 0xAF4) <= 16) && vi_fields() - gf >= (u64)ge) {
+                gf = vi_fields();
+                u32 it = gv[gk++ % gn], sl = ITEM_BLOCK + 0x28; float tm = item_time(it); u32 tb; memcpy(&tb, &tm, 4);
+                w32(sl, it); w32(sl + 4, 0); w32(sl + 8, 0); w32(sl + 0xC, 0); w32(sl + 0x10, tb); w32(sl + 0x14, tb);
+                w32(me + 0xAF4, it); w32(me + 0x190, (u32)gu);
+            }
+        }
         if (me) {
             own_item_countdown(me);
             u32 it = r32(me + 0xAF4);
@@ -2220,26 +2294,8 @@ static void item_tick(void) {
         if (g_loc[i].f && now - g_loc[i].f > 300) g_loc[i].f = 0;      /* (5 s: no host copy came) */
         if (g_hst[i].f && now - g_hst[i].f > 300) g_hst[i].f = 0;
     }
-    /* a host copy is this PC's when it starts near where this PC's kart was as its own copy was made (user's test of
-       Y: "duplications of items happens on gnome, seagull and frogs on high ping" - the test was against the kart's
-       place NOW, 30 units: the kart had gone on a round trip's way, the host's copy stayed as well as the local one) */
-    for (int i = 0; i < NIC; i++) {
-        ItemCopy* h = &g_hst[i];
-        if (!h->f || h->near >= 0) continue;
-        if (!ic_alive(h)) { h->f = 0; continue; }
-        u32 pp = r32(h->e + 0x60);                    /* (a throw's position: (+0x60) +0; a shield's: its dynamic object (+0x50) -> body (+0x114) +0x90) */
-        {   u32 dof = h->cls == 0x802B08F0u ? 0x50u : (h->cls == 0x802AA9A0u || h->cls == 0x802ADEC0u) ? 0x54u : h->cls == MINE_CLASS ? 0xD4u : 0;   /* (shield, beanstalk / jack, pumpkin: a dynamic object) */
-            if (dof) { u32 dy = r32(h->e + dof); pp = dy >= 0x80000000u && dy < SNC_GRAM_END ? r32(dy + 0x114) : 0; if (pp) pp += 0x90; } }
-        if (lg()) fprintf(stderr, "netmgr: client: the host's item object %08X (class %08X, id %08X) came%c", h->e, h->cls, h->id, 10);
-        if (pp < 0x80000000u || pp >= (SNC_GRAM_END - 0x1000u)) { h->near = 2; continue; }   /* (no position: by class and time only) */
-        h->p[0] = rfl(pp); h->p[1] = rfl(pp + 4); h->p[2] = rfl(pp + 8);
-        h->near = 1;
-    }
-    u32 me_r = racer_of_player(my_number());
-    float spd = me_r ? kart_speed(me_r) : 0, rtt = (float)net_mgr_rtt(my_number()) / 1000.0f;
-    if (rtt <= 0) rtt = (float)net_mgr_rtt(0) / 1000.0f;
-    float rad = 30.0f + (spd > 0 ? spd : 0) * (rtt + 0.15f);       /* (the way the kart goes in a round trip, and some) */
-    if (rad > 300.0f) rad = 300.0f;
+    /* a shield (and any other item object that is not a throw): the host's one on this PC's own car / racer takes over */
+    u32 me_r = racer_of_player(my_number()), me_c = me_r ? r32(me_r + 0xABC) : 0;
     for (int i = 0; i < NIC; i++) {
         ItemCopy* l = &g_loc[i];
         if (!l->f) continue;
@@ -2247,13 +2303,8 @@ static void item_tick(void) {
         int best = -1;
         for (int k = 0; k < NIC; k++) {
             ItemCopy* h = &g_hst[k];
-            if (!h->f || h->cls != l->cls || h->near < 1 || (h->f > l->f ? h->f - l->f : l->f - h->f) > 90) continue;
-            if (h->near == 1 && (l->p[0] || l->p[1] || l->p[2])) {
-                float dx = h->p[0] - l->p[0], dy = h->p[1] - l->p[1], dz = h->p[2] - l->p[2];
-                if (lg()) fprintf(stderr, "netmgr: client: host copy %08X %.1f units from where local %08X was made (within %.1f; kart speed %.1f)%c",
-                                  h->e, sqrtf(dx * dx + dy * dy + dz * dz), l->e, rad, spd, 10);
-                if (dx * dx + dy * dy + dz * dz > rad * rad) continue;
-            }
+            if (!h->f || h->cls != l->cls || !h->par || (h->par != me_r && h->par != me_c)) continue;
+            if (!ic_alive(h)) { h->f = 0; continue; }
             if (best < 0 || h->f < g_hst[best].f) best = k;
         }
         if (best < 0) continue;
@@ -2264,107 +2315,364 @@ static void item_tick(void) {
     }
 }
 
-/* THROWS ON TIME (user: the frogs and geese "should start off as local and when they get thrown it should possibly
-   rollback a little bit of the startup animation"). A throw (goose 9, frog 10, gnome 13) is a character interaction
-   (0x8004B2F0, r4 0x11 / 0x12 / 0x13; the racer's +0xAC4 = that code while it runs) whose animation event spawns
-   the object (0x80052B20 / 0x80052C50 / 0x80052D08) about 33 fields later (a human's racer). On a player's PC that
-   animation follows the host's replicated state, so the event came a round trip and more late (42-44 fields at
-   150 ms). Now: the PLAYER's local fire starts the interaction here and its object is spawned here THROW_FIELDS
-   after it (a local copy: netmgr_spawn_hook); the HOST, getting a remote player's fire one way late, spawns that
-   player's object THROW_FIELDS minus that delay after it (the startup animation's rest is not waited for), so the
-   host's copy is made when the player's own was. The later animation-event spawn is skipped on both. Characters
-   throw at different times (27 fields seen in Battle, user's LAN test of S): an animation spawn before ours stands
-   (before: skipped while ours waited, and ours was then dropped - nothing came out), and each PC learns each
-   character's time from the throws it sees (g_tlearn; not its own player's, whose animation follows the host). */
+/* NUMBERED THROWS (user 2026-12-26: "completely fix doubling of throwables"; before: THROWS ON TIME, the two copies
+   paired by class, time and place). A throw (goose 9, frog 10, gnome 13, the last use of a melee weapon 15) is a
+   character interaction (0x8004B2F0, r4 0x11 / 0x12 / 0x13 / 0x19) whose animation event makes the object (0x80052B20 /
+   0x80052C50 / 0x80052D08 / 0x80052A58) about 33 fields later; no such animation, or the racer in a stronger one: the
+   fire makes it at once.
+   THE RULE: one press the game takes on the player's own PC = one throw = one object. That PC alone decides:
+   - its press runs here first; the game tells when it takes one (its event 38 "item used", 0x80053338). Refused: nothing
+     is sent. Taken: the throw gets the next number n, its object is made here in `dly` fields (a local copy, so it is
+     on time whatever the ping), and M_FIRE (item, n, dly) goes to the host;
+   - THE HOST runs the press on its copy of that racer for the animation only, and makes the object itself `dly` minus the
+     way here after it - also if its copy of the racer was busy or got hit. It answers M_THROW (player, n, the object's id;
+     0 = it could not be made), in the same ordered stream as the object;
+   - the answer takes that player's local copy n away: made already = destroyed, not yet = not made at all.
+   Every other spawn of these four for such a racer (its animation's, the fire's own) is not run: a throw's one object is
+   the only one there can be. The computer racers' and the host player's own throws are the game's, untouched.
+   Characters throw at different times: the host learns them from the human racers' animations and sends each with the
+   answer. */
 #define THROW_FIELDS 33
-typedef struct { u32 r, fn, code; u64 due, done; bool armed, server; } Throw;
-static Throw g_thr[8];
+#define THROW_RET 0x80000110u                          /* (net.c ENT_RET: the return address of a call of ours) */
+enum { TH_NONE, TH_WAIT, TH_CALLED, TH_RUN, TH_MADE };
+typedef struct { int st, q; u32 n, r, fn, it, e, id, hid; u64 f, due; bool answered; } NThrow;
+#define NTH 32
+static NThrow g_nt[NTH];
+static int g_nt_run = -1;                             /* the one whose spawn call runs now */
+static u32 g_nt_n;                                    /* this PC's last number */
+static u32 g_to_e, g_to_id; static u64 g_to_f;       /* (tests) the last one taken over */
+static struct { u32 r; int n; u64 f; } g_eat[8];      /* (host) the game's own spawns still to come for a numbered throw */
+static struct { bool on; u32 w0, left, it, fn; bool direct; } g_pr;   /* (a player) the fire press running now */
 static struct { u32 r, fn; u64 f; } g_tst[16];        /* each racer's last throw start (to learn its character's throw time) */
-static u8 g_tlearn[64][3];                            /* per character type: goose / frog / gnome throw time seen here (fields) */
-static u32 throw_fn(u32 code) { return code == 0x11 ? 0x80052B20u : code == 0x12 ? 0x80052C50u : code == 0x13 ? 0x80052D08u : 0; }
+static u8 g_tlearn[64][4];                            /* per character type: goose / frog / gnome / melee throw time (fields) */
+static u32 throw_fn(u32 code) { return code == 0x11 ? 0x80052B20u : code == 0x12 ? 0x80052C50u : code == 0x13 ? 0x80052D08u : code == 0x19 ? 0x80052A58u : 0; }
+static u32 item_throw_fn(u32 it) { return it == 9 ? 0x80052B20u : it == 10 ? 0x80052C50u : it == 13 ? 0x80052D08u : it == 15 ? 0x80052A58u : 0; }
+static u32 throw_ci(u32 fn) { return fn == 0x80052B20u ? 0 : fn == 0x80052C50u ? 1 : fn == 0x80052D08u ? 2 : 3; }
 static int throw_fields(void) { static int v = -1; if (v < 0) { const char* e = getenv("SNC_THROW_FIELDS"); v = e && *e ? atoi(e) : THROW_FIELDS; } return v; }
 double net_mgr_rtt(int q);
-static void throw_tick(void) {
-    if (!active() || !level()) { memset(g_thr, 0, sizeof g_thr); return; }
-    u64 now = vi_fields();
-    for (int i = 0; i < 8; i++) {
-        Throw* t = &g_thr[i];
-        if (!t->armed || now < t->due) continue;
-        if (t->server && r32(t->r + 0xAC4) != t->code) { t->armed = false;   /* (the host only: on a player's PC the host's updates of +0xAC4, sent before its own use, reset it - Battle, user's LAN test of S) */ if (lg()) fprintf(stderr, "netmgr: throw %X of racer %08X ended before its object%c", t->code, t->r, 10); continue; }
-        bool ok = t->server ? net_mgr_local_call(t->fn, t->r, 0, 0) : net_mgr_local_call_here(t->fn, t->r, 0, 0);
-        if (!ok) continue;                            /* (busy: next tick) */
-        t->armed = false; t->done = now;
-        if (lg()) fprintf(stderr, "netmgr: %s: racer %08X's throw %X spawned on time (field %llu)%c", mode() == 5 ? "host" : "client", t->r, t->code, (unsigned long long)now, 10);
+static bool tlog(void) { static int on = -1; if (on < 0) on = getenv("SNC_ITEMLOG") != NULL || getenv("SNC_THROWLOG") != NULL; return on || lg(); }
+#define TLOG(...) do { if (tlog()) { fprintf(stderr, "throw: %s field %llu: ", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+static NThrow* throw_new(int q, u32 r, u32 fn, u32 it, u32 n, u64 due) {
+    int k = 0;
+    for (int i = 0; i < NTH; i++) { if (g_nt[i].st == TH_NONE) { k = i; break; } if (g_nt[i].f < g_nt[k].f) k = i; }
+    memset(&g_nt[k], 0, sizeof g_nt[k]);
+    g_nt[k].st = TH_WAIT; g_nt[k].q = q; g_nt[k].r = r; g_nt[k].fn = fn; g_nt[k].it = it; g_nt[k].n = n; g_nt[k].f = vi_fields(); g_nt[k].due = due;
+    return &g_nt[k];
+}
+/* (a player) the fire press / release as the game runs it here: the item as it is at the press */
+void netmgr_own_fire(u32 r, bool press) {
+    if (net_ent_from() != my_number()) return;
+    if (!press) { u32 w[4] = {4, 0, 0, 0}; send(M_FIRE, 0, w, 4); return; }
+    u32 it = r32(r + 0xAF4), uses = r32(r + 0x190), sb = r32(r + 0x1BC), sl = sb + 0x28, fl = 0;
+    memset(&g_pr, 0, sizeof g_pr);
+    if (sb) { fl = (r32(sl + 4) ? 1u : 0u) | (r32(sl + 8) ? 2u : 0u) | (r32(sl + 0xC) ? 4u : 0u); g_pr.left = r32(sl + 0x14); }
+    if (!(it >= 1 && it <= 16)) it = 0;
+    g_pr.on = true; g_pr.it = it;
+    g_pr.w0 = 2u | it << 8 | (uses & 0xFF) << 16 | fl << 24;
+}
+/* (a player) the game took it (event 38): the host is told, a throw gets its number */
+void netmgr_own_used(u32 r) {
+    if (!g_pr.on) return;
+    g_pr.on = false;
+    u32 w[4] = {g_pr.w0, g_pr.left, 0, 0};
+    if (g_pr.fn) {
+        u32 ty = r32(r + 0xA94), ci = throw_ci(g_pr.fn);
+        w[2] = ++g_nt_n;
+        w[3] = g_pr.direct ? 1u : ty < 64 && g_tlearn[ty][ci] ? g_tlearn[ty][ci] : (u32)throw_fields();
+        throw_new(my_number(), r, g_pr.fn, g_pr.it, w[2], vi_fields() + w[3]);
     }
+    send(M_FIRE, 0, w, 4);
+    TLOG("own item %u used: throw %u, its object in %u fields", g_pr.it, w[2], w[3]);
+}
+/* (the host) a player's throw n: its object here when that player's own was made */
+static void throw_host_new(int q, u32 r, u32 it, u32 n, u32 dly) {
+    u32 fn = item_throw_fn(it);
+    u64 now = vi_fields();
+    if (!fn) { u32 w[4] = {(u32)q, n, 0, 0}; send(M_THROW, 0, w, 4); return; }
+    int d = (int)(net_mgr_rtt(q) / 2.0 / 16.683 + 1.5), w = (int)(dly > 120 ? 120 : dly) - d;       /* (its press: one way + a send late) */
+    if (w < 1) w = 1;
+    throw_new(q, r, fn, it, n, now + (u64)w);
+    int k = 0;
+    for (int i = 0; i < 8; i++) { if (g_eat[i].r == r) { k = i; break; } if (g_eat[i].f < g_eat[k].f) k = i; }
+    if (g_eat[k].r != r || now - g_eat[k].f > 240) g_eat[k].n = 0;
+    g_eat[k].r = r; g_eat[k].n++; g_eat[k].f = now;
+    TLOG("player %d's throw %u (item %u): its object in %d fields (%u there, %d on the way)", q + 1, n, it, w, dly, d);
+}
+/* (a player) the host's answer: its object of our throw n is here (id), or there is none (0) */
+void netmgr_throw_answer(u32 q, u32 n, u32 id, u32 learnt) {
+    u32 ty = learnt >> 8 & 0xFF, ci = learnt >> 16 & 3, t = learnt & 0xFF;
+    if (t >= 8 && t <= 60 && ty < 64) g_tlearn[ty][ci] = (u8)t;
+    if ((int)q != my_number()) return;
+    for (int i = 0; i < NTH; i++) if (g_nt[i].st != TH_NONE && g_nt[i].n == n) {
+        g_nt[i].answered = true; g_nt[i].hid = id;
+        TLOG("the host's object of throw %u: id %08X (ours %s)", n, id, g_nt[i].st == TH_MADE ? "made" : "not made yet");
+        return;
+    }
+    TLOG("the host's answer to throw %u, which is gone here (id %08X)", n, id);
+}
+/* an object of these classes was just made (0x801638B4): the running call's */
+static bool throw_made(u32 e) {
+    if (g_nt_run < 0) return false;
+    NThrow* t = &g_nt[g_nt_run];
+    if (t->st != TH_RUN) return false;
+    t->e = e; t->id = r32(e + 4); t->st = TH_MADE; g_nt_run = -1;
+    TLOG("throw %u of player %d made: %08X id %08X", t->n, t->q + 1, e, t->id);
+    if (mode() == 5) {
+        u32 ty = r32(t->r + 0xA94), ci = throw_ci(t->fn);
+        u32 w[4] = {(u32)t->q, t->n, t->id, ty < 64 && g_tlearn[ty][ci] ? (u32)g_tlearn[ty][ci] | ty << 8 | ci << 16 : 0};
+        send(M_THROW, 0, w, 4);
+        t->st = TH_NONE;
+        g_to_e = e; g_to_id = t->id; g_to_f = vi_fields();
+    }
+    return true;
+}
+/* (a player) the host's object goes on from where ours is: both were made at the same moment, ours has flown the way of
+   the message since while the host's starts at the kart here (a jump back). The body (its dynamic object +0xA8 ->
+   +0x114): position +0x90, speed +0x210 */
+static u32 item_body(u32 e) { u32 dy = r32(e + 0xA8); if (dy < 0x80000000u || dy >= SNC_GRAM_END - 0x1000u) return 0; u32 b = r32(dy + 0x114); return b >= 0x80000000u && b < SNC_GRAM_END - 0x1000u ? b : 0; }
+static struct { u32 e, id; u64 f; float p[3], v[3]; } g_tkeep[8];
+static void throw_take_over(const NThrow* t) {
+    u32 h = 0;
+    for (unsigned k = 0; k < 4 && !h; k++) {
+        static const u32 CL[4] = {0x802AC2A0u, 0x802ACC00u, 0x802AB490u, 0x802AEB40u};
+        u32 head = CL[k] + 112, nn = r32(head);
+        for (int g = 0; nn != head && nn >= 0x80000000u && nn < SNC_GRAM_END && g < 64; g++, nn = r32(nn)) if (r32(nn - 44 + 4) == t->hid) { h = nn - 44; break; }
+    }
+    u32 lb = item_body(t->e), hb = h && r32(h) == r32(t->e) ? item_body(h) : 0;
+    if (!lb || !hb) { TLOG("throw %u: the host's object %08X has no body here", t->n, h); return; }
+    float d = 0; for (u32 k = 0; k < 3; k++) { float x = rfl(lb + 0x90 + 4 * k) - rfl(hb + 0x90 + 4 * k); d += x * x; }
+    d = sqrtf(d);
+    TLOG("throw %u: ours at %.1f %.1f %.1f speed %.1f %.1f %.1f, the host's at %.1f %.1f %.1f speed %.1f %.1f %.1f (%.1f apart)", t->n, rfl(lb + 0x90), rfl(lb + 0x94), rfl(lb + 0x98), rfl(lb + 0x210), rfl(lb + 0x214), rfl(lb + 0x218),
+         rfl(hb + 0x90), rfl(hb + 0x94), rfl(hb + 0x98), rfl(hb + 0x210), rfl(hb + 0x214), rfl(hb + 0x218), d);
+    if (d < 200.0f) {
+        for (u32 k = 0; k < 3; k++) { w32(hb + 0x90 + 4 * k, r32(lb + 0x90 + 4 * k)); w32(hb + 0x210 + 4 * k, r32(lb + 0x210 + 4 * k)); }
+        g_to_e = h; g_to_id = t->hid; g_to_f = vi_fields();
+        int k2 = 0; for (int i = 0; i < 8; i++) { if (!g_tkeep[i].f) { k2 = i; break; } if (g_tkeep[i].f < g_tkeep[k2].f) k2 = i; }
+        g_tkeep[k2].e = h; g_tkeep[k2].id = t->hid; g_tkeep[k2].f = vi_fields();
+        for (u32 k = 0; k < 3; k++) { g_tkeep[k2].p[k] = rfl(lb + 0x90 + 4 * k); g_tkeep[k2].v[k] = rfl(lb + 0x210 + 4 * k); }
+    }
+}
+/* (a fresh object's first update puts it back to where the host made it - the frogs: held on our own's way for its first fields) */
+static void throw_keep_tick(void) {
+    for (int i = 0; i < 8; i++) {
+        if (!g_tkeep[i].f) continue;
+        const u64 n = vi_fields() - g_tkeep[i].f;
+        u32 b = r32(g_tkeep[i].e + 4) == g_tkeep[i].id ? item_body(g_tkeep[i].e) : 0;
+        if (!b || n > 4) { g_tkeep[i].f = 0; continue; }
+        if (!n) continue;
+        float d = 0, q[3];
+        for (u32 k = 0; k < 3; k++) { q[k] = g_tkeep[i].p[k] + g_tkeep[i].v[k] * (float)n / 60.0f; float x = rfl(b + 0x90 + 4 * k) - q[k]; d += x * x; }
+        if (d < 16.0f) continue;
+        for (u32 k = 0; k < 3; k++) { u32 u; memcpy(&u, &q[k], 4); w32(b + 0x90 + 4 * k, u); memcpy(&u, &g_tkeep[i].v[k], 4); w32(b + 0x210 + 4 * k, u); }
+        TLOG("object %08X put back on our own's way (%.1f off)", g_tkeep[i].id, sqrtf(d));
+    }
+}
+static void throw_follow_log(void) {                 /* (tests, SNC_THROWLOG=2) a taken over object's way after it; the host: every numbered one's */
+    static int on = -1; if (on < 0) { const char* e = getenv("SNC_THROWLOG"); on = e && atoi(e) > 1; }
+    if (!on || !g_to_e || vi_fields() - g_to_f > 40) return;
+    if (r32(g_to_e + 4) != g_to_id) { TLOG("follow %08X gone", g_to_id); g_to_e = 0; return; }
+    u32 b = item_body(g_to_e); if (b) TLOG("follow %08X +%llu at %.1f %.1f %.1f speed %.1f %.1f %.1f", g_to_id, (unsigned long long)(vi_fields() - g_to_f), rfl(b + 0x90), rfl(b + 0x94), rfl(b + 0x98), rfl(b + 0x210), rfl(b + 0x214), rfl(b + 0x218));
+}
+/* how many objects of a throw's kind are out here. The game has room for 20 of each (melee 6); a player's local copies
+   must leave some for the host's: an object it cannot make takes no id, and every later id would be off by one */
+static int throws_out(u32 fn) {
+    u32 cls = fn == 0x80052B20u ? 0x802AB490u : fn == 0x80052C50u ? 0x802ACC00u : fn == 0x80052D08u ? 0x802AC2A0u : 0x802AEB40u;
+    u32 head = cls + 112, nn = r32(head); int n = 0;
+    for (; nn != head && nn >= 0x80000000u && nn < SNC_GRAM_END && n < 64; nn = r32(nn)) n++;
+    return n;
+}
+static void act_tick(void);
+static void throw_tick(void) {
+    act_tick();
+    if (!active() || !level() || (mode() != 5 && mode() != 6)) { memset(g_nt, 0, sizeof g_nt); memset(g_eat, 0, sizeof g_eat); g_nt_run = -1; g_pr.on = false; return; }
+    if (net_ent_from() >= 0) return;                  /* (a call is still running) */
+    u64 now = vi_fields();
+    bool host = mode() == 5;
+    g_nt_run = -1; g_pr.on = false;
+    throw_keep_tick();
+    throw_follow_log();
+    for (int i = 0; i < NTH; i++) {
+        NThrow* t = &g_nt[i];
+        if (t->st == TH_NONE) continue;
+        if (t->st == TH_WAIT && !host && t->answered) { TLOG("throw %u: the host's came first, none made here", t->n); t->st = TH_NONE; continue; }
+        if (t->st == TH_WAIT && now >= t->due) {
+            if (!host && throws_out(t->fn) >= (t->fn == 0x80052A58u ? 4 : 17)) { if (now - t->due > 900) t->st = TH_NONE; continue; }   /* (nearly full: only the host's) */
+            if (host ? net_mgr_local_call(t->fn, t->r, 0, 0) : net_mgr_local_call_here(t->fn, t->r, 0, 0)) { t->st = TH_CALLED; t->due = now; }
+            continue;
+        }
+        if (t->st == TH_RUN || (t->st == TH_CALLED && now - t->due > 120)) {   /* (its call ran and made nothing: no room for one more / never ran) */
+            TLOG("throw %u of player %d: no object could be made", t->n, t->q + 1);
+            if (host) { u32 w[4] = {(u32)t->q, t->n, 0, 0}; send(M_THROW, 0, w, 4); }
+            t->st = TH_NONE;
+            continue;
+        }
+        if (t->st == TH_MADE) {                       /* (a player's local copy) */
+            bool alive = r32(t->e + 4) == t->id && throw_class(r32(t->e));
+            if (!t->answered && now - t->f < 900) continue;
+            if (alive && t->hid) throw_take_over(t);
+            if (alive && !net_mgr_local_call_here(0x80163DE0u, t->e, 0, 0)) continue;   /* (busy: next tick) */
+            TLOG("throw %u: %s after %llu fields, the local copy %s", t->n, !t->answered ? "no answer from the host" : t->hid ? "the host's object is here" : "the host could not make it",
+                 (unsigned long long)(now - t->due), alive ? "removed" : "had ended");
+            t->st = TH_NONE;
+        }
+    }
+}
+/* THE OWN ACTION AT ONCE (user 2026-12-27: "The client's melee attacks come out late on their screen depending on the
+   ping"). A racer's character interaction: the start (0x8004B2F0) only sets the action asked for (+0xAC4) and the entry to
+   play (+0xAC8); its animation, voice and swing start in the racer's update of replicated fields (0x80047D7C: play
+   0x8004B64C when nothing plays, stop 0x8004B9D4 at -1), which on a player's PC runs only when a message of the host
+   comes - its own swing (and throw) was seen one way there and back later. Now an action the player's own press starts
+   (attack 26; item throws 17 - 19, 25) is played here at once and is this PC's own till its end:
+   - the host's copy of it, a ping later, neither starts it again nor ends it (the fields as the host has them are kept
+     apart, h4 / h8, and put back for each message: act_save / act_restore);
+   - a stronger action of the host's (a hit), or its end of this one before its time (frozen, spun out): the host's goes;
+   - it ends here ACT_HOLD fields after its animation (so the host's copy is done too when the next press gets there);
+     the host's late start and end of it are let by ("tail").
+   The host still decides what a swing hits. */
+#define ACT_HOLD 4
+static struct { bool on, tail, ans; u32 me, code, h4, h8, sda; int idx, owed; u64 f, end; } g_act;
+static struct { bool on; u32 code, p4, p8, stop; } g_act_try;
+static u64 g_act_chk;                                  /* (released at that field: act_tick sees that the host's plays) */
+static bool alog(void) { static int on = -1; if (on < 0) on = getenv("SNC_MELEELOG") != NULL; return on; }
+#define ALOG(...) do { if (alog()) { fprintf(stderr, "melee: field %llu: ", (unsigned long long)vi_fields()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+static bool act_p(u32 a) { return a >= 0x80000000u && a < SNC_GRAM_END - 0x100u; }
+static u32 act_entry(int i) {                         /* the action's entry (EntityStaticCharacterInteraction) */
+    u32 t = i >= 0 && i < 512 && g_act.sda ? r32(g_act.sda - 0x7F94u) : 0;
+    u32 e = act_p(t) ? r32(t + 4u * (u32)i) : 0;
+    return act_p(e) ? e : 0;
+}
+static int act_pri(int i) { u32 e = act_entry(i); return e ? (int)r32(e + 0x64) : -1; }
+/* the host's state is this racer's again: its animation follows it */
+static void act_release(u32 me, const char* why) {
+    u32 e = r32(me + 0x3C4), want = act_entry((int)g_act.h8);
+    ALOG("own action %u: %s - the host's %d / %d now", g_act.code, why, (int)g_act.h4, (int)g_act.h8);
+    g_act.on = g_act.tail = false; g_act.owed = 0; g_act_chk = vi_fields() | 1;
+    w32(me + 0xAC4, g_act.h4); w32(me + 0xAC8, g_act.h8);
+    if (e && e != want) net_mgr_local_call_here(0x8004B9D4u, me, 0, 0);
+    if (want && e != want) net_mgr_local_call_here(0x8004B64Cu, me, g_act.h8, 0);
+}
+static void act_save(u32 me) { if ((g_act.on || g_act.tail) && g_act.me == me) { w32(me + 0xAC4, g_act.h4); w32(me + 0xAC8, g_act.h8); } }
+static void act_restore(u32 me) {
+    if (!(g_act.on || g_act.tail) || g_act.me != me) return;
+    u32 n4 = r32(me + 0xAC4); int n8 = (int)r32(me + 0xAC8);
+    bool ch = n4 != g_act.h4 || (u32)n8 != g_act.h8;
+    g_act.h4 = n4; g_act.h8 = (u32)n8;
+    if (g_act.on) { w32(me + 0xAC4, g_act.code); w32(me + 0xAC8, (u32)g_act.idx); }
+    else { w32(me + 0xAC4, 0); w32(me + 0xAC8, 0xFFFFFFFFu); }
+    if (!ch) return;
+    if (n8 >= 0 && n4 == g_act.code) {                /* its copy of the action */
+        if (g_act.owed > 0) g_act.owed--;
+        g_act.ans = g_act.owed == 0;
+        ALOG("own action %u: the host's copy came %llu fields after the press", n4, (unsigned long long)(vi_fields() - g_act.f));
+    } else if (n8 >= 0) {
+        if (g_act.tail || g_act.owed == 0 || act_pri(n8) > act_pri(g_act.idx)) act_release(me, "another one came");
+    } else if (g_act.owed == 0) act_release(me, g_act.on ? "ended by the host" : "done");
+}
+/* 0x8004B64C (play) / 0x8004B9D4 (stop): not by the host's messages while the action is this PC's own */
+bool netmgr_act_hook(CPUState* c, u32 a) {
+    if (mode() != 6 || !active() || !(g_act.on || g_act.tail) || (u32)c->gpr[3] != g_act.me || net_ent_from() == my_number()) return false;
+    ALOG("own action %u: %s of the host's not run", g_act.code, a == 0x8004B64C ? "the start" : "the end");
+    return ret(c, 0);
+}
+/* 0x8004B2F0, the player's own press */
+static void act_try(CPUState* c, u32 r) {
+    if (net_ent_from() != my_number()) return;
+    g_act.sda = (u32)c->gpr[13];
+    g_act_try.on = true; g_act_try.code = (u32)c->gpr[4]; g_act_try.p4 = r32(r + 0xAC4); g_act_try.p8 = r32(r + 0xAC8);
+    g_act_try.stop = r32(r + 0xF4);                   /* (the game's stop 0x8004B890 sets it: a random time) */
+}
+static bool act_anim_done(u32 me) {
+    for (int k = 0; k < 2; k++) { u32 h = r32(me + (k ? 0x3E0u : 0x3CCu)); if (act_p(h) && r32(h + 0x10) >> 16) return false; }
+    return true;
+}
+static void act_tick(void) {
+    {   /* (tests, the host) SNC_ACTAT=field:code,...: player 2's racer starts that action then (a hit in a swing) */
+        static const char* at; static int in; if (!in) { in = 1; at = getenv("SNC_ACTAT"); }
+        if (at && *at && mode() == 5 && vi_fields() >= strtoull(at, NULL, 10)) {
+            const char* p = strchr(at, ':'); u32 r = racer_of_player(1), code = p ? (u32)atoi(p + 1) : 0;
+            if (r && code) { bool k = net_mgr_local_call(0x8004B2F0u, r, code, 0); ALOG("test: action %u for player 1 (%d)", code, k); }
+            at = strchr(at, ','); if (at) at++; } }
+    u32 me = active() && level() && mode() == 6 ? racer_of_player(my_number()) : 0;
+    if (!me || (g_act.me && g_act.me != me)) { u32 s = g_act.sda; memset(&g_act, 0, sizeof g_act); g_act.sda = s; g_act_try.on = false; if (!me) return; }
+    if (net_ent_from() >= 0) return;                  /* (a call is still running) */
+    u64 now = vi_fields();
+    if (g_act_try.on) {
+        g_act_try.on = false;
+        u32 code = r32(me + 0xAC4); int idx = (int)r32(me + 0xAC8);
+        /* taken: another action than before, or the same one again (a swing far enough on can be swung again: the start
+           stops it first - the host does the same, its end and its start of it come a ping later) */
+        if (code == g_act_try.code && (code != g_act_try.p4 || r32(me + 0xF4) != g_act_try.stop) && act_entry(idx)) {
+            if (!g_act.on && !g_act.tail) { g_act.h4 = g_act_try.p4; g_act.h8 = g_act_try.p8; g_act.owed = 0; }
+            if (now - g_act.f > 90 + (u64)(net_mgr_rtt(0) * 0.06)) g_act.owed = 0;   /* (an old one the host never made) */
+            g_act.me = me; g_act.on = true; g_act.tail = g_act.ans = false; g_act.code = code; g_act.idx = idx; g_act.f = now; g_act.end = 0;
+            if (g_act.owed < 4) g_act.owed++;
+            if (r32(me + 0x3C4)) net_mgr_local_call_here(0x8004B9D4u, me, 0, 0);
+            net_mgr_local_call_here(0x8004B64Cu, me, (u32)idx, 0);
+            return;
+        }
+    }
+    if (g_act_chk && !g_act.on) {                     /* (the host's next action can come between a release and its stop call here:
+                                                         nothing played it then) */
+        static int still; const int i8 = (int)r32(me + 0xAC8);
+        if (now - g_act_chk > 40) { g_act_chk = 0; still = 0; }
+        else if (i8 >= 0 && !r32(me + 0x3C4) && act_entry(i8)) { if (++still == 3) { ALOG("the host's action %u played", r32(me + 0xAC4)); net_mgr_local_call_here(0x8004B64Cu, me, (u32)i8, 0); } }
+        else still = 0;
+    }
+    if (g_act.on) {
+        if (now - g_act.f < 4) return;                /* (its play call is on the way) */
+        bool cut = (int)r32(me + 0xAC8) != g_act.idx;     /* (stopped by this PC's own game) */
+        if (!cut && !r32(me + 0x3C4)) { act_release(me, "it did not play"); return; }
+        if (!cut && !act_anim_done(me)) { g_act.end = 0; return; }
+        if (!g_act.end) g_act.end = now;
+        if (!cut && now - g_act.end < ACT_HOLD) return;
+        if (r32(me + 0x3C4)) net_mgr_local_call_here(0x8004B9D4u, me, 0, 0);
+        w32(me + 0xAC4, 0); w32(me + 0xAC8, 0xFFFFFFFFu);
+        g_act.on = false; g_act.tail = true; g_act.end = now;
+        ALOG("own action %u: over after %llu fields", g_act.code, (unsigned long long)(now - g_act.f));
+        if (g_act.owed == 0 && (int)g_act.h8 < 0) act_release(me, "done");
+    } else if (g_act.tail && now - g_act.end > 60 + (u64)(net_mgr_rtt(0) * 0.06)) act_release(me, g_act.owed ? "the host made none" : "its end is late");
 }
 static bool throw_hook(CPUState* c, u32 a) {
     if (!active() || !level() || (mode() != 5 && mode() != 6)) return false;
     u32 r = (u32)c->gpr[3];
     if (r < 0x80000000u || r >= SNC_GRAM_END) return false;
     u64 now = vi_fields();
+    bool own = mode() == 6 && r == racer_of_player(my_number());
     if (a == 0x8004B2F0) {
-        u32 code = (u32)c->gpr[4], fn = throw_fn(code);
+        if (own) act_try(c, r);
+        u32 fn = throw_fn((u32)c->gpr[4]);
         if (!fn) return false;
-        int from = net_ent_from(), d = 0;
-        bool mine_here = mode() == 6 && r == racer_of_player(my_number()) && from == my_number();
-        bool remote_human = mode() == 5 && r32(r + 0xAA8) == 1 && (int)r32(r + 0xA90) != my_number();
-        if (!mine_here && !remote_human) {           /* (not scheduled: only its start noted, to learn its throw time) */
-            int k2 = 0; for (int i = 0; i < 16; i++) { if (g_tst[i].r == r) { k2 = i; break; } if (g_tst[i].f < g_tst[k2].f) k2 = i; }
-            g_tst[k2].r = r; g_tst[k2].fn = fn; g_tst[k2].f = now | 1;
-            return false;
-        }
-        if (mode() == 5) {
-            d = (int)(net_mgr_rtt((int)r32(r + 0xA90)) / 2.0 / 16.683 + 1.5);              /* (its press: one way + a send late) */
-        }
-        {   int k2 = 0; for (int i = 0; i < 16; i++) { if (g_tst[i].r == r) { k2 = i; break; } if (g_tst[i].f < g_tst[k2].f) k2 = i; }
-            g_tst[k2].r = r; g_tst[k2].fn = fn; g_tst[k2].f = now | 1; }
-        int k = 0; for (int i = 0; i < 8; i++) if (g_thr[i].r == r || (!g_thr[i].armed && !g_thr[k].r)) { k = i; if (g_thr[i].r == r) break; }
-        Throw* t = &g_thr[k];
-        u32 ty = r32(r + 0xA94), ci = code - 0x11;
-        int base = ty < 64 && g_tlearn[ty][ci] ? (int)g_tlearn[ty][ci] : throw_fields();
-        int w = base - d; if (w < 1) w = 1;
-        t->r = r; t->fn = fn; t->code = code; t->due = now + (u64)w; t->armed = true; t->done = 0; t->server = mode() == 5;
-        if (lg()) fprintf(stderr, "netmgr: %s: racer %08X's throw %X: its object in %d fields%s%c", mode() == 5 ? "host" : "client", r, code, w, mode() == 5 ? " (the player's own PC made its own that much earlier)" : "", 10);
+        if (own) { if (g_pr.on) g_pr.fn = fn; return false; }
+        int k2 = 0; for (int i = 0; i < 16; i++) { if (g_tst[i].r == r) { k2 = i; break; } if (g_tst[i].f < g_tst[k2].f) k2 = i; }
+        g_tst[k2].r = r; g_tst[k2].fn = fn; g_tst[k2].f = now | 1;
         return false;
     }
-    if (net_ent_from() != my_number()) {             /* (an animation's spawn: learn that character's throw time) */
-        for (int i = 0; i < 16; i++) if (g_tst[i].r == r && g_tst[i].fn == a && g_tst[i].f) {
-            u32 ty = r32(r + 0xA94), d = (u32)(now - g_tst[i].f), ci = a == 0x80052B20u ? 0 : a == 0x80052C50u ? 1 : 2;
-            bool own_player = mode() == 6 && r == racer_of_player(my_number());   /* (its animation follows the host here: late) */
-            if (!own_player && r32(r + 0xAA8) == 1 && ty < 64 && d >= 8 && d <= 60 && g_tlearn[ty][ci] != d) {   /* (humans only: the computer's throws are quicker) */
-                g_tlearn[ty][ci] = (u8)d;
-                if (lg()) fprintf(stderr, "netmgr: throw time of character %u, %s: %u fields%c", ty, ci == 0 ? "goose" : ci == 1 ? "frog" : "gnome", d, 10);
-            }
-            g_tst[i].f = 0;
+    if ((u32)c->lr == THROW_RET) {                    /* our own call: the numbered throw's object */
+        for (int i = 0; i < NTH; i++) {
+            NThrow* t = &g_nt[i];
+            if (t->st == TH_CALLED && t->r == r && t->fn == a && (g_nt_run < 0 || t->n < g_nt[g_nt_run].n)) g_nt_run = i;
         }
+        if (g_nt_run >= 0) g_nt[g_nt_run].st = TH_RUN;
+        return false;
     }
-    for (int i = 0; i < 8; i++) {                     /* a throw spawn: ours (a call to this PC's inbox) or the animation's */
-        Throw* t = &g_thr[i];
-        if (t->r != r || t->fn != a) continue;
-        if (net_ent_from() == my_number()) {
-            /* (this PC's own call: the fire's own spawn (from 0x800531C4, at once) while ours still waits - ours is
-               dropped: it made a second frog / goose on the player's PC that no host copy replaced, user 2026-11-28:
-               "if presses the use item twice fast enough, on client's screen it throws 2 frogs and 2 geese") */
-            if (t->armed) {
-                t->armed = false; t->done = now;
-                if (lg()) fprintf(stderr, "netmgr: %s: racer %08X's throw %X made at once by its fire: the one on time dropped%c", mode() == 5 ? "host" : "client", r, t->code, 10);
-            }
-            return false;
+    if (own) {                                        /* its press' own spawn at once: numbered, made by our call; its animation's: never */
+        if (g_pr.on && net_ent_from() == my_number()) { g_pr.fn = a; g_pr.direct = true; }
+        else TLOG("own racer's animation spawn %08X not run", a);
+        return ret(c, 0);
+    }
+    if (mode() != 5) return false;
+    for (int i = 0; i < 16; i++) if (g_tst[i].r == r && g_tst[i].fn == a && g_tst[i].f) {   /* (an animation's spawn: learn that character's throw time) */
+        u32 ty = r32(r + 0xA94), d = (u32)(now - g_tst[i].f), ci = throw_ci(a);
+        if (r32(r + 0xAA8) == 1 && ty < 64 && d >= 8 && d <= 60 && g_tlearn[ty][ci] != d) {   /* (humans only: the computer's throws are quicker) */
+            g_tlearn[ty][ci] = (u8)d;
+            TLOG("throw time of character %u, kind %u: %u fields", ty, ci, d);
         }
-        if (t->armed) {                               /* (the animation's came first - a quicker character: that one stands) */
-            t->armed = false; t->done = now;
-            if (lg()) fprintf(stderr, "netmgr: %s: racer %08X's animation spawn %08X came before ours: it stands%c", mode() == 5 ? "host" : "client", r, a, 10);
-            return false;
-        }
-        /* (a player's own racer on its PC: its animation follows the host's state - on a high ping a throw seen again
-           from the host's updates must not spawn a second one; every animation spawn of it for 4 s is skipped) */
-        bool own = mode() == 6 && r == racer_of_player(my_number());
-        if (t->done && now - t->done < (own ? 240u : 90u)) {
-            if (lg()) fprintf(stderr, "netmgr: %s: racer %08X's animation spawn %08X skipped (made on time)%c", mode() == 5 ? "host" : "client", r, a, 10);
-            t->armed = false;
-            if (!own) t->done = 0;
-            return ret(c, 0);
-        }
+        g_tst[i].f = 0;
+    }
+    for (int i = 0; i < 8; i++) if (g_eat[i].r == r && g_eat[i].n > 0 && now - g_eat[i].f <= 240) {
+        g_eat[i].n--;
+        TLOG("racer %08X's own spawn %08X not run (its numbered throw's is the one)", r, a);
+        return ret(c, 0);
     }
     return false;
 }

@@ -53,6 +53,8 @@
 80048514 post 7C691914 { extern int snc_online_dupes(void); if (snc_online_dupes()) ctx->gpr[3] = mem_read32(ctx, (u32)ctx->gpr[31] + 2728u) ? 1u : 0u; }
 # racer camera FOV 0x8004AFEC: cmplwi r3, 1 after the local player count 0x800283E0 (<= 1: 74, else 55)
 8004B040 pre 28030001 { extern int snc_view_full(void); if (snc_view_full()) ctx->gpr[3] = 1u; }
+# action start 0x8004B64C: lwz r4, 480(r11) (the instance its sound plays on)
+8004B704 post 808B01E0 { extern int smooth_late_sound(u32, u32); if (smooth_late_sound((u32)ctx->gpr[27], (u32)ctx->gpr[30])) ctx->gpr[4] = 0; }
 # set a player's character (player kind 1): mount from the car list
 8004D234 imm 281E000B (int32_t)g_reg.chars - 1
 # set a player's character (player kind 2)

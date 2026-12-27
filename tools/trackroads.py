@@ -2466,6 +2466,29 @@ class Network:
                     best = (d - bonus, b, k)
         return (best[1], best[2]) if best else None
 
+    def split_backwards(self, a, i, j):
+        """A split drawn by hand that goes round more than half the lap (its ends at the race route's samples i, j):
+        drawn against the race (True: driven the other way round), or a long shortcut (user 2026-12-26: "why are the
+        bots refusing to take the split route even when it is set to 100% chance?" - theirs leaves at 22 % of the lap
+        and joins at 82 %; it was turned round, so it led bots from its end back to its start)? As its ends lie
+        along the line: where it leaves and where it joins, its way with the race's way there."""
+        r, m, near = self.race, a.n, 25.0
+        def way(P, k, step, n, closed):                     # the way at sample k, over about 25 units from it on
+            q = k
+            for _ in range(n):
+                nx = (q + step) % n if closed else q + step
+                if not 0 <= nx < n:
+                    break
+                q = nx
+                if math.hypot(P[q][0] - P[k][0], P[q][2] - P[k][2]) >= near:
+                    break
+            d = (step * (P[q][0] - P[k][0]), step * (P[q][2] - P[k][2]))
+            L = math.hypot(*d) or 1.0
+            return d[0] / L, d[1] / L
+        s0, s1 = way(a.c, 0, 1, m, False), way(a.c, m - 1, -1, m, False)
+        r0, r1 = way(r.c, i, 1, r.n, True), way(r.c, j, -1, r.n, True)
+        return s0[0] * r0[0] + s0[1] * r0[1] + s1[0] * r1[0] + s1[1] * r1[1] < 0.0
+
     def branches(self):
         """Roads the racing line takes besides the race route: open roads whose two ends lie on roads already in it,
         driven from their first point to their last (on the race route, the way round that bypasses less).
@@ -2489,6 +2512,8 @@ class Network:
                     n = self.race.n
                     fwd = (e[1] - s[1]) % n
                     rev = fwd > n - fwd
+                    if rev and a.split is not None:
+                        rev = self.split_backwards(a, s[1], e[1])
                 if rev:
                     s, e = e, s
                 out.append((a, rev, s, e))

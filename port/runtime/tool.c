@@ -414,6 +414,7 @@ static void freefly_frame(void) {
 #define CLASS_BOX 0x802B0120u
 #define CLASS_STATIC 0x802B5710u
 #define PICKUP_FN 0x80054D8Cu
+static u32 g_sg_item;
 static u32 g_fd_box, g_fd_tmpl, g_fd_pending, g_fd_wait, g_fd_last;
 static bool g_fd_inf;
 static volatile int g_fd_ask;                   /* the panel's button (GL thread) */
@@ -483,17 +484,30 @@ static void fairy_give(CPUState* c, u32 p) {
     g_fd_pending = 0;
     if (!fairy_find() || box != g_fd_box || tm != g_fd_tmpl) { say("No item box found on this track"); return; }
     u32 ofo = r32(box + 0xA0), oty = r32(box + 0xE0), oam = r32(tm + 0x68);
-    w32(box + 0xA0, 1); w32(box + 0xE0, 6);
+    w32(box + 0xA0, 1); w32(box + 0xE0, g_sg_item ? g_sg_item : 6);
     if (g_fd_inf) wf(tm + 0x68, 100000.0f);
     u32 args[4] = {p, box, 0, 0};
     tool_call_guest(c, PICKUP_FN, args, 4);
     w32(box + 0xA0, ofo); w32(box + 0xE0, oty); w32(tm + 0x68, oam);
+    if (g_sg_item) { fprintf(stderr, "spgive: item %u wanted, %u held%c", g_sg_item, r32(p + 0xAF4), 10); g_sg_item = 0; return; }
     if (r32(p + 0xAF4) != 6) say("The game did not give it (holding another item?)");
     else say(g_fd_inf ? "Fairy dust given (endless)" : "Fairy dust given");
 }
 
+/* (tests) SNC_SPGIVE=<item>[,<item>...][:<every n game frames>]: this PC's racer gets the next one whenever it has none
+   (single player: the game's own item box code) */
+static u32 g_sg_item;
+static void spgive_frame(void) {
+    static u8 it[16]; static int n = -1, ev = 90, k; static u32 last; extern u32 g_game_frame;
+    if (n < 0) { const char* e = getenv("SNC_SPGIVE"); n = 0; while (e && *e >= '0' && *e <= '9' && n < 16) { char* q; it[n++] = (u8)strtoul(e, &q, 10); e = q; if (*e == ',') e++; else break; } if (e && *e == ':') ev = atoi(e + 1); }
+    if (!n || g_fd_pending) return;
+    u32 p = player_entity(g_me_kart);
+    if (!p || r32(p + 0xAA0) != 1 || r32(p + 0xAF4) != 0 || g_game_frame - last < (u32)ev || !fairy_find()) return;
+    last = g_game_frame; g_sg_item = it[k++ % n]; g_fd_pending = p; g_fd_inf = false; g_fd_wait = g_game_frame;
+}
 static void cheats_frame(void) {
     g_me_kart = player_kart();
+    spgive_frame();
     {   extern u32 g_game_frame; if (g_photo_at && g_game_frame == g_photo_at) g_tool.photo = true; }
     bool on = cheats_on();
     noclip_step(on && g_tool.noclip);
@@ -545,6 +559,22 @@ bool tool_hook(CPUState* c, u32 a) {
     }
     if (a == 0x8004BC1Cu) {                                     /* the player's interaction update: the logic update */
         if (g_fd_pending && (u32)c->gpr[3] == g_fd_pending) fairy_give(c, g_fd_pending);
+        {   /* (tests) SNC_SNDPLAY: the racer's pending reactions (+0x19C: 1 its attack hit, 2 it was hit) set / taken */
+            static int on = -1; if (on < 0) on = getenv("SNC_SNDPLAY") != NULL;
+            static u32 was[8]; static u64 at[8][2]; const u32 r = (u32)c->gpr[3], id = r32(r + 0xA90), v = r32(r + 0x19C);
+            static u32 seen[8];
+            if (on && id < 8 && seen[id] != r) { seen[id] = r; fprintf(stderr, "pend: racer %u is character %d%c", id, (int)r32(r + 0xA94), 10); }
+            static u32 cs[8]; const u32 car = r32(r + 0xABC), st = car >= 0x80000000u && car < SNC_GRAM_END - 0x400u ? r32(car + 0x2A4) : 0;
+            if (on && id < 8 && st != cs[id]) { cs[id] = st; fprintf(stderr, "pend: field %llu racer %u car state %d%c", (unsigned long long)vi_fields(), id, (int)st, 10); }
+            if (on && id < 8 && v != was[id]) {
+                for (int b = 0; b < 2; b++) if ((v ^ was[id]) >> b & 1) {
+                    if (v >> b & 1) at[id][b] = vi_fields();
+                    fprintf(stderr, "pend: field %llu racer %u %s %s%s (after %llu fields) action %d state %u flags %08X%c", (unsigned long long)vi_fields(), id, b ? "WASHIT" : "MYHIT",
+                            v >> b & 1 ? "set" : "taken", "", (unsigned long long)(v >> b & 1 ? 0 : vi_fields() - at[id][b]), (int)r32(r + 0xAC8), r32(r + 0xAA0), r32(r + 0xB00), 10);
+                }
+                was[id] = v;
+            }
+        }
         return false;
     }
     return false;
@@ -764,6 +794,10 @@ void tool_cam_end(CPUState* c) {
         t->view[12 + j] = -(ax[j][0] * P[0] + ax[j][1] * P[1] + ax[j][2] * P[2]);
     }
     t->view[15] = 1;
+    {   static int cl = -1; static u32 cn; if (cl < 0) { const char* e = getenv("SNC_CAMLOG"); cl = e && *e ? atoi(e) : 0; }   /* (tests) the 3D camera every n passes */
+        if (cl > 0 && cn++ % (u32)cl == 0) { u64 vi_fields(void); fprintf(stderr, "camlog: field %llu at %.2f %.2f %.2f right %.3f %.3f %.3f up %.3f %.3f %.3f fwd %.3f %.3f %.3f win %.3f%c", (unsigned long long)vi_fields(), P[0], P[1], P[2],
+            ax[0][0], ax[0][1], ax[0][2], ax[1][0], ax[1][1], ax[1][2], ax[2][0], ax[2][1], ax[2][2], rf(cam + 0x70), 10); }
+    }
     t->seq = seq; t->cam = cam; t->kind = TK_TINT;
     g_race_cam = cam;
     {   static u32 last = ~0u;
@@ -866,6 +900,36 @@ static void cheats_tab(void) {
     if (g_cheat_msg[0]) ui_text_dim(g_cheat_msg);
     ui_text_dim("Cheats are not saved: off at the next start.");
 }
+#ifndef SNC_TOOL_DLL
+/* THE PING SIMULATOR (netsock.c; user 2026-12-26: "We need better tools to simulate high ping"): for this copy's online
+   game, both ways - one of the two copies / PCs is enough. Not saved. */
+void ns_sim_get(int* v); void ns_sim_set(const int* v);
+double net_mgr_rtt(int q); int net_mgr_me(void); int net_mgr_players(void);
+static void online_tab(void) {
+    int v[6]; ns_sim_get(v);
+    bool on = v[0] != 0;
+    static const struct { const char* name; int v[5]; } P[] = {
+        {"Good", {60, 8, 0, 0, 5}}, {"Far away", {180, 20, 1, 0, 5}}, {"Very far", {320, 40, 2, 0, 5}}, {"Bad Wi-Fi", {90, 60, 5, 400, 4}}};
+    if (ui_check("Simulate a worse connection", &on)) { v[0] = on; if (on && !v[1] && !v[2] && !v[3] && !v[4]) for (int k = 0; k < 5; k++) v[k + 1] = P[1].v[k]; }
+    ui_tooltip("Slows this copy's online traffic down, both ways. Turn it on in one of the copies or PCs only.");
+    ui_disabled_begin(!on);
+    for (unsigned i = 0; i < sizeof P / sizeof *P; i++) { if (i) ui_same_line(); if (ui_button(P[i].name)) for (int k = 0; k < 5; k++) v[k + 1] = P[i].v[k]; }
+    ui_slider_i("Ping (ms)", &v[1], 0, 600);
+    ui_tooltip("Added to the real ping: there and back.");
+    ui_slider_i("Jitter (ms)", &v[2], 0, 200);
+    ui_tooltip("How much each packet's delay varies. Packets can then arrive out of order.");
+    ui_slider_i("Packet loss (%)", &v[3], 0, 30);
+    ui_slider_i("Stall (ms)", &v[4], 0, 2000);
+    ui_tooltip("Now and then nothing gets through for this long, then everything at once.");
+    ui_slider_i("Stall every (s)", &v[5], 1, 30);
+    ui_disabled_end();
+    ns_sim_set(v);
+    char s[96];
+    const int me = net_mgr_me();
+    if (me < 0) ui_text_dim("Not in an online game now. It starts with the next one.");
+    else for (int q = 0; q < 8; q++) if (q != me && net_mgr_rtt(q) > 0) { snprintf(s, sizeof s, "Ping to player %d now: %.0f ms", q + 1, net_mgr_rtt(q)); ui_text(s); }
+}
+#endif
 void tool_panel(void) {
     if (!ui_begin("SnC Tool", 20, 20, 440, 560)) { ui_end(); return; }
     bool ch = false;
@@ -878,6 +942,9 @@ void tool_panel(void) {
         if (ui_tab("Game")) { game_panel(&ch); ui_tab_end(); }
         if (ui_tab("Photo")) { photo_panel(&ch); ui_tab_end(); }
         if (ui_tab("Cheats")) { cheats_tab(); ui_tab_end(); }
+#ifndef SNC_TOOL_DLL
+        if (ui_tab("Online")) { online_tab(); ui_tab_end(); }
+#endif
         ui_tabs_end();
     }
     ui_separator();

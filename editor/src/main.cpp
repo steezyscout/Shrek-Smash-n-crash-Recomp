@@ -49,7 +49,7 @@
     X(PFNGLGETSHADERIVPROC, GetShaderiv) X(PFNGLGETSHADERINFOLOGPROC, GetShaderInfoLog) X(PFNGLCREATEPROGRAMPROC, CreateProgram) \
     X(PFNGLATTACHSHADERPROC, AttachShader) X(PFNGLLINKPROGRAMPROC, LinkProgram) X(PFNGLUSEPROGRAMPROC, UseProgram)      \
     X(PFNGLGETUNIFORMLOCATIONPROC, GetUniformLocation) X(PFNGLUNIFORMMATRIX4FVPROC, UniformMatrix4fv)                   \
-    X(PFNGLUNIFORM1IPROC, Uniform1i) X(PFNGLBINDATTRIBLOCATIONPROC, BindAttribLocation)                                 \
+    X(PFNGLUNIFORM1IPROC, Uniform1i) X(PFNGLUNIFORM1FPROC, Uniform1f) X(PFNGLBINDATTRIBLOCATIONPROC, BindAttribLocation)                                 \
     X(PFNGLUNIFORM4FPROC, Uniform4f) X(PFNGLUNIFORM3FPROC, Uniform3f) X(PFNGLUNIFORM2FPROC, Uniform2f)                                                    \
     X(PFNGLGENERATEMIPMAPPROC, GenerateMipmap) X(PFNGLACTIVETEXTUREPROC, ActiveTexture)                                 \
     X(PFNGLGENFRAMEBUFFERSPROC, GenFramebuffers) X(PFNGLBINDFRAMEBUFFERPROC, BindFramebuffer)                           \
@@ -132,11 +132,11 @@ static const char* VS_MESH = "#version 330\nin vec3 a_pos; in vec2 a_uv; in vec4
                              "  gl_ClipDistance[0] = dot(vec4(a_pos, 1.0), u_clip); gl_ClipDistance[1] = dot(vec4(a_pos, 1.0), u_clip2);\n"
                              "  gl_ClipDistance[2] = dot(vec4(a_pos, 1.0), u_clip3); }\n";
 // u_fog: the fog's colour and (a) on/off; u_fogr: where it starts and is full (the track's sky, light and fog)
-static const char* FS_MESH = "#version 330\nin vec2 v_uv; in vec4 v_col; in float v_d; uniform sampler2D u_tex; uniform int u_has_tex; uniform int u_va;\n"
+static const char* FS_MESH = "#version 330\nin vec2 v_uv; in vec4 v_col; in float v_d; uniform sampler2D u_tex; uniform int u_has_tex; uniform int u_va; uniform float u_ghost;\n"
                              "uniform vec4 u_fog; uniform vec2 u_fogr; uniform vec4 u_over; uniform vec4 u_over2; out vec4 o;\n"
                              "in vec3 v_wp; uniform vec3 u_eye; uniform vec3 u_ctr; uniform int u_over_auto;\n"
-                             "void main(){ vec4 t = u_has_tex != 0 ? texture(u_tex, v_uv) : vec4(0.8, 0.8, 0.8, 1.0);\n"
-                             "  if (t.a < 0.4) discard; o = vec4(t.rgb * min(v_col.rgb * 1.25, vec3(1.0)), u_va != 0 ? v_col.a : 1.0);\n"
+                             "void main(){ if (u_ghost < 0.0) discard; vec4 t = u_has_tex != 0 ? texture(u_tex, v_uv) : vec4(0.8, 0.8, 0.8, 1.0);\n"
+                             "  if (t.a < 0.4) discard; o = vec4(t.rgb * min(v_col.rgb * 1.25, vec3(1.0)), u_ghost > 0.0 ? u_ghost : u_va != 0 ? v_col.a : 1.0);\n"
                              "  float f = clamp((v_d - u_fogr.x) / max(1.0, u_fogr.y - u_fogr.x), 0.0, 1.0) * u_fog.a; o.rgb = mix(o.rgb, u_fog.rgb, f);\n"
                              "  if (u_over.a > 0.0) { bool fs = gl_FrontFacing;\n"
                              "    if (u_over_auto != 0) { vec3 n = cross(dFdx(v_wp), dFdy(v_wp)); fs = dot(n, u_eye - v_wp) * dot(n, v_wp - u_ctr) > 0.0; }\n"
@@ -203,6 +203,7 @@ static void quad_a(std::vector<MVtx>& v, const V3& a, const V3& b, const V3& c, 
 static std::vector<MVtx> g_ztris;                    // see-through zone faces (water, respawn boxes): drawn last, no depth writes
 static std::vector<LVtx> g_tlines;                   // the checkpoints' / finish line's trigger boxes: drawn whatever "Road outlines" says
                                                      // (user 2026-12-09: "Road outlines" in View hid them)
+static std::map<std::string, std::vector<MVtx>> g_ghost_tex;   // objects invisible in the race ("visible": false): their faces, drawn see-through
 static std::map<std::string, std::vector<MVtx>> g_plain_tex;   // plain pieces with a game texture ("retex" top / side): png -> faces
 static const float PIECE_RETEX_TILE = 8;             // ... its size, units a repeat (trackbuild PIECE_RETEX_TILE)
 // a face lit as the houses are (trackbake's sun on its normal, either side), uv / PIECE_RETEX_TILE
@@ -437,6 +438,7 @@ static float g_left_w = 320;                             // the left panel's wid
 static float g_icon = 66;                                // Game models: the pictures' size
 static int g_gm_filter = 0;                              // Game models: 0 all, 1 ramps and shapes, 2 items, 3 boosts, 4 creatures, 5+ the library's
 static bool g_settings_ro;                               // (tests: --shot) never write editor.ini
+bool g_test_intro_v = false;                              // "Show the start camera" (editor.ini test_intro): the Test plays it
 static bool g_test_skip_cd = true;                       // "Skip the countdown" (editor.ini test_skip_countdown): the Test's 3-2-1 unpaced
 static bool g_test_ahead = false;                        // (off by default: user 2026-12-10, "causes lag spikes in editor")                         // "Build ahead" (editor.ini test_build_ahead): the Test's export made while editing
 static void settings_load() {
@@ -449,6 +451,7 @@ static void settings_load() {
         while (!v.empty() && (v.back() == '\r' || v.back() == ' ')) v.pop_back();
         if (k == "port_folder") g_port = v;
         if (k == "test_skip_countdown") g_test_skip_cd = v != "0";
+        extern bool g_test_intro_v; if (k == "test_intro") g_test_intro_v = v != "0";
         if (k == "test_build_ahead2") g_test_ahead = v == "1";   // (a new key: the old default-on one is not taken over)
         if (k == "last_project") g_last_project = v;
         if (k == "right_panel") g_right_w = std::max(300.0f, (float)atof(v.c_str()));
@@ -474,7 +477,7 @@ static void settings_save() {
                "\nright_panel=" + w + "\nreal_models=" + (g_real ? "1" : "0") + "\nsnap_grid2=" + (g_snap_grid ? "1" : "0") +
                "\ngrid_size=" + std::to_string(g_grid_i) + "\nturn_step=" + std::to_string((int)g_turn_step) + "\nmove_step=" + ms + "\nsnap_pieces=" + (g_snap_pieces ? "1" : "0") + "\nsnap_ground=" + (g_snap_ground ? "1" : "0") +
                "\nicon_size=" + std::to_string((int)g_icon) + "\nleft_panel=" + std::to_string((int)g_left_w) + "\nselect=" + so +
-               "\ntest_skip_countdown=" + (g_test_skip_cd ? "1" : "0") + "\ntest_build_ahead2=" + (g_test_ahead ? "1" : "0") + "\n");
+               "\ntest_skip_countdown=" + (g_test_skip_cd ? "1" : "0") + "\ntest_intro=" + (g_test_intro_v ? "1" : "0") + "\ntest_build_ahead2=" + (g_test_ahead ? "1" : "0") + "\n");
 }
 static std::string absolute_path(const std::string& p) {    // (editor.ini keeps full paths: the editor may start elsewhere)
     if (p.size() > 1 && (p[1] == ':' || p[0] == '/' || p[0] == '\\')) return p;
@@ -766,6 +769,9 @@ struct Cam {
         else { eye[0] = pos[0]; eye[1] = pos[1]; eye[2] = pos[2]; fwd(f); }
     }
 };
+static float g_fovy = 1.05f;                             // the view's height angle (the start camera's preview: the game's)
+static int g_look_tab = 0, g_look_want = 0;               // the Look tool's tab (0 sky and music, 1 start camera); want: to be opened
+static double g_in_t0 = -1; static Cam g_in_back; static int g_in_pick = -1; static float g_in_at = -1;   // the start camera: playing since (-1: not), the view to go back to, the picked point, (tests) its time held
 static Cam* g_camp = nullptr;                            // the view's camera: kept in the track when saved (Track.cam)
 static void cam_to_track(Track& t) {
     if (!g_camp) return;
@@ -1517,7 +1523,8 @@ static float giz_radius(const Obj& o) {
 // from above where every other object turns anticlockwise; the gizmo, Q / E, the slider and group turns go by the
 // way the object really faces (obj_face: forward (sin, cos)), so all turn alike (user 2026-12-05: "Many objects
 // rotate to the opposite way when dragging the blue arc rotation line")
-static float obj_sense(const Obj& o) { return o.type == "scenery" || o.type == "plant" ? -1.0f : 1.0f; }
+static float obj_sense(const Obj& o) {                   // (a moving object with a game model's look turns as the model does)
+    return o.type == "scenery" || o.type == "plant" || (o.type == "mover" && o.kind == "object" && o.file.empty() && !o.level.empty()) ? -1.0f : 1.0f; }
 static float obj_face(const Obj& o) { return wrap180(obj_sense(o) * o.yaw); }
 // an object's whole turn (obj_flippable: facing, tipped, turned over; roll_model / trackbuild.roll_place) as a rotation:
 // Ry(face) Rx(pitch) Rz(roll) - its front (local z) along (sin face, 0, cos face) turned; each right-handed (Rz: x to
@@ -2650,6 +2657,14 @@ static MoLook mo_look(const Obj& o) {
     o.mo_h = L.h;
     return L;
 }
+// a gate / trapdoor / drawbridge with a model of its own: its height (it turns about its middle: track.h mover_pivot), each frame
+static void mover_heights() {
+    for (const Obj& o : E.trk.objects) if (o.type == "mover" && o.kind != "object" && !o.file.empty()) {
+        auto it = g_models.find(model_full(o.file, E.path));
+        const float h = it != g_models.end() && it->second.loaded ? (it->second.mesh.hi[1] - it->second.mesh.lo[1]) * o.scale : 0.0f;
+        if (h != o.mo_h) { o.mo_h = h; if (o.roll != 0 || o.pitch != 0) E.rev++; }
+    }
+}
 // the editor's Play: every moving object that starts with the race moves (and the picked one), from when Play was pressed
 static bool g_mo_play = false;
 static double g_mo_clock0 = 0;
@@ -2722,7 +2737,7 @@ static M4 mo_box_model(const Obj& o, const MoLook& L, float f) {
     return m;
 }
 // a placed game model / model of its own becomes a moving object (on), or stands still again (the card's "Change to a
-// moving object"; user 2026-12-25). Off keeps its movement, tilt and stretch in the object (not saved) for the next on.
+// moving object"; user 2026-12-25). Off keeps its movement and stretch in the object (not saved) for the next on; its rotation stays either way.
 static void mo_set(Obj& o, bool on) {
     if (on) {
         if (o.type == "model") {                         // (a moving object stands on the middle of its bottom)
@@ -2734,9 +2749,9 @@ static void mo_set(Obj& o, bool on) {
                 o.x += -c * mx + sn * mz; o.y += me.lo[1] * o.scale; o.z += sn * mx + c * mz;
             }
         } else o.file.clear();
-        o.mo_was[0] = o.pitch; o.mo_was[1] = o.roll; for (int q = 0; q < 3; q++) o.mo_was[2 + q] = o.s3[q];
+        for (int q = 0; q < 3; q++) o.mo_was[2 + q] = o.s3[q];
         o.mo_had = true;
-        o.type = "mover"; o.kind = "object"; o.mid = next_mover_id(); o.roll = o.pitch = 0; o.s3[0] = o.s3[1] = o.s3[2] = 1;
+        o.type = "mover"; o.kind = "object"; o.mid = next_mover_id(); o.s3[0] = o.s3[1] = o.s3[2] = 1;
         o.own_hull = false;
         if (o.mo_keys.size() < 2) { o.hull_shape = false; mo_default(o); }
         g_status = "It moves now: set how under the check box.";
@@ -2747,7 +2762,7 @@ static void mo_set(Obj& o, bool on) {
             if (L.me) { o.x -= -c * L.mx + sn * L.mz; o.y -= L.my * o.scale; o.z -= sn * L.mx + c * L.mz; }
             o.type = "model";
         } else o.type = "scenery";
-        if (o.mo_had) { o.pitch = o.mo_was[0]; o.roll = o.mo_was[1]; for (int q = 0; q < 3; q++) o.s3[q] = o.mo_was[2 + q]; }
+        if (o.mo_had) { for (int q = 0; q < 3; q++) o.s3[q] = o.mo_was[2 + q]; }
         o.mo_had = false;
         o.kind.clear(); o.mid = -1; g_mo_play = false;
         g_status = "It no longer moves.";
@@ -3062,7 +3077,10 @@ static std::vector<TexSlot> obj_tex_slots(const Obj& o) {
     else if (o.type == "mover" && o.file.empty() && o.kind != "object") {      // (the stock model's; user 2026-12-09: "Add texture support to gates,
         static const char* MM[MOVER_N] = {"AnimFionaFloodgate", "AnimSwampTrapdoor", "AnimSuburbsBridge", "AnimFionaFloodgate"};   // trapdoors, ...")
         add_mesh(asset_mesh(false, MM[mover_kind_of(o.kind)]), "");
-    } else if (o.type == "lever") add_mesh(asset_mesh(false, "AnimSwitchLever"), "");
+    } else if (o.type == "mover" && o.file.empty() && !o.level.empty())        // (a moving object's game model: user 2026-12-26, "if you add
+        add_mesh(asset_mesh(true, "level:" + o.level + ";atomic:" + std::to_string(o.atomic)), o.level);   // a moving object, the texture it comes with can't be changed")
+    else if (o.type == "mover" && o.file.empty()) add_mesh(asset_mesh(false, "AnimFionaFloodgate"), "");       // (the wooden gate)
+    else if (o.type == "lever") add_mesh(asset_mesh(false, "AnimSwitchLever"), "");
     else if (o.type == "piece") {
         if (const PieceTpl* T = piece_tpl(o)) { for (auto& pt : T->parts) add_png(pt.first); }
         else if (o.pstyle.empty()) {
@@ -3555,6 +3573,10 @@ static void col_apply_off() {                            // g_col.polys (and the
     if (E.trk.col_off.empty()) { C.polys = C.all; g_col_src = C.all_src; return; }
     std::vector<CcPoly> off; std::vector<std::array<float, 3>> om;
     for (const ColOff& f : E.trk.col_off) { off.push_back(col_off_poly(f)); om.push_back({}); col_mid(off.back(), om.back().data()); }
+    for (size_t i = 0, n0 = off.size(); i < n0; i++) if (off[i].k == 4) {   // (a quad switched off before bent quads became two triangles: those too)
+        static const int T[4][3] = {{0, 1, 2}, {0, 2, 3}, {1, 2, 3}, {1, 3, 0}};
+        for (const auto& t : T) { ColOff f; for (int j : t) f.c.push_back({off[i].c[j][0], off[i].c[j][1], off[i].c[j][2]}); off.push_back(col_off_poly(f)); om.push_back({}); col_mid(off.back(), om.back().data()); }
+    }
     const bool hs = C.all_src.size() == C.all.size();
     C.polys.clear(); g_col_src.clear();
     for (size_t i = 0; i < C.all.size(); i++) {
@@ -4001,7 +4023,7 @@ static void start_export(const std::string& folder, bool test, bool ahead = fals
     for (Obj& o : full.objects) if (o.type == "model" || (o.type == "mover" && !o.file.empty())) o.file = model_full(o.file, E.path);
     for (Obj& o : full.objects) if (o.type == "sign" && !o.picture.empty()) o.picture = model_full(o.picture, E.path);
     if (!full.menu_image.empty()) full.menu_image = model_full(full.menu_image, E.path);
-    full.spawn_test = test;
+    full.spawn_test = test; full.test_intro = test && g_test_intro_v && !g_col.checking;
     const std::string pj = track_to_json(full);
     auto args = python_tool("../tools/trackbuild.py", "snc_trackbuild.exe");
     const std::string key = test && !g_col.checking ? test_key(full, args) : "", keyf = folder + "/" + pack_folder_name() + "/.editor_key";
@@ -4096,7 +4118,8 @@ static void start_game() {
     }
     SDL_SetEnvironmentVariable(env, "SNC_MODS", mods.c_str(), true);
     SDL_SetEnvironmentVariable(env, "SNC_QUICKRACE", qr.c_str(), true);
-    SDL_SetEnvironmentVariable(env, "SNC_FASTSTART", g_test_skip_cd ? "2" : "1", true);   // (no waits while it loads, the intro skipped; 2: nor in the countdown: quickrace.c)
+    SDL_SetEnvironmentVariable(env, "SNC_FASTSTART", g_test_skip_cd && !g_test_intro_v ? "2" : "1", true);
+    if (g_test_intro_v) SDL_SetEnvironmentVariable(env, "SNC_QRSKIP", "0", true);   // (no waits while it loads, the intro skipped; 2: nor in the countdown: quickrace.c)
     SDL_SetEnvironmentVariable(env, "SNC_PACKFAST", "1", true);    // (the game's pack step: light compression, packbuild.py)
     SDL_SetEnvironmentVariable(env, "SNC_MEMCARD", "none", true);
     SDL_SetEnvironmentVariable(env, "SNC_WINDOW_TITLE", ("SnC Test - " + E.trk.name).c_str(), true);
@@ -5157,7 +5180,7 @@ static void terrain_free_faces(const TerrainShape& t, std::map<std::string, std:
         }
     }
 }
-static TexBatch g_shapes;
+static TexBatch g_shapes, g_ghosts;
 // an object's faces to pick one of (user 2026-12-09: "Ability to select a face of an object and change that texture
 // only"): {key, its triangles in the world} - a basic shape's each face ("#<n>"), a game model's parts by texture (the
 // game draws a model a texture at a time: its "retex" key), a themed piece's the same
@@ -5206,7 +5229,7 @@ static std::vector<std::pair<std::string, std::vector<V3>>> face_list(int k) {
     return out;
 }
 static bool face_pickable(const Obj& o) {
-    return o.type == "shape" || o.type == "scenery" || o.type == "breakable" || o.type == "lever" || (o.type == "mover" && o.file.empty() && o.kind != "object") ||
+    return o.type == "shape" || o.type == "scenery" || o.type == "breakable" || o.type == "lever" || (o.type == "mover" && o.file.empty()) ||
            (o.type == "piece" && (piece_tpl(o) != nullptr || piece_kind_of(o.kind) != PIECE_LOOP));
 }
 // one face's own look (a shape's, a plain piece's): its texture, size and Move / Turn, from the whole one's until
@@ -5648,7 +5671,7 @@ static void obj_tris_update() {
     for (int k = 0; k < (int)g_pick_rng.size() && k < (int)E.trk.objects.size(); k++)
         if (obj_floor_ok(E.trk.objects[k]))
             for (int i = g_pick_rng[k].first; i + 2 < g_pick_rng[k].second; i += 3) { t.push_back(g_pick_tris[i]); t.push_back(g_pick_tris[i + 1]); t.push_back(g_pick_tris[i + 2]); }
-    for (const TexBatch* B : {&g_pieces, &g_houses, &g_shapes})
+    for (const TexBatch* B : {&g_pieces, &g_houses, &g_shapes, &g_ghosts})
         for (size_t i = 0; i + 8 < B->cpu.size(); i += 9)
             for (int q = 0; q < 3; q++) t.push_back(V3{B->cpu[i + q * 3], B->cpu[i + q * 3 + 1], B->cpu[i + q * 3 + 2]});
     for (const DropDraw& D : g_drop_draws) {
@@ -5768,6 +5791,26 @@ static const int BOX_FACES[6][4] = {{0, 1, 3, 2}, {4, 6, 7, 5}, {0, 4, 5, 1}, {2
 // a racing-line split as the game drives it: its points through the exporter's curve (trackroads catmull_open +
 // resample_open, every 6 units; user 2026-12-08: "the branch point lines are very angular, does this affect the AI pathing?")
 static std::vector<V3> split_curve(const std::vector<V3>& P) { return P.size() < 2 ? P : resample_open(catmull(P, false), 6.0f); }
+// a split (its curve C) that goes round more than half the lap, its ends at the race route's samples i and j: drawn against
+// the race (the exporter drives it the other way round), or a long shortcut? By its way at its ends (trackroads.split_backwards)
+static bool split_backwards(const std::vector<V3>& C, const RoadN& R, int i, int j) {
+    if (C.size() < 2 || R.n < 2) return false;
+    auto way = [](const std::vector<V3>& P, int n, int k, int step, bool closed, float* d) {
+        int q = k;
+        for (int g = 0; g < n; g++) {
+            int nx = q + step; if (closed) nx = (nx + n) % n;
+            if (nx < 0 || nx >= n) break;
+            q = nx;
+            if (std::hypot(P[q].x - P[k].x, P[q].z - P[k].z) >= 25.0f) break;
+        }
+        d[0] = step * (P[q].x - P[k].x); d[1] = step * (P[q].z - P[k].z);
+        const float L = std::hypot(d[0], d[1]); if (L > 0) { d[0] /= L; d[1] /= L; }
+    };
+    float s0[2], s1[2], r0[2], r1[2];
+    way(C, (int)C.size(), 0, 1, false, s0); way(C, (int)C.size(), (int)C.size() - 1, -1, false, s1);
+    way(R.c, R.n, i, 1, true, r0); way(R.c, R.n, j, -1, true, r1);
+    return s0[0] * r0[0] + s0[1] * r0[1] + s1[0] * r1[0] + s1[1] * r1[1] < 0.0f;
+}
 // the splits' ends follow the line they sit on when it moves (user 2026-12-09: "when moving racing lines, the split
 // lines points don't update their position until you manually move the split point, then it snaps onto it's place"):
 // each end's place on its line's curve (catmull of the hand racing line's points, closed, or of another split's, open;
@@ -6007,7 +6050,7 @@ static void pit_cut_view(std::vector<MVtx>& v, const std::vector<Hazard>& hz) {
 }
 static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
     const Net& N = E.net;
-    g_road_tex.clear(); g_ztris.clear(); g_tlines.clear(); g_plain_tex.clear(); g_zone_tex.clear(); g_zone_scroll.clear();
+    g_road_tex.clear(); g_ztris.clear(); g_tlines.clear(); g_plain_tex.clear(); g_ghost_tex.clear(); g_zone_tex.clear(); g_zone_scroll.clear();
     if (g_ai_view && !N.R.empty() && (N.R[0].race || N.R[0].hidden)) {   // the AI tool: the racing line, its branches
         auto draw = [&](const RoadN& A, bool race) {
             for (int i = 0; i < A.segs; i++) {
@@ -6263,11 +6306,13 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
     for (const Obj& o : E.trk.objects) {                   // placed objects (as the exporter places them)
         if (!view_shows(o)) continue;                      // (View menu)
         struct PickKeep {                                  // (its triangles kept for picking, whichever way it ends)
-            const std::vector<MVtx>& t; size_t b; int k;
+            std::vector<MVtx>& t; size_t b; int k;
             ~PickKeep() { const int s0 = (int)g_pick_tris.size();
                           for (size_t i = b; i < t.size(); i++) g_pick_tris.push_back(V3{t[i].p[0], t[i].p[1], t[i].p[2]});
                           g_pick_tris.insert(g_pick_tris.end(), g_pick_extra.begin(), g_pick_extra.end()); g_pick_extra.clear();
-                          g_pick_rng[k] = {s0, (int)g_pick_tris.size()}; }
+                          g_pick_rng[k] = {s0, (int)g_pick_tris.size()};
+                          if (!E.trk.objects[k].visible && t.size() > b) {   // (invisible in the race: drawn see-through, last)
+                              auto& g = g_ghost_tex[""]; g.insert(g.end(), t.begin() + b, t.end()); t.resize(b); } }
         } pick_keep{tris, tris.size(), (int)(&o - &E.trk.objects[0])};
         auto cube = [&](V3 c, float hx, float hy, float hz2, uint32_t col) {
             V3 p[8]; for (int k = 0; k < 8; k++) p[k] = V3{c.x + ((k & 1) ? hx : -hx), c.y + ((k & 2) ? hy : -hy), c.z + ((k & 4) ? hz2 : -hz2)};
@@ -6320,7 +6365,7 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
                     if (auto it = o.sfmv.find(pface); it != o.sfmv.end()) mv = it->second.data();
                 }
                 if (png.empty()) quad(tris, a, b, c, d, col);
-                else { lit_quad(g_plain_tex[png], a, b, c, d, uv, sz[0], sz[1], mv); for (const V3* q : {&a, &b, &c, &a, &c, &d}) g_pick_extra.push_back(*q); }   // (clickable too: user 2026-12-09, a loop "extremely hard to select")
+                else { lit_quad((o.visible ? g_plain_tex : g_ghost_tex)[png], a, b, c, d, uv, sz[0], sz[1], mv); for (const V3* q : {&a, &b, &c, &a, &c, &d}) g_pick_extra.push_back(*q); }   // (clickable too: user 2026-12-09, a loop "extremely hard to select")
             };
             if (kd == PIECE_LOOP) {                      // a loop (trackroads.loop_quads): the road round, its rails, the divider
                 const float R = H / 2, D = W + LOOP_GAP, y0 = (o.rigid ? o.y : obj_height(o.x, o.z)) + 0.03f;   // (rigid: at its own height, trackroads.loop_frame)
@@ -6729,6 +6774,13 @@ static void road_geometry(std::vector<MVtx>& tris, std::vector<LVtx>& lines) {
             quad(tris, p, p2, q2, q, (s & 1) ? 0x101010FFu : 0xF0F0F0FFu);
         }
     }
+}
+
+// the track's name, as the game's menus show it (the Road tool's panel and Look's)
+static void track_name_field(Editor& E) {
+    char nm[64]; snprintf(nm, sizeof nm, "%s", E.trk.name.c_str());
+    ImGui::TextUnformatted("Track name"); ImGui::SetNextItemWidth(-1);
+    if (ImGui::InputText("##name", nm, sizeof nm, ImGuiInputTextFlags_EnterReturnsTrue) || (ImGui::IsItemDeactivatedAfterEdit())) { if (E.trk.name != nm) { E.snapshot(); E.trk.name = nm; E.changed(); } }
 }
 
 // (tests) --shot <png> [--frames n] [--cache dir] [--port dir] [--select asset] [--cat n] [--build] [--project file]
@@ -7651,6 +7703,8 @@ int main(int argc, char** argv) {
         else if (a == "--toph" && v) g_toph_arg = (float)atof(argv[++i]);   // (tests) the map view's height
         else if (a == "--populate") g_populate_arg = true;
         else if (a == "--real") g_real = true;              // (tests) Real models on  // (tests) Auto Populate once the project is open (--save: then saved)
+        else if (a == "--looktab" && v) g_look_want = atoi(argv[++i]);
+        else if (a == "--introat" && v) { g_in_at = (float)atof(argv[++i]); g_look_want = 1; }   // (tests) the start camera's flight held at that second
         else if (a == "--cam" && v) g_cam_on = sscanf(argv[++i], "%f,%f,%f,%f,%f", &g_cam_arg[0], &g_cam_arg[1], &g_cam_arg[2], &g_cam_arg[3], &g_cam_arg[4]) == 5;   // (tests) x,y,z,yaw,pitch
         else if (a == "--newroad") g_newroad_arg = true;
         else if ((a == "--wclicks" || a == "--wpicks") && v) {
@@ -8070,7 +8124,7 @@ int main(int argc, char** argv) {
         float best = 1e30f; std::string got, from;
         struct Src { const TexBatch* b; const char* nm; float pri; };   // (pri: drawn over what lies just under it)
         const Src SR[] = {{&g_ground_batch, "the ground", 0}, {&g_fringe_batch, "the ground", 0}, {&g_roads_batch, "a road", 0.05f}, {&g_paths_batch, "a path", 0.1f},
-                          {&g_houses, "a house", 0}, {&g_pieces, "a piece", 0}, {&g_shapes, "a shape", 0}};
+                          {&g_houses, "a house", 0}, {&g_pieces, "a piece", 0}, {&g_shapes, "a shape", 0}, {&g_ghosts, "an invisible object", 0}};
         for (const Src& S : SR) {
             const TexBatch& B = *S.b;
             for (size_t pi = 0; pi < B.parts.size() && pi < B.keys.size(); pi++) {
@@ -9622,7 +9676,8 @@ int main(int argc, char** argv) {
     auto giz_roll = [&](const Obj& o, V3* c, float* R) {
         if (cam.top || !obj_flippable(o)) return false;
         V3 b[8]; float y0 = o.y, y1 = o.y + giz_radius(o); *c = V3{o.x, 0, o.z};
-        if (obj_box(o, b)) { y0 = 1e30f; y1 = -1e30f; c->x = c->z = 0; for (auto& q : b) { y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); c->x += q.x / 8; c->z += q.z / 8; } }
+        if (o.type == "mover" && o.kind != "object") y0 = y1 = o.y + mover_pivot(o);   // (a gate, trapdoor, drawbridge: what it turns about)
+        else if (obj_box(o, b)) { y0 = 1e30f; y1 = -1e30f; c->x = c->z = 0; for (auto& q : b) { y0 = std::min(y0, q.y); y1 = std::max(y1, q.y); c->x += q.x / 8; c->z += q.z / 8; } }
         c->y = (y0 + y1) / 2;
         *R = std::max(giz_radius(o) * 0.75f, (y1 - y0) / 2 + 3.0f);
         // (a fixed size on screen, as Blender's: RING_PX pixels across the coloured rings' radius, whatever the object's
@@ -10581,6 +10636,7 @@ int main(int argc, char** argv) {
                 
                 fprintf(stderr, "motest: %d %s %s: %d drawn corners, outside its box %.3f, shown middle %.2f %.2f %.2f, placed %.2f %.2f %.2f, f %.3f%c", k, o.kind.c_str(), o.file.empty() ? o.level.c_str() : o.file.c_str(),
                         (int)t.size(), out, ms.x, ms.y, ms.z, mp.x, mp.y, mp.z, o.kind == "object" ? mo_now(o, k) : mv_now(o, k), 10);
+                fprintf(stderr, "motest: %d as drawn %.3f %.3f %.3f .. %.3f %.3f %.3f%c", k, et[0], et[1], et[2], et[3], et[4], et[5], 10);
                 if (to_screen(ms, &sp)) at_s = pick_obj(sp.x, sp.y, [&](const Obj& q) { return &q == &E.trk.objects[k]; });
                 if (hp && to_screen(mp, &sp)) at_p = pick_obj(sp.x, sp.y, [&](const Obj& q) { return &q == &E.trk.objects[k]; });
                 fprintf(stderr, "motest: %d click on the shown middle picks %d, on the placed middle %d%c", k, at_s, at_p, 10);
@@ -11838,6 +11894,7 @@ int main(int argc, char** argv) {
         rep_sync();                                      // (a repeat's copies, shown)
         ahead_tick((SDL_GetWindowFlags(win) & SDL_WINDOW_INPUT_FOCUS) != 0);
         ahead_test_tick();
+        mover_heights();
         E.update();
         if (const char* pt = getenv("SNC_PASTETEST")) {   // (tests) the picked object copied, then pasted with the mouse at x,y: printed
             static int pn = 0; float px = 0, py = 0; sscanf(pt, "%f,%f", &px, &py); ++pn;
@@ -12001,7 +12058,8 @@ int main(int argc, char** argv) {
             if (g_newroad_arg) { g_newroad_arg = false; Road n; n.width = 12; E.trk.roads.push_back(n); E.road = (int)E.trk.roads.size() - 1; E.sel = -1; E.changed(); E.update(); }
             V3 w = g_wclicks.front(); g_wclicks.erase(g_wclicks.begin());
             ImVec2 sp; if (to_screen(w, &sp)) road_click(sp.x, sp.y, false);
-            E.update();
+            mover_heights();
+        E.update();
             if (g_wclicks.empty() && !g_save_arg.empty()) save_project(g_save_arg);
         }
         if (test_pending && !E.geo_dirty && g_clicks.empty()) { test_pending = false; start_export(g_exe_dir + "test_mods", true); }
@@ -12407,16 +12465,16 @@ int main(int argc, char** argv) {
                 if (g_col.tint == 4) g_col.dirty = true;     // (the Collision tint tests the roads and objects as drawn)
                 last_geo = key; std::vector<MVtx> t; std::vector<LVtx> l; const Uint64 t2 = SDL_GetTicksNS(); road_geometry(t, l); g_obj_tris_dirty = true; if (getenv("SNC_EDPROF")) fprintf(stderr, "prof geometry %.1f ms\n", (SDL_GetTicksNS() - t2) / 1e6); road_tris.upload(t); road_lines.upload(l); trig_lines.upload(g_tlines); zone_tris.upload(g_ztris);
                 std::map<std::string, std::vector<MVtx>> hb;
-                if (g_real && g_view.scenery) for (auto& o : E.trk.objects) if (o.type == "house" && !layer_hidden(o)) house_faces(o, hb);
+                if (g_real && g_view.scenery) for (auto& o : E.trk.objects) if (o.type == "house" && !layer_hidden(o)) house_faces(o, o.visible ? hb : g_ghost_tex);
                 g_houses.upload(hb);
                 std::map<std::string, std::vector<MVtx>> pb;
-                if (g_view.pieces) for (auto& o : E.trk.objects) if (const PieceTpl* T = piece_tpl(o); T && !layer_hidden(o)) piece_faces(o, *T, pb);
+                if (g_view.pieces) for (auto& o : E.trk.objects) if (const PieceTpl* T = piece_tpl(o); T && !layer_hidden(o)) piece_faces(o, *T, o.visible ? pb : g_ghost_tex);
                 for (auto& [png, vs] : g_plain_tex) { auto& d = pb[png]; d.insert(d.end(), vs.begin(), vs.end()); }   // (plain ones, retextured)
                 g_pieces.upload(pb);
                 std::map<std::string, std::vector<MVtx>> sb;
-                if (g_view.pieces) for (auto& o : E.trk.objects) if (o.type == "shape" && !layer_hidden(o)) shape_faces(o, sb);
+                if (g_view.pieces) for (auto& o : E.trk.objects) if (o.type == "shape" && !layer_hidden(o)) shape_faces(o, o.visible ? sb : g_ghost_tex);
                 if (g_view.pieces) for (auto& t : E.trk.terrain) if (terrain_free(t)) terrain_free_faces(t, sb);   // (tipped-over ground)
-                g_shapes.upload(sb);
+                g_shapes.upload(sb); g_ghosts.upload(g_ghost_tex);
                 g_roads_batch.upload(g_road_tex);
                 g_zones_batch.upload(g_zone_tex);
             }
@@ -12779,6 +12837,8 @@ int main(int argc, char** argv) {
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("The test is built in the background a second after your last change,\nso Test opens the game at once.");
             if (ImGui::MenuItem("Skip the countdown", nullptr, g_test_skip_cd)) { g_test_skip_cd = !g_test_skip_cd; settings_save(); }
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("No waiting for 3-2-1: you can drive as soon as the track has loaded.");
+            if (ImGui::MenuItem("Show the start camera", nullptr, g_test_intro_v)) { g_test_intro_v = !g_test_intro_v; settings_save(); }
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("The test starts with the camera flight before the countdown (Look tool).");
             ImGui::EndPopup();
         }
         ImGui::End();
@@ -12923,9 +12983,7 @@ int main(int argc, char** argv) {
                 if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s", WHAT[q]);
             }
         } else if (tool == 1) {
-            char nm[64]; snprintf(nm, sizeof nm, "%s", E.trk.name.c_str());
-            ImGui::TextUnformatted("Track name"); ImGui::SetNextItemWidth(-1);
-            if (ImGui::InputText("##name", nm, sizeof nm, ImGuiInputTextFlags_EnterReturnsTrue) || (ImGui::IsItemDeactivatedAfterEdit())) { if (E.trk.name != nm) { E.snapshot(); E.trk.name = nm; E.changed(); } }
+            track_name_field(E);
             // the roads: pick one to edit; one closed road is the race route
             const int race = race_index(E.trk);
             ImGui::Dummy(ImVec2(0, 4));
@@ -13850,6 +13908,68 @@ int main(int argc, char** argv) {
         } else if (tool == 6) {
             // the sky, light, fog and music (trackbuild.mood; the descriptor's music)
             Track& T = E.trk;
+            if (ImGui::BeginTabBar("##looktabs")) {
+                if (ImGui::BeginTabItem("Sky and music")) { g_look_tab = 0; ImGui::EndTabItem(); }
+                if (ImGui::BeginTabItem("Start camera", nullptr, g_look_want == 1 ? ImGuiTabItemFlags_SetSelected : 0)) { g_look_tab = 1; g_look_want = 0; ImGui::EndTabItem(); }
+                ImGui::EndTabBar();
+            }
+            if (g_look_tab == 0) { track_name_field(E); ImGui::Dummy(ImVec2(0, 4)); }   // (user 2026-12-27: also here)
+            if (g_look_tab == 1) {
+            // the start camera (user 2026-12-26): the flight before the countdown
+            {   int m = T.intro_mode; ImGui::SetNextItemWidth(-1);
+                if (ImGui::Combo("##introm", &m, "Automatic\0My own\0None\0")) { E.snapshot(); T.intro_mode = m; E.dirty = true; g_in_t0 = -1; }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The camera flight before the countdown.\nAutomatic: a short flight round the start line, as on the game's tracks.\nNone: straight to the countdown.");
+            }
+            if (T.intro_mode == 1) {
+                auto here = [&](IntroKey& q) { V3 e, f; float ee[3], ff[3]; cam.view(ee, ff); for (int k = 0; k < 3; k++) q.pos[k] = ee[k]; q.yaw = cam.top ? 0.0f : cam.yaw; q.pitch = cam.top ? -1.5f : cam.pitch; (void)e; (void)f; };
+                const bool playing = g_in_t0 >= 0;
+                ImGui::BeginDisabled(playing || T.intro.size() >= 40);
+                if (ImGui::Button("Add this view", ImVec2(-1, 30))) {
+                    E.snapshot(); IntroKey q; here(q);
+                    const int at = g_in_pick >= 0 && g_in_pick < (int)T.intro.size() ? g_in_pick + 1 : (int)T.intro.size();
+                    T.intro.insert(T.intro.begin() + at, q); g_in_pick = at; E.dirty = true;
+                }
+                if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) ImGui::SetTooltip("A new point of the flight: where you look from now, the way you look.\nIt goes after the picked point.");
+                ImGui::EndDisabled();
+                float at = 0;
+                for (int k = 0; k < (int)T.intro.size(); k++) {
+                    if (k) at += std::max(0.1f, T.intro[k].secs);
+                    char nm[60]; snprintf(nm, sizeof nm, "Point %d   (%.1f s)##ink%d", k + 1, at, k);
+                    const float mw = ImGui::GetTextLineHeight() + 2;
+                    if (ImGui::Selectable(nm, g_in_pick == k, 0, ImVec2(ImGui::GetContentRegionAvail().x - mw - 4, 0))) g_in_pick = g_in_pick == k ? -1 : k;
+                    ImGui::SameLine(0, 4);
+                    if (mag_button(("##ingo" + std::to_string(k)).c_str())) { g_in_t0 = -1; g_in_pick = k; cam.top = false; for (int c = 0; c < 3; c++) cam.pos[c] = T.intro[k].pos[c]; cam.yaw = T.intro[k].yaw; cam.pitch = T.intro[k].pitch; }
+                }
+                if (g_in_pick >= (int)T.intro.size()) g_in_pick = -1;
+                if (g_in_pick >= 0) {
+                    IntroKey& q = T.intro[g_in_pick];
+                    if (g_in_pick > 0) {
+                        ImGui::TextUnformatted("Seconds from the point before"); ImGui::SetNextItemWidth(-1);
+                        sl_def(IntroKey{}.secs); if (ImGui::SliderFloat("##insec", &q.secs, 0.2f, 20.0f, "%.1f s")) { q.secs = std::clamp(q.secs, 0.1f, 60.0f); E.dirty = true; }
+                        if (ImGui::IsItemActivated()) E.snapshot();
+                    }
+                    ImGui::BeginDisabled(playing);
+                    if (ImGui::Button("Use this view", ImVec2((ImGui::GetContentRegionAvail().x - 8) / 2, 28))) { E.snapshot(); here(q); E.dirty = true; }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip("Moves the picked point to where you look from now.");
+                    ImGui::SameLine();
+                    if (ImGui::Button("Delete##in", ImVec2(-1, 28))) { E.snapshot(); T.intro.erase(T.intro.begin() + g_in_pick); g_in_pick = std::min(g_in_pick, (int)T.intro.size() - 1); E.dirty = true; }
+                    ImGui::EndDisabled();
+                }
+                if (ImGui::Checkbox("Smooth", &T.intro_smooth)) { T.intro_smooth = !T.intro_smooth; E.snapshot(); T.intro_smooth = !T.intro_smooth; E.dirty = true; }
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("A curve through the points, starting and stopping softly.\nOff: straight from point to point, at an even speed.");
+                ImGui::BeginDisabled(T.intro.empty());
+                if (ImGui::Button(playing ? "Stop##in" : "Play##in", ImVec2(-1, 30))) {
+                    if (playing) { g_in_t0 = -1; cam = g_in_back; } else { g_in_back = cam; g_in_t0 = SDL_GetTicks() / 1000.0; }
+                }
+                ImGui::EndDisabled();
+                if (T.intro.empty()) { ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+                    ImGui::TextWrapped("Move the view to where the flight starts and press Add this view. Then the same for each point it passes. Without points the automatic one plays."); ImGui::PopStyleColor(); }
+            }
+            if (T.intro_mode != 2) {
+                if (ImGui::Checkbox("Show it in Test", &g_test_intro_v)) settings_save();
+                if (ImGui::IsItemHovered()) ImGui::SetTooltip("The test starts with this flight and the countdown.\nOff: Test goes straight to the race.");
+            }
+            } else {
             float mv[8][4]; mood_now(T, mv);
             ImGui::SeparatorText("Sky, light and fog");
             ImGui::TextUnformatted("Like a track of the game"); ImGui::SetNextItemWidth(-1);
@@ -13912,6 +14032,7 @@ int main(int argc, char** argv) {
             ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
             ImGui::TextWrapped("Real models shows the sky and fog.");
             ImGui::PopStyleColor();
+            }
         } else if (tool == 8) {
             // AI: how the computer racers drive the track; Respawn: where racers come back (user 2026-12-08: "Split up AI Tab
             // to have more tabs on the top ... AI | Respawn", "Reduce the amount of text", "Remove Warnings section in AI tab")
@@ -13986,8 +14107,11 @@ int main(int argc, char** argv) {
                         float d0 = 1e9f, d1 = 1e9f;
                         if (RA && sp.pts.size() >= 2) { near_k(sp.pts.front(), &d0); near_k(sp.pts.back(), &d1); }
                         if (RA && sp.pts.size() >= 2 && d0 < 6.0f && d1 < 6.0f) {   // (both ends on the racing line: the checks below;
-                            const int i0 = near_k(sp.pts.front(), nullptr), i1 = near_k(sp.pts.back(), nullptr), span = ((i1 - i0) % RA->n + RA->n) % RA->n;   //  a checkpoint on the part it goes round: missed by whoever takes it)
-                            if (span > RA->n / 2) ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.2f, 1), "It goes round more than half the lap: draw it from its split point in the racing direction.");
+                            int i0 = near_k(sp.pts.front(), nullptr), i1 = near_k(sp.pts.back(), nullptr), span = ((i1 - i0) % RA->n + RA->n) % RA->n;   //  a checkpoint on the part it goes round: on the split too)
+                            if (span > RA->n / 2 && split_backwards(split_curve(sp.pts), *RA, i0, i1)) {   // (trackroads.Network.split_backwards)
+                                ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.2f, 1), "Drawn against the race: the computer racers drive it from its last point to its first.");
+                                std::swap(i0, i1); span = ((i1 - i0) % RA->n + RA->n) % RA->n;
+                            }
                             int cpn = 0;
                             for (const Obj& o : E.trk.objects) {
                                 if (o.type != "checkpoint" && o.type != "finish") continue;
@@ -13995,13 +14119,15 @@ int main(int argc, char** argv) {
                                 const int icb = near_k(V3{o.x, o.y, o.z}, nullptr);
                                 const int ic = ((icb - i0) % RA->n + RA->n) % RA->n;
                                 const std::string nm = o.type == "finish" ? "The finish line" : "Checkpoint " + std::to_string(cpn);
-                                if (ic > 0 && ic < span && span <= RA->n / 2)
-                                    ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1), "%s is on the part it goes round: racers who take it miss it.", nm.c_str());
+                                if (ic > 0 && ic < span) {
+                                    if (o.type == "finish") ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1), "%s is on the part it goes round: racers who take it miss it.", nm.c_str());
+                                    else if (sp.odds != 0) dim((nm + " is on the part it goes round: it counts on the split too.").c_str());   // (trackbuild.split_checkpoints)
+                                }
                                 const float lead = RA->length > 0 && (int)RA->arc.size() == RA->n ? fmodf(RA->arc[i0] - RA->arc[icb] + RA->length, RA->length) : 1e9f;   // (the AI plans its way at each checkpoint: trackbuild AI_PLAN_LEAD)
                                 const float past = RA->length > 0 && (int)RA->arc.size() == RA->n ? fmodf(RA->arc[icb] - RA->arc[i1] + RA->length, RA->length) : 1e9f;
-                                if (span <= RA->n / 2 && past < 60.0f)   // (the plan to it ends before the merge: trackbuild AI_MERGE_PAST)
+                                if (past < 60.0f)   // (the plan to it ends before the merge: trackbuild AI_MERGE_PAST)
                                     ImGui::TextColored(ImVec4(0.95f, 0.35f, 0.35f, 1), "%s is only %.0f past where it joins: the computer racers never take it (keep it 60 or more past).", nm.c_str(), past);
-                                if (span <= RA->n / 2 && lead < 250.0f)
+                                if (lead < 250.0f)
                                     ImGui::TextColored(ImVec4(0.95f, 0.6f, 0.2f, 1), "%s is only %.0f before the split point: the computer racers may not take it (keep the split point 250 past it).", nm.c_str(), lead);
                             }
                         } else if (sp.pts.size() >= 2) dim("It leaves or joins another split.");
@@ -14572,7 +14698,7 @@ int main(int argc, char** argv) {
             if (scroll) ImGui::BeginChild("##objlist", ImVec2(0, 260), true);
             for (int k = 0; k < (int)E.trk.objects.size(); k++) {
                 const Obj& o = E.trk.objects[k]; if (!listed(o) || (o.type == "plant" && k != E.obj && !in_multi(k))) continue;
-                std::string lab = obj_name(k) + (o.autop ? " *" : "") + "##ob" + std::to_string(k);
+                std::string lab = obj_name(k) + (o.autop ? " *" : "") + (obj_shown(o) ? "" : " (invisible)") + "##ob" + std::to_string(k);
                 if (!lq.empty()) { std::string l2 = lab.substr(0, lab.find("##")); std::transform(l2.begin(), l2.end(), l2.begin(), ::tolower);
                                    if (l2.find(lq) == std::string::npos && k != E.obj) continue; }
                 ImGui::ColorButton(("##mk" + std::to_string(k)).c_str(), obj_mark(o), ImGuiColorEditFlags_NoTooltip | ImGuiColorEditFlags_NoDragDrop | ImGuiColorEditFlags_NoBorder, ImVec2(10, ImGui::GetTextLineHeight()));
@@ -14675,6 +14801,17 @@ int main(int argc, char** argv) {
                     if (rot_field("##yaw", &face, 1, s_fraw, &s_fdrag)) { o.yaw = wrap180(obj_sense(o) * wrap180(face)); o.autop = false; E.changed(); }
                     if (g_af_hovered) ImGui::SetTooltip("Drag: in turn steps (Snapping, top bar; hold Shift: any angle). Double-click to type any angle.\nQ / E: turn by the turn step.");
                     if (g_af_activated) E.snapshot();
+                }
+                if (obj_hidable(o)) {                    // (user 2026-12-26: "a ticked box that says "Visible" and when unticked the object becomes
+                    bool vis = obj_shown(o);             //  invisible. It should not become invisible in the editor, just in race")
+                    if (ImGui::Checkbox("Visible", &vis)) {
+                        E.snapshot();
+                        std::vector<int> ks; if (in_multi(E.obj)) ks = g_multi; else ks.push_back(E.obj);
+                        for (int k : ks) if (Obj& q = E.trk.objects[k]; obj_hidable(q)) { if (q.type == "boost" || q.type == "launch") q.pad_hidden = !vis; else q.visible = vis; }
+                        E.changed();
+                    }
+                    if (ImGui::IsItemHovered()) ImGui::SetTooltip(o.type == "plant" ? "Unticked: not in the race. It shows see-through here." :
+                                                                  "Unticked: racers don't see it, but it still works and they still hit it.\nIt shows see-through here. With a group picked: all of them.");
                 }
                 if (ImGui::Button("Turn 90", ImVec2((LW - 24) / 2, 0))) { E.snapshot(); obj_turn90(o); E.changed(); }
                 ImGui::SameLine();
@@ -15102,8 +15239,6 @@ int main(int argc, char** argv) {
                         }
                         if (ImGui::IsItemHovered()) ImGui::SetTooltip("More places it can throw racers to: each racer goes to one of them at random.");
                     }
-                    bool hid = o.pad_hidden;   // (no "Works from any direction": pads do anyway - user 2026-12-09)
-                    if (ImGui::Checkbox("Hide its look (no glow)", &hid)) { E.snapshot(); o.pad_hidden = hid; E.changed(); }
                 }
                 if (o.type == "sound") {
                     const AmbientSound* a = ambient_of(o.kind);
@@ -15271,7 +15406,7 @@ int main(int argc, char** argv) {
                     if (ImGui::Combo("##hwn", &o.window_tex, "Style 1\0Style 2\0Style 3\0")) { E.snapshot(); E.changed(); }
                 }
                 if (o.type == "scenery" || o.type == "breakable" || o.type == "piece" || o.type == "house" ||   // its textures, swapped
-                    (o.type == "mover" && o.file.empty() && o.kind != "object") || o.type == "lever") {
+                    (o.type == "mover" && o.file.empty()) || o.type == "lever") {
                     const auto slots = obj_tex_slots(o);   // (user 2026-12-05: "select texture for kickers, ramps, ... and all the game models")
                     ImGui::SeparatorText("Textures");
                     if (slots.empty()) ImGui::TextDisabled(o.type == "piece" ? "Its model is being made..." : "Its model is not in your game assets yet.");
@@ -15992,6 +16127,42 @@ int main(int argc, char** argv) {
             if (ux_frames == 4) { E.trk.objects[0].x += 10; } else if (ux_frames == 5) { E.trk.objects[1].yaw += 30; E.trk.objects[1].lift += 1; } else { E.trk.objects.erase(E.trk.objects.begin() + 2); }
             E.changed();
         }
+        // the start camera's preview: the view flies; its points and way drawn in the Look tool
+        {   static bool was = false;
+            if (g_in_at >= 0 && g_in_t0 < 0 && g_look_tab == 1 && !E.trk.intro.empty()) { g_in_back = cam; g_in_t0 = 0; }
+            if (g_in_t0 >= 0 && (E.trk.intro.empty() || tool != 6 || g_look_tab != 1 || E.trk.intro_mode != 1)) { g_in_t0 = -1; cam = g_in_back; }
+            if (g_in_t0 >= 0) {
+                const float t = g_in_at >= 0 ? g_in_at : (float)(SDL_GetTicks() / 1000.0 - g_in_t0), T = intro_secs(E.trk.intro);
+                if (t > T + 0.8f || (g_in_at < 0 && ImGui::IsKeyPressed(ImGuiKey_Escape))) { g_in_t0 = -1; cam = g_in_back; }
+                else { float p[5]; intro_pose(E.trk.intro, E.trk.intro_smooth, t, p); cam.top = false; for (int k = 0; k < 3; k++) cam.pos[k] = p[k]; cam.yaw = p[3]; cam.pitch = p[4]; }
+            }
+            g_fovy = g_in_t0 >= 0 ? 1.124f : 1.05f;     // (the intro camera's view window 1.192: 64 degrees high)
+            was = g_in_t0 >= 0; (void)was;
+            if (tool == 6 && g_look_tab == 1 && E.trk.intro_mode == 1 && g_in_t0 < 0 && !E.trk.intro.empty()) {
+                cam.view(eye, fwd); vpm = mul(perspective(g_fovy, vp_w / vp_h, 0.5f, 12000.0f), look_at(eye, fwd));
+                ImDrawList* D = ImGui::GetBackgroundDrawList(); const auto& K = E.trk.intro;
+                const float T = intro_secs(K); ImVec2 a, b; bool have = false;
+                const int n = std::min(600, 24 * (int)K.size());
+                for (int i = 0; i <= n && K.size() > 1; i++) {
+                    float p[5]; intro_pose(K, E.trk.intro_smooth, T * i / n, p);
+                    const bool ok = to_screen(V3{p[0], p[1], p[2]}, &b);
+                    if (ok && have) D->AddLine(a, b, IM_COL32(90, 200, 255, 255), 2.5f);
+                    a = b; have = ok;
+                }
+                for (int k = 0; k < (int)K.size(); k++) {   // (a small camera at each point: its picture's corners 6 in front)
+                    Cam c; c.yaw = K[k].yaw; c.pitch = K[k].pitch; float f[3]; c.fwd(f);
+                    const float r[3] = {cosf(c.yaw), 0, sinf(c.yaw)}, u[3] = {-sinf(c.pitch) * sinf(c.yaw), cosf(c.pitch), sinf(c.pitch) * cosf(c.yaw)};
+                    ImVec2 o, q[4]; bool ok = to_screen(V3{K[k].pos[0], K[k].pos[1], K[k].pos[2]}, &o);
+                    for (int j = 0; j < 4; j++) { const float sx = (j == 0 || j == 3 ? -1.0f : 1.0f) * 5.0f, sy = (j < 2 ? -1.0f : 1.0f) * 3.2f;
+                        ok = to_screen(V3{K[k].pos[0] + f[0] * 6 + r[0] * sx + u[0] * sy, K[k].pos[1] + f[1] * 6 + r[1] * sx + u[1] * sy, K[k].pos[2] + f[2] * 6 + r[2] * sx + u[2] * sy}, &q[j]) && ok; }
+                    if (!ok) continue;
+                    const ImU32 col = k == g_in_pick ? IM_COL32(255, 180, 40, 255) : IM_COL32(90, 200, 255, 255);
+                    for (int j = 0; j < 4; j++) { D->AddLine(o, q[j], col, 1.5f); D->AddLine(q[j], q[(j + 1) % 4], col, 1.5f); }
+                    D->AddCircleFilled(o, 9, col); char nb[8]; snprintf(nb, sizeof nb, "%d", k + 1);
+                    const ImVec2 ts = ImGui::CalcTextSize(nb); D->AddText(ImVec2(o.x - ts.x / 2, o.y - ts.y / 2), IM_COL32(0, 0, 0, 255), nb);
+                }
+            }
+        }
         if ((g_ux_test & 8) && ux_frames == 4 && !E.trk.objects.empty()) {   // (tests) --layer: object 0 in a hidden layer, 1 in a locked one
             E.trk.layers = {Layer{"Signs"}, Layer{"Start area"}}; E.trk.layers[0].hidden = true; E.trk.layers[1].locked = true;
             E.trk.objects[0].layer = "Signs"; if (E.trk.objects.size() > 1) E.trk.objects[1].layer = "Start area"; E.changed();
@@ -16004,7 +16175,7 @@ int main(int argc, char** argv) {
             g_ctx_req = false;
             int ww, wh; SDL_GetWindowSize(win, &ww, &wh);
             const float cx = g_rc_xy[0] * io.DisplaySize.x / std::max(1, ww), cy = g_rc_xy[1] * io.DisplaySize.y / std::max(1, wh);
-            cam.view(eye, fwd); vpm = mul(perspective(1.05f, vp_w / vp_h, 0.5f, 12000.0f), look_at(eye, fwd));
+            cam.view(eye, fwd); vpm = mul(perspective(g_fovy, vp_w / vp_h, 0.5f, 12000.0f), look_at(eye, fwd));
             g_ctx_hit = place_hit(cx, cy, E.R().pts.empty() ? 4.0f : E.R().pts.back().y, &g_ctx_pt);
             g_ctx_obj = tool == 0 || (!obj_tool(tool) && tool_own(cx, cy, false)) ? -1 : pick_obj(cx, cy, [&](const Obj& o) { return obj_pickable(o, tool); });   // (Ground: never left by a click)
             g_ctx_iw = tool != 0 && g_ctx_obj < 0 && (tool == 9 || (g_view.iwalls && !tool_own(cx, cy, false))) ? iw_pick_wall(cx, cy, &g_ctx_iwseg, &g_ctx_iwat) : -1;   // (the wall there, picked)
@@ -16027,7 +16198,7 @@ int main(int argc, char** argv) {
         // handles, labels and check marks over the 3D view (behind the panels)
         {   cam.view(eye, fwd);
             int pw0, ph0; SDL_GetWindowSizeInPixels(win, &pw0, &ph0);
-            M4 proj = perspective(1.05f, vp_w / vp_h, 0.5f, 12000.0f);
+            M4 proj = perspective(g_fovy, vp_w / vp_h, 0.5f, 12000.0f);
             vpm = mul(proj, look_at(eye, fwd));
             ImDrawList* dl = ImGui::GetBackgroundDrawList();
             dl->PushClipRect(ImVec2(vp_x, vp_y), ImVec2(vp_x + vp_w, vp_y + vp_h), false);
@@ -17179,9 +17350,11 @@ int main(int argc, char** argv) {
             G.Uniform1i(G.GetUniformLocation(p_mesh, "u_va"), 0); glDepthMask(GL_TRUE); glDisable(GL_POLYGON_OFFSET_FILL);
         }
         g_drop_draws.clear();                                                      // (the eye dropper: the models drawn this frame)
+        const GLint u_ghost = G.GetUniformLocation(p_mesh, "u_ghost");             // (an object invisible in the race: nothing here (-1), see-through below)
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // plants: Suburbs' meshes, turned and scaled
                 if (o.type != "plant" || !g_view.scenery || layer_hidden(o)) continue;
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 const Mesh* m = plant_mesh(o.level, o.atomic);
                 if (!m) continue;
                 const float yr = o.yaw * 0.01745329f, c = cosf(yr) * o.scale, sn = sinf(yr) * o.scale;
@@ -17203,6 +17376,7 @@ int main(int argc, char** argv) {
             for (const Obj& o : E.trk.objects) {
                 const bool scen = o.type == "scenery", fc = fixed_creature(o);
                 if (layer_hidden(o) || ((scen || o.type == "breakable") && !g_view.scenery)) continue;
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 const Mesh* m = scen ? asset_mesh(true, "level:" + o.level + ";atomic:" + std::to_string(o.atomic)) : real_mesh(o);
                 if (!m) continue;
                 const bool chi = scen && o.collide && g_cside_hi >= 0 && (int)(&o - &E.trk.objects[0]) == E.obj;
@@ -17274,6 +17448,7 @@ int main(int argc, char** argv) {
                 }
             }
             if (cs_set) { G.Uniform4f(u_over, 0, 0, 0, 0); G.Uniform1i(G.GetUniformLocation(p_mesh, "u_over_auto"), 0); }
+            G.Uniform1f(u_ghost, 0);
             if (!g_houses.parts.empty()) {
                 G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, vpm.m);
                 G.BindVertexArray(g_houses.vao);
@@ -17284,6 +17459,7 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        G.Uniform1f(u_ghost, 0);
         if (!g_shapes.parts.empty() && (tool != 3 || !E.preview_alone) && g_view.pieces) {       // basic shapes
             G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, vpm.m);
             G.BindVertexArray(g_shapes.vao);
@@ -17305,6 +17481,7 @@ int main(int argc, char** argv) {
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // custom models, as trackbuild.place_models places them
                 if ((o.type != "model" && o.type != "sign") || !g_view.scenery || layer_hidden(o)) continue;
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 const ModelView* mv = obj_view(o);
                 if (!mv || !mv->loaded) continue;
                 const Mesh& m = mv->mesh;
@@ -17323,9 +17500,19 @@ int main(int argc, char** argv) {
                     glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
                 }
             }
+        auto draw_parts = [&](const Obj& o, const Mesh& m) {                       // (a model's parts with the object's own textures, their size and place)
+            for (auto& pt : m.parts) {
+                const GLuint tx = obj_tex(o, pt); float uk[2], um[3]; obj_uvk(o, pt, uk); obj_uvmv(o, pt, um);
+                G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), tx ? 1 : 0); glBindTexture(GL_TEXTURE_2D, tx);
+                G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), uk[0], uk[1]); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), um[0], um[1], um[2]);
+                glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
+            }
+            G.Uniform2f(G.GetUniformLocation(p_mesh, "u_uvk"), 0, 0); G.Uniform3f(G.GetUniformLocation(p_mesh, "u_uvmv"), 0, 0, 0);
+        };
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // moving objects: their look, posed (mover_point)
                 if (o.type != "mover" || o.kind != "object" || !g_view.triggers || layer_hidden(o)) continue;
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 MoLook L = mo_look(o);
                 const int oi = (int)(&o - &E.trk.objects[0]);
                 const M4 model = L.me ? mo_model(o, L, mo_now(o, oi)) : mo_box_model(o, L, mo_now(o, oi));
@@ -17334,15 +17521,12 @@ int main(int argc, char** argv) {
                 M4 mvp = mul(vpm, model);
                 G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, mvp.m);
                 G.BindVertexArray(L.me->vao);
-                for (auto& pt : L.me->parts) {
-                    G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0);
-                    glBindTexture(GL_TEXTURE_2D, pt.tex);
-                    glDrawElements(GL_TRIANGLES, (GLsizei)pt.count, GL_UNSIGNED_INT, (void*)(uintptr_t)(pt.first * 4));
-                }
+                draw_parts(o, *L.me);
             }
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // gates with a model of their own (trackbuild.mover_models)
                 if (o.type != "mover" || o.file.empty() || o.kind == "object" || !g_view.triggers || layer_hidden(o)) continue;
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 auto it = g_models.find(model_full(o.file, E.path));
                 if (it == g_models.end() || !it->second.loaded) continue;
                 const Mesh& m = it->second.mesh;
@@ -17378,6 +17562,7 @@ int main(int argc, char** argv) {
         if (tool != 3 || !E.preview_alone)
             for (const Obj& o : E.trk.objects) {                                    // stock movers: the game's model, moved as
                 if (o.type != "mover" || !o.file.empty() || o.kind == "object" || !g_view.triggers || layer_hidden(o)) continue;   // mover_point (user
+                G.Uniform1f(u_ghost, o.visible ? 0.0f : -1.0f);
                 const Mesh* m = mover_mesh(o);                                      // 2026-12-09: "Objects from Moving parts and
                 if (!m) continue;                                                   // levers category don't show their in-game look")
                 const bool two = o.kind != "floodgate", br = o.kind == "bridge";
@@ -17408,7 +17593,7 @@ int main(int argc, char** argv) {
                     const float in[4][3] = {{0, 0, 0}, {1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
                     for (int q = 0; q < 4; q++) {
                         if (pa.part >= 0) mover_point(o, pa.part, f, in[q], r[q]);
-                        else for (int i = 0; i < 3; i++) r[q][i] = in[q][i] * (br ? o.mv_size : 1.0f);
+                        else { for (int i = 0; i < 3; i++) r[q][i] = in[q][i] * (br ? o.mv_size : 1.0f); mover_stand(o, r[q]); }
                     }
                     auto W = [&](const float* v, float w) { return V3{lx * v[0] + fx * v[2] + o.x * w, v[1] + o.y * w, lz * v[0] + fz * v[2] + o.z * w}; };
                     M4 model{};
@@ -17429,6 +17614,31 @@ int main(int argc, char** argv) {
                 }
                 for (int q = 0; q < 3; q++) { glDisable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), 0, 0, 0, 1); }
             }
+        if (tool != 3 || !E.preview_alone) {                                       // the objects invisible in the race: see-through, over the rest
+            glDepthMask(GL_FALSE);
+            static const char* const UC[3] = {"u_clip", "u_clip2", "u_clip3"};
+            for (const DropDraw& D : g_drop_draws) {
+                if (D.obj < 0 || D.obj >= (int)E.trk.objects.size() || !D.m || E.trk.objects[D.obj].visible) continue;
+                G.Uniform1f(u_ghost, D.obj == E.obj ? 0.6f : 0.35f);
+                for (int q = 0; q < D.np; q++) { glEnable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), D.pl[q][0], D.pl[q][1], D.pl[q][2], D.pl[q][3]); }
+                const M4 mvp = mul(vpm, D.model);
+                G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, mvp.m);
+                G.BindVertexArray(D.m->vao);
+                draw_parts(E.trk.objects[D.obj], *D.m);
+                for (int q = 0; q < D.np; q++) { glDisable(GL_CLIP_DISTANCE0 + q); G.Uniform4f(G.GetUniformLocation(p_mesh, UC[q]), 0, 0, 0, 1); }
+            }
+            if (!g_ghosts.parts.empty() && g_view.pieces) {
+                G.Uniform1f(u_ghost, 0.35f);
+                G.UniformMatrix4fv(G.GetUniformLocation(p_mesh, "u_mvp"), 1, GL_FALSE, vpm.m);
+                G.BindVertexArray(g_ghosts.vao);
+                for (auto& pt : g_ghosts.parts) {
+                    G.Uniform1i(G.GetUniformLocation(p_mesh, "u_has_tex"), pt.tex ? 1 : 0); glBindTexture(GL_TEXTURE_2D, pt.tex);
+                    glDrawArrays(GL_TRIANGLES, pt.first, pt.count);
+                }
+            }
+            glDepthMask(GL_TRUE);
+        }
+        G.Uniform1f(u_ghost, 0);
         if (mesh.vao && tool == 3 && E.preview_alone) {                            // the object from the library, on the ground at the origin
             M4 model{}; model.m[0] = model.m[5] = model.m[10] = model.m[15] = 1; model.m[13] = -mesh.lo[1];
             M4 mvp = mul(vpm, model);

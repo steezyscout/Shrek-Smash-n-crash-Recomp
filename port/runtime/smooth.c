@@ -105,6 +105,44 @@ bool smooth_mine_sound(CPUState* c) {
     return false;
 }
 
+/* NO LATE HIT SOUNDS (user 2026-12-27: "When getting hit by an item that causes a spin-out, a late bump voiceline
+   sound is often played after"): a hit (0x800508B8) marks the thrower "my attack hit" and the one hit "I was hit"
+   (racer +0x19C bits 1 / 2), and the racer's update (0x8004BC1C, f1 = the time step) starts that action - kind 2 / 1,
+   its sound with it - as soon as the kart's animation lets it. In a spin-out (car +0x2A4 = 4) it does not, so the
+   hurt line (the same recordings as a hard bump's) came right after the spin: 1.6 - 2.2 s after the hit, every time,
+   on top of the line the spin itself starts with (the original game does it too). The action still plays; its sound
+   does not when the kart was in a spin-out until a moment ago, or when the mark waited over 0.3 s.
+   registry_patches.py 0x8004B704 asks. SNC_LATEVOICE=1: as before. */
+static float g_since_spin[8] = {99, 99, 99, 99, 99, 99, 99, 99}, g_mark_age[8][2];
+void smooth_late_reactions(CPUState* c) {                         /* 0x8004BC1C, each racer */
+    const u32 r = (u32)c->gpr[3];
+    if (!okp(r) || r32(r) != 0x802B05D0u) return;
+    const u32 id = r32(r + 0xA90), v = r32(r + 0x19C), car = r32(r + 0xABC);
+    if (id >= 8) return;
+    m_own_fpu(c);
+    const float dt = (float)c->fpr[1];
+    if (okp(car) && r32(car + 0x2A4) == 4) g_since_spin[id] = 0;
+    else if (g_since_spin[id] < 99) g_since_spin[id] += dt;
+    for (int b = 0; b < 2; b++) g_mark_age[id][b] = v >> b & 1 ? g_mark_age[id][b] + dt : 0;
+}
+void smooth_spin_seen(u32 r, float dt) {                          /* netmgr.c, a joining player's PC, each racer: its game does not run 0x8004BC1C */
+    if (!okp(r) || r32(r) != 0x802B05D0u) return;
+    const u32 id = r32(r + 0xA90), car = r32(r + 0xABC);
+    if (id >= 8) return;
+    if (okp(car) && r32(car + 0x2A4) == 4) g_since_spin[id] = 0;
+    else if (g_since_spin[id] < 99) g_since_spin[id] += dt;
+}
+int smooth_late_sound(u32 r, u32 kind) {                          /* an action's sound is about to start: 1 = no */
+    static int off = -1; if (off < 0) off = getenv("SNC_LATEVOICE") != NULL;
+    if (off || (kind != 1 && kind != 2) || !okp(r) || r32(r) != 0x802B05D0u) return 0;
+    const u32 id = r32(r + 0xA90);
+    if (id >= 8) return 0;
+    const int no = g_mark_age[id][kind == 2 ? 0 : 1] > 0.3f || (kind == 1 && g_since_spin[id] < 0.5f);
+    static int lg = -1; if (lg < 0) lg = getenv("SNC_SNDPLAY") != NULL;
+    if (lg) fprintf(stderr, "latesound: racer %u kind %u: waited %.2f s, %.2f s since a spin-out: %s%c", id, kind, g_mark_age[id][kind == 2 ? 0 : 1], g_since_spin[id], no ? "silent" : "plays", 10);
+    return no;
+}
+
 /* (tests) SNC_PICKLOG=1: the sound scripts' "one of n, not the last" pick (0x8007EB78, after the random draw):
    n, the draw, the list, its last, the random state - logged only */
 bool smooth_picklog(CPUState* c) {

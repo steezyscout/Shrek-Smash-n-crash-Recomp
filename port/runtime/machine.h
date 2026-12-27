@@ -42,8 +42,8 @@ typedef struct Machine {
 extern Machine g_m;
 
 /* Guest RAM: host memory holds 64 MB (cpu->ram_size = SNC_RAM_SIZE, guest.h / snc_cpu.h). The game is told it has
-   g_game_ram (0x80000028 / 0x800000F0; the disc boot puts the FST at its top): 24 MB as the console, 48 MB when
-   content packs are loaded (harness.c; more room for big packs, as a development console). Registry RAM
+   g_game_ram (0x80000028 / 0x800000F0; the disc boot puts the FST at its top): 48 MB (harness.c; the console had 24:
+   too little online and for big packs), as a development console. Registry RAM
    (registry.c) is 0x83000000..0x83FFFFFF, above both. */
 extern u32 g_game_ram;
 #define SNC_GAME_RAM g_game_ram

@@ -206,6 +206,7 @@ static int run_boot(CPUState* cpu, u64 max_blocks) {
             sp = back;
         }
         fprintf(stderr, "STOPPED: %s; pc %08X lr %08X; calls:%s%c", why, cpu->pc, cpu->lr, bt, 10);
+        fprintf(stderr, "registers:"); for (int i = 0; i < 32; i++) fprintf(stderr, " r%d %08X", i, (u32)cpu->gpr[i]); fputc(10, stderr);
         fflush(stderr);
 #if !defined(SNC_PLAYER) || defined(SNC_ONLINE)
         { void online_logf(const char* fmt, ...);
@@ -363,12 +364,15 @@ int main(int argc, char** argv) {
 #ifdef SNC_PLAYER
     { void toolhost_load(void); toolhost_load(); }    /* the SnC tool, when dropped into mods/ (toolhost.c) */
 #endif
-    /* the game's RAM: 24 MB as the console; 48 MB (a development console's) with content packs, which need room
+    /* the game's RAM: 48 MB (a development console's), not the console's 24. Content packs need the room, and so does
+       ONLINE PLAY (user 2026-12-26: "when a client selects a hat, the race will get stuck on the loading screen
+       forever"): a player's PC loads the textures of all 12 characters (netmgr.c chars_start); without mods, at 24 MB,
+       the Graphics heap ran out on the bigger tracks while loading, a model part came back empty and the next picture
+       called address 0 (lr 800EC690). It also keeps the entities at the same addresses on PCs with and without mods.
        (a full-quality character did not fit in the stock heaps); SNC_GAME_RAM_MB=24..48 overrides */
     {
         const char* e = getenv("SNC_GAME_RAM_MB");
-        const char* np = getenv("SNC_PACKS_N");           /* mods.c: number of packs (0 = only the port's menus) */
-        u32 mb = e ? (u32)atoi(e) : getenv("SNC_PACKS") && (!np || atoi(np) > 0) ? 48u : 24u;
+        u32 mb = e ? (u32)atoi(e) : 48u;
         if (mb < 24 || mb > 48) mb = 24;
         g_game_ram = mb << 20;
         if (mb != 24) fprintf(stderr, "game RAM: %u MB\n", mb);

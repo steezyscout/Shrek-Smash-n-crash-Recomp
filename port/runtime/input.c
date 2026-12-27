@@ -109,6 +109,45 @@ static void vpads_tick(void) {
         if (sscanf(p, "%llu:%d:%7[a-z0-9]", &at, &k, w) != 3 || k < 0 || k >= g_vpads) continue;
         if (w[0] == 'o') { if (f == at && g_vid[k]) { SDL_DetachVirtualJoystick(g_vid[k]); g_vid[k] = 0; } continue; }
         if (w[0] == 'i') { if (f == at && !g_vid[k]) vpad_in(k); continue; }
+        if ((w[0] == 'l' || w[0] == 'r') && w[1] == 't') {   /* "lt" / "rt": the trigger pulled in 6 fields, held, let go over 40 with a wobble (a worn spring) */
+            int n = 60; sscanf(p, "%*llu:%*d:%*[a-z]:%d", &n);
+            const s64 t = (s64)(f - at); SDL_Joystick* j = g_vid[k] ? SDL_GetJoystickFromID(g_vid[k]) : NULL;
+            if (j && f >= at && t <= n + 48) {
+                int v = t < 6 ? (int)t * 5461 : t < 6 + n ? 32767 : t < 46 + n ? 32767 - (int)(t - 6 - n) * 819 + ((t & 1) ? 2200 : -2200) : 0;
+                v = v < 0 ? 0 : v > 32767 ? 32767 : v;
+                SDL_SetJoystickVirtualAxis(j, w[0] == 'l' ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER, (Sint16)(v * 2 - 32767));
+            }
+            continue;
+        }
+        if (!strcmp(w, "rec")) {      /* "rec:<ms>": both pads' left trigger from a recording (SNC_VPADREC: "seconds (lt, rt) (lt, rt)" lines), from that time */
+            static struct { int ms, v[2]; } rc[4096]; static int nr = -1;
+            if (nr < 0) {
+                FILE* h = fopen(getenv("SNC_VPADREC") ? getenv("SNC_VPADREC") : "", "r"); char ln[128]; double s; int a, b, c, d;
+                for (nr = 0; h && nr < 4096 && fgets(ln, sizeof ln, h);) if (sscanf(ln, "%lf (%d, %d) (%d, %d)", &s, &a, &b, &c, &d) == 5) { rc[nr].ms = (int)(s * 1000); rc[nr].v[0] = a; rc[nr++].v[1] = c; }
+                if (h) fclose(h);
+            }
+            int from = 0; sscanf(p, "%*llu:%*d:%*[a-z]:%d", &from);
+            u32 vi_get_hz(void);
+            SDL_Joystick* j = g_vid[k] ? SDL_GetJoystickFromID(g_vid[k]) : NULL;
+            if (j && f >= at && k < 2) {
+                const int ms = from + (int)((double)(f - at) * 1000.0 / vi_get_hz()); int v = 0;
+                for (int i = 0; i < nr && rc[i].ms <= ms; i++) v = rc[i].v[k];
+                SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (Sint16)(v * 257 - 32768));
+            }
+            continue;
+        }
+        if ((w[0] == 'l' || w[0] == 'z') && w[1] >= '0' && w[1] <= '9') {      /* "l85:<n>": the left trigger full for n fields, eased to 85 % (with a wobble) for n, let go */
+            int n = 60; sscanf(p, "%*llu:%*d:%*[a-z0-9]:%d", &n);
+            const s64 t = (s64)(f - at); SDL_Joystick* j = g_vid[k] ? SDL_GetJoystickFromID(g_vid[k]) : NULL;
+            if (j && f >= at && t <= 2 * n + 12) {
+                const int to = atoi(w + 1) * 327;
+                int v = t < 6 ? (int)t * 5461 : t < n ? 32767 : t < 2 * n ? to + ((t & 1) ? 300 : -300) : t < 2 * n + 10 ? to * (int)(2 * n + 10 - t) / 10 : 0;
+                v = v < 0 ? 0 : v > 32767 ? 32767 : v;
+                if (w[0] == 'z' && v < 32000) v = v * 8 & 32767;       /* ("z85": a bad copy, that starts over 8 times on the way) */
+                SDL_SetJoystickVirtualAxis(j, SDL_GAMEPAD_AXIS_LEFT_TRIGGER, (Sint16)(v * 2 - 32767));
+            }
+            continue;
+        }
         int n = 8; sscanf(p, "%*llu:%*d:%*[0-9]:%d", &n);
         if (f >= at && f < at + (u64)n) now[k] |= 1u << (atoi(w) & 31);
     }
@@ -214,6 +253,7 @@ static void pads_refresh(void) {
 #define DEV_KEYS (-1)
 static int g_dev[4];                             /* players 1-4 */
 static bool g_dev_lost[4];                       /* its gamepad went out during a race */
+static int g_twin[4];                            /* the other gamepad that is the same controller (slots_tick) */
 static int g_lost_max[4];                        /* ... the newest gamepad there was then: a later one takes its place */
 static bool g_own;                               /* the slots count: each port is its player's device alone, from the
                                                     character select until the player count is asked for again */
@@ -276,7 +316,7 @@ static void slots_tick(bool cs, int players) {
     if (last == vi_fields()) return;
     last = vi_fields();
     const bool lg = getenv("SNC_INPUTLOG") != NULL;
-    if (cs && !g_own) { g_own = true; memset(g_dev, 0, sizeof g_dev); memset(g_hush, 0, sizeof g_hush); memset(g_dev_lost, 0, sizeof g_dev_lost); g_dev[0] = dev_first(); }
+    if (cs && !g_own) { g_own = true; memset(g_twin, 0, sizeof g_twin); memset(g_dev, 0, sizeof g_dev); memset(g_hush, 0, sizeof g_hush); memset(g_dev_lost, 0, sizeof g_dev_lost); g_dev[0] = dev_first(); }
     if (!g_own) { cs = false; memset(g_dev, 0, sizeof g_dev); memset(g_dev_lost, 0, sizeof g_dev_lost); }
     for (int p = 0; p < 4; p++) if (g_dev[p] && !dev_live(g_dev[p])) {
         if (lg) fprintf(stderr, "input: field %llu P%d's device went out%c", (unsigned long long)vi_fields(), p + 1, 10);
@@ -312,7 +352,7 @@ static void slots_tick(bool cs, int players) {
             for (int j = 0; j < g_npads && j < MAX_PADS && join; j++) {
                 const u64 a = pr[j].at, z = pr[i].at;
                 if (j != i && dev_slot(pr[j].d) >= 0 && pr[j].btn == pr[i].btn && (a > z ? a - z : z - a) <= TWIN_T) {
-                    join = false;
+                    join = false; g_twin[dev_slot(pr[j].d)] = d;
                     if (lg) fprintf(stderr, "input: field %llu gamepad %d pressed with P%d's: the same controller%c", (unsigned long long)vi_fields(), i, dev_slot(pr[j].d) + 1, 10);
                 }
             }
@@ -556,8 +596,11 @@ static const u16 ACT_BUTTON[ACT_N] = {B_A, B_B, B_X, B_Y, B_Z, B_L, B_R, B_START
                                       B_UP, B_DOWN, B_LEFT, B_RIGHT};
 int g_key_binds[4][ACT_N], g_pad_binds[4][ACT_N], g_bind_player;
 /* the player whose controls the Remap page shows first: in a local game the one who used a device last; *dev its kind */
+/* the kind of device that pressed the last Start / A (Enter / Space, a click): 1 keyboard / mouse, 2 gamepad */
+int input_last_device(void);
+int input_go_kind(void) { return g_go_dev > 0 ? 2 : g_go_dev == DEV_KEYS ? 1 : input_last_device() == 2 ? 2 : 1; }
 int input_page_player(int* dev) {
-    if (!g_own) return 0;
+    if (!g_own) { *dev = input_go_kind(); return 0; }   /* (user 2026-12-27: "if I open the remap screen using a mouse or keyboard, it will show keyboard controls by default") */
     int input_last_device(void);
     const int d = input_last_device() == 2 ? g_menu_pad : DEV_KEYS, p = dev_slot(d);
     if (p >= 0) *dev = d == DEV_KEYS ? 1 : 2;
@@ -582,9 +625,80 @@ static int axis_dir(SDL_Gamepad* g, int in) {
     return v < 0 ? 0 : v > 32767 ? 32767 : v;
 }
 /* gamepad inputs: buttons, the triggers (PAD_LT / PAD_RT), stick directions (PAD_AXIS: past half way) */
+/* A TRIGGER AS ONE PRESS (user 2026-12-27: "when letting go of it the boost sound effect plays again ... detect the
+   trigger input twice when letting go of it", "the actuation point of triggers is way too sensitive"): the game takes
+   L / R as down from an analog 20 of 255 (0x80141018, its table 0x803279F0) and as up right below it, with nothing in
+   between: a finger or a spring that wobbles there on the way out is a second pull. Here a trigger goes down past a
+   third of its way and up again only below a sixth. SNC_TRIGRAW=1: as before. */
+#define TRIG_MIN 11000                                         /* (what a pressed trigger gives at least: well past the game's own point) */
+int g_trig_press = 34, g_trig_release = 17;                    /* percent of the pull (settings.txt; Options > Controls, ui.c) */
+#define TRIG_ON (g_trig_press * 32767 / 100)
+#define TRIG_OFF (g_trig_release * 32767 / 100)
+void input_trigger_points(int press, int release) {            /* (the release point stays under the press point) */
+    g_trig_press = press < 3 ? 3 : press > 98 ? 98 : press;
+    g_trig_release = release < 1 ? 1 : release > g_trig_press - 2 ? g_trig_press - 2 : release;
+}
+static bool trig_raw(void) { static int on = -1; if (on < 0) on = getenv("SNC_TRIGRAW") != NULL; return on; }
+/* A COPY WITH A BROKEN TRIGGER (user 2026-12-27, recorded): the XInput pad Windows' "Xbox HID Controller" driver adds
+   for a controller gives only the lowest 3 bits of the trigger, as 0, 32, 64 ... 224 of 255 - it starts over 32 times
+   in one pull. A pad is "good" once its trigger has given anything else (a real one does within a reading or two);
+   one that never has is left out as long as a good one is there. */
+static bool trig_good(SDL_Gamepad* g) {
+    static SDL_JoystickID good[MAX_PADS]; static int n;
+    const SDL_JoystickID id = SDL_GetGamepadID(g);
+    for (int i = 0; i < MAX_PADS; i++) if (good[i] == id) return true;
+    for (int r = 0; r < 2; r++) {
+        const int b = (SDL_GetGamepadAxis(g, r ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER) * 255 + 16383) / 32767;
+        if (b > 0 && b % 32) { good[n++ % MAX_PADS] = id; return true; }
+    }
+    return false;
+}
+/* the farthest of some pads' triggers, the good ones only if there is one */
+typedef struct { int all, good; bool any; } TrigMax;
+static void trig_max(TrigMax* m, SDL_Gamepad* g, SDL_GamepadAxis ax) {
+    const int v = SDL_GetGamepadAxis(g, ax);
+    if (v > m->all) m->all = v;
+    if (trig_good(g)) { m->any = true; if (v > m->good) m->good = v; }
+}
+float input_trigger_pull(void) {                               /* the farthest pulled trigger of any controller, 0..1 (the page's bar) */
+    TrigMax m = {0};
+    for (int i = 0; i < g_npads; i++) if (g_pads[i]) { trig_max(&m, g_pads[i], SDL_GAMEPAD_AXIS_LEFT_TRIGGER); trig_max(&m, g_pads[i], SDL_GAMEPAD_AXIS_RIGHT_TRIGGER); }
+    return (float)(m.any ? m.good : m.all) / 32767.0f;
+}
+/* how far a trigger is pulled: the farthest of the pad and its copies (user 2026-12-27: double presses while the page's
+   bar never went under the point - the race read one of the two XInput pads Windows shows for one controller, the bar
+   both). With one player here every pad is theirs; in local multiplayer the pad found to be the same controller */
+static int trig_axis(SDL_Gamepad* g, bool right) {
+    const SDL_GamepadAxis ax = right ? SDL_GAMEPAD_AXIS_RIGHT_TRIGGER : SDL_GAMEPAD_AXIS_LEFT_TRIGGER;
+    static int one = -1; if (one < 0) one = getenv("SNC_TRIGONE") != NULL;
+    TrigMax m = {0}; trig_max(&m, g, ax);
+    if (one) return m.all;                           /* (tests: the one pad, as before) */
+    const int p = g_own ? dev_slot((int)SDL_GetGamepadID(g)) : -1;
+    SDL_Gamepad* tw = p >= 0 && dev_slot(g_twin[p]) < 0 ? dev_pad(g_twin[p]) : NULL;
+    for (int i = 0; i < g_npads; i++) {
+        if (!g_pads[i] || g_pads[i] == g || (g_own && g_pads[i] != tw)) continue;
+        trig_max(&m, g_pads[i], ax);
+    }
+    return m.any ? m.good : m.all;
+}
+static int trig_amount(SDL_Gamepad* g, bool right) {               /* 0: up, else how far (at least TRIG_MIN) */
+    static struct { SDL_JoystickID id; bool down[2]; } st[MAX_PADS];
+    const int v = trig_axis(g, right);
+    if (trig_raw()) return v;
+    const SDL_JoystickID id = SDL_GetGamepadID(g);
+    int s = -1;
+    for (int i = 0; i < MAX_PADS; i++) if (st[i].id == id) s = i;
+    if (s < 0) {                                                   /* (a new gamepad: a free place, or one whose pad is gone) */
+        for (int i = 0; i < MAX_PADS && s < 0; i++) if (!st[i].id || !SDL_GetGamepadFromID(st[i].id)) s = i;
+        if (s < 0) return v > TRIG_ON ? (v > TRIG_MIN ? v : TRIG_MIN) : 0;
+        st[s].id = id; st[s].down[0] = st[s].down[1] = false;
+    }
+    bool* d = &st[s].down[right];
+    *d = v > (*d ? TRIG_OFF : TRIG_ON);
+    return !*d ? 0 : v > TRIG_MIN ? v : TRIG_MIN;
+}
 static bool pad_input(SDL_Gamepad* g, int in) {
-    if (in == PAD_LT) return SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_LEFT_TRIGGER) > 16000;
-    if (in == PAD_RT) return SDL_GetGamepadAxis(g, SDL_GAMEPAD_AXIS_RIGHT_TRIGGER) > 16000;
+    if (in == PAD_LT || in == PAD_RT) return trig_amount(g, in == PAD_RT) > (trig_raw() ? 16000 : 0);
     if (PAD_IS_AXIS(in)) return axis_dir(g, in) > 16000;
     return in >= 0 && in < SDL_GAMEPAD_BUTTON_COUNT && SDL_GetGamepadButton(g, (SDL_GamepadButton)in);
 }
@@ -782,10 +896,10 @@ static bool race_mode(int player) {          /* (player: local multiplayer's, ea
     static u64 since;
     u32 tick = g_rd32(0x803EE16Cu);
     if (tick != last_tick) { last_tick = tick; since = g_m.cycles; }
-    int net_mgr_me(void); bool ui_menu_open(void);
+    int net_mgr_me(void); bool ui_menu_prompt(void);
     if (net_mgr_me() >= 0) {                  /* online: the race never pauses - a stall of the counter is no pause; the
                                                  quit box (Start) is a menu on screen: menu keys there */
-        if (ui_menu_open()) return false;
+        if (ui_menu_prompt()) { if (getenv("SNC_WHYMENU")) { void ui_why_menu(void); ui_why_menu(); } return false; }
     }
     const bool stalled = net_mgr_me() < 0 && g_m.cycles - since > (u64)(CPU_HZ / 10);   /* paused (below) */
     u32 base = g_rd32(0x802B8980);
@@ -1023,14 +1137,14 @@ static void pad_raw(int port, PadState* p) {
                 *(c ? &p->cy : &p->sy) = axis8((Sint16)vy, true);
             }
         }
-        /* L / R: analog from a trigger (pressed past 28000), full from a button */
+        /* L / R: analog from a trigger (trig_amount), full from a button */
         for (int a = ACT_L; a <= ACT_R; a++) {
             int in = pb[a];
             u8* t = a == ACT_L ? &p->tl : &p->tr;
             if (in == PAD_LT || in == PAD_RT) {
-                Sint16 v = SDL_GetGamepadAxis(g, in == PAD_LT ? SDL_GAMEPAD_AXIS_LEFT_TRIGGER : SDL_GAMEPAD_AXIS_RIGHT_TRIGGER);
+                const int v = trig_amount(g, in == PAD_RT);        /* (the analog value and the button together: one press) */
                 if (v > *t * 128) *t = (u8)(v / 128);
-                if (v > 28000) p->buttons |= ACT_BUTTON[a];
+                if (v > (trig_raw() ? 28000 : 0)) p->buttons |= ACT_BUTTON[a];
             } else if (pad_input(g, in)) { *t = 255; p->buttons |= ACT_BUTTON[a]; }
         }
     }

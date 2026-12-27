@@ -406,7 +406,12 @@ void quickrace_tick(void) {
     wr32(GAMEDB + 0x10, (u32)mode);
     wr32(GAMEDB + 0x14, (u32)level);
     wr8(GAMEDB + 0x26, (u8)chr);
-    for (u32 t = 0; t < g_reg.chars; t++) wr32(g_reg.taken_flags + 4 * t, t == (u32)chr);
+    const char* bots = getenv("SNC_QRBOTS");              /* (tests) "12,1,2,3,4": the computer racers' characters (five or more; the rest count as taken) */
+    for (u32 t = 0; t < g_reg.chars; t++) {
+        bool in = !bots;
+        for (const char* p = bots; p && *p && !in; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL) in = (u32)atoi(p) == t;
+        wr32(g_reg.taken_flags + 4 * t, t == (u32)chr || !in);
+    }
     wr32(gc + 124, (u32)level);                          /* the race state's level (see the top) */
     wr32(gc + 84, 10);
     state = 2;

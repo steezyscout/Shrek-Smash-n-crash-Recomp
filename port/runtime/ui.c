@@ -231,6 +231,27 @@ bool ui_menu_open(void) {
     for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i])) return true;
     return false;
 }
+/* a menu or a prompt online (input.c race_mode): any live button (the results' "continue" prompt has no focus) but the
+   battle's own two labels, which are buttons too: "FIGHT!" and "Score" (text ids 0x138 / 0x139). With them every online
+   battle was "a menu" - Start opened the game's quit box, not the pause pages, and the menu's controls were on (user
+   2026-12-27: "online the battle mode is not using our own custom pause menu") */
+static bool btn_label(u32 b) { const u32 t = rd32(b + 0x104); return t == 0x138 || t == 0x139; }
+bool ui_menu_prompt(void) {
+    const u32 f = rd32(FOCUS_PTR);
+    if (btn_live(f) && !btn_label(f)) return true;
+    for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i]) && !btn_label(g_btns[i])) return true;
+    return false;
+}
+/* (tests, SNC_WHYMENU) the button that makes an online race a menu */
+void ui_why_menu(void) {
+    static u32 last; u32 e = btn_live(rd32(FOCUS_PTR)) ? rd32(FOCUS_PTR) : 0; int n = 0;
+    for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i])) { n++; if (!e) e = g_btns[i]; }
+    if (e == last) return;
+    last = e;
+    fprintf(stderr, "whymenu: field %llu: button %08X class %08X (focus %08X, %d live):", (unsigned long long)vi_fields(), e, rd32(e), rd32(FOCUS_PTR), n);
+    for (u32 o = 0; o < 0x220; o += 4) fprintf(stderr, " %X:%08X", o, rd32(e + o));
+    fputc(10, stderr);
+}
 /* input.c: the character select is on screen */
 static bool g_cs_up;
 bool ui_char_select_on(void) { return g_cs_up; }
@@ -303,6 +324,15 @@ static int g_sel, g_capture = -1;                              /* selected row; 
 /* the port-drawn page's rows before the actions: Player (local multiplayer's 1-4: input.h g_bind_player; not online, where
    this PC's player uses player 1's) and Device */
 static int remap_top(void) { int net_mgr_me(void); return net_mgr_me() >= 0 ? 1 : 2; }
+/* the controller's page has two rows more after the actions (user 2026-12-27: "I think a trigger threshold setting would
+   be useful. threshold for activating and one for deactivating. With a visual bar that reads the trigger press") */
+static int remap_trig(void) { return g_mode == 2 ? 2 : 0; }
+static int remap_n(void) { return remap_top() + NROWS + remap_trig() + 1; }
+static float remap_step(void) { return g_mode == 2 ? 17.3f : 20.0f; }   /* (all of them over the prompts' line) */
+extern int g_trig_press, g_trig_release;
+void input_trigger_points(int press, int release);
+float input_trigger_pull(void);
+u32 vi_get_hz(void);
 int ui_remap_nrows(void) { return NROWS; }
 int ui_remap_act(int k) { return k >= 0 && k < NROWS ? ROWS[k].act : -1; }
 const char* ui_remap_what(int k) { return k >= 0 && k < NROWS ? ROWS[k].what : ""; }
@@ -477,6 +507,7 @@ static void draw_prompts(int dev) {
 static void remap_row_pics(int k, float cy, bool sel) {
     (void)sel;
     k -= remap_top();
+    if (remap_trig() && (k == NROWS || k == NROWS + 1)) { pad_icon(PAD_LT, 170, (int)(cy + 0.5f), 0); pad_icon(PAD_RT, 192, (int)(cy + 0.5f), 0); return; }
     if (k < 0 || k >= NROWS) return;                           /* (Player, Device, Reset: text only) */
     int act = ROWS[k].act, y = (int)(cy + 0.5f);
     gc_icon(act, 180, y);
@@ -484,6 +515,24 @@ static void remap_row_pics(int k, float cy, bool sel) {
         if (g_mode == 1) keycap(g_key_bind[act] > 0 ? input_key_name(g_key_bind[act]) : "--", 460, y, 0xF2F4F8);
         else pad_icon(g_pad_bind[act], 460, y, act);
     }
+}
+
+/* the two trigger rows' bars: the pull right now (green while it counts as pressed) and the row's own point on it */
+#define TB_X 411.0f
+#define TB_W 60.0f
+static float g_tb_pull; static bool g_tb_down;
+static bool trig_bar_moved(void) {                             /* read again: is it another picture? */
+    const float v = input_trigger_pull(); const bool d = v * 100.0f > (float)(g_tb_down ? g_trig_release : g_trig_press);
+    if (d == g_tb_down && (int)(v * TB_W * S) == (int)(g_tb_pull * TB_W * S)) return false;
+    g_tb_pull = v; g_tb_down = d;
+    return true;
+}
+static void trig_bar(int k, float cy, bool sel) {
+    const int y = (int)(cy + 0.5f), at = k - remap_top() == NROWS ? g_trig_press : g_trig_release;
+    const int w = (int)(TB_W * S), f = (int)(g_tb_pull * TB_W * S);
+    uid_rect((int)(TB_X * S), (y - 5) * S, w, 10 * S, 2 * S, 0x2A2E44u, sel ? 0xE8F2FFu : 0x9A9AA2u, 1 * S);
+    if (f > 4) uid_rect((int)(TB_X * S) + 2, (y - 5) * S + 2, f - 4, 10 * S - 4, 1 * S, g_tb_down ? 0x3CC85Au : 0x3C8CF0u, 0, 0);
+    uid_rect((int)(TB_X * S + (float)at * 0.01f * TB_W * S) - 2, (y - 7) * S, 4, 14 * S, 1, sel ? 0xFFE04Au : 0xD8B070u, 0x202020u, 1);
 }
 
 /* input.c: the capture ended */
@@ -533,6 +582,7 @@ static void call_guest(CPUState* c, u32 func, u32 a0, u32 a1) {
 static void overlay_select(int r) {
     if (r == NROWS) {
         input_bind_defaults(g_mode);
+        if (g_mode == 2) input_trigger_points(34, 17);
         settings_save();
         snprintf(g_note, sizeof g_note, g_mode == 1 ? "Keyboard reset to defaults" : "Controller reset to defaults");
     } else {
@@ -780,7 +830,7 @@ static void op_act(int sel) {
         }
     } else if (g_op == 2) {
         if (sel == 0) { g_op = 3; g_sel = 0; }
-        else if (sel == 1) { g_op = 4; g_sel = 0; g_mode = input_last_device() == 2 ? 2 : 1; }
+        else if (sel == 1) { g_op = 4; g_sel = 0; }   /* (its device: input_page_player as the page opens) */
         else if (sel == 2) { g_op = 6; g_sel = 0; }
         else { g_op = 1; g_sel = 1; }
     } else if (g_op == 6) {
@@ -943,8 +993,8 @@ void ui_button_update(CPUState* c) {
     if (race) g_cs_up = false;
     if (pk) {
         const float Y0 = pk == 2 ? 124.0f : 130.0f;
-        float step = pk == 1 ? 28.0f : pk == 5 ? (g_op == 6 ? 48.0f : 34.0f) : 20.0f, sc = pk == 1 ? 0.62f : pk == 5 ? 0.8f : 0.55f;
-        int n = pk == 1 ? settings_video_n() : pk == 5 ? (g_op == 7 || g_op == 8 ? 2 : 4) : NROWS + 1 + remap_top();   /* (controls: Player, Device, the actions, Reset; 5: the online pause's lists) */
+        float step = pk == 1 ? 28.0f : pk == 5 ? (g_op == 6 ? 48.0f : 34.0f) : remap_step(), sc = pk == 1 ? 0.62f : pk == 5 ? 0.8f : g_mode == 2 ? 0.52f : 0.55f;
+        int n = pk == 1 ? settings_video_n() : pk == 5 ? (g_op == 7 || g_op == 8 ? 2 : 4) : remap_n();   /* (controls: Player, Device, the actions, Reset; 5: the online pause's lists) */
         { static int tst = -1; if (tst < 0) { const char* e = getenv("SNC_PAGESEL"); tst = e ? atoi(e) : 0; } if (tst && g_dirty) g_sel = tst % n; }   /* (tests) */
         if (!input_capturing()) {
             int sel = g_sel, d = 0;
@@ -961,7 +1011,13 @@ void ui_button_update(CPUState* c) {
             static int op_drag = -1;
             if (!(mb & SDL_BUTTON_LMASK) || !(pk == 5 && g_op == 6)) op_drag = -1;
             if (pk == 5 && g_op == 6 && click && hover >= 0 && hover <= 1 && gx >= OPB_X - 12 && gx < OPB_X + OPB_W + 12) op_drag = hover;
-            if (op_drag >= 0) sel = op_drag;
+            /* (the trigger rows' bars: the same) */
+            static int tb_drag = -1;
+            const int tb0 = pk == 2 && remap_trig() ? remap_top() + NROWS : -9;
+            if (!(mb & SDL_BUTTON_LMASK) || tb0 < 0) tb_drag = -1;
+            if (tb0 >= 0 && click && (hover == tb0 || hover == tb0 + 1) && gx >= TB_X - 4 && gx < TB_X + TB_W + 4) tb_drag = hover;
+            if (tb_drag >= 0) sel = tb_drag;
+            else if (op_drag >= 0) sel = op_drag;
             else if (moved && hover >= 0) sel = hover;
             if (sel != g_sel) { g_sel = sel; g_dirty = true; }
             bool act = key_edge(SDL_SCANCODE_RETURN, ks) || key_edge(SDL_SCANCODE_KP_ENTER, ks) || key_edge(SDL_SCANCODE_SPACE, ks) ||
@@ -1002,11 +1058,29 @@ void ui_button_update(CPUState* c) {
                 g_dirty = true;
             }
             else if (pk == 5) { if (act) op_act(g_sel); }
+            else if (tb0 >= 0 && (g_sel == tb0 || g_sel == tb0 + 1)) {
+                /* a point: Left / Right a percent (held: 20 a second), a click left / right of the text, or its bar dragged */
+                static bool changed; static u64 held; static float acc;
+                int* const p = g_sel == tb0 ? &g_trig_press : &g_trig_release; int v = *p;
+                const int hd = op_hold_dir(ks, pad);
+                if (tb_drag >= 0) v = (int)((gx - TB_X) / TB_W * 100.0f + 0.5f);
+                else if (d) { v += d; held = g_m.cycles; acc = 0; }
+                else if (click && hover == g_sel) v += gx < 320 ? -1 : 1;
+                else if (hd && g_m.cycles - held > (u64)CPU_HZ * 2 / 5) {
+                    acc += 20.0f / (float)vi_get_hz();
+                    while (acc >= 1.0f) { v += hd; acc -= 1.0f; }
+                }
+                if (v != *p) {
+                    if (g_sel == tb0) input_trigger_points(v, g_trig_release);
+                    else input_trigger_points(g_trig_press, v);
+                    changed = true; g_note[0] = 0; g_dirty = true;
+                } else if (changed && !hd && tb_drag < 0) { changed = false; settings_save(); }   /* (let go: kept) */
+            }
             else if (act || d) {
                 if (pk == 1) { settings_video_change(g_sel, act ? 2 : d); g_dirty = true; }
                 else if (g_sel == remap_top() - 2) { g_bind_player = (g_bind_player + (act ? 1 : d + 4)) % 4; g_note[0] = 0; g_dirty = true; }   /* Player */
                 else if (g_sel == remap_top() - 1) { g_mode = g_mode == 1 ? 2 : 1; g_note[0] = 0; g_dirty = true; }   /* Device */
-                else if (act) overlay_select(g_sel - remap_top());           /* an action (or Reset): as the old table's rows */
+                else if (act) overlay_select(g_sel == n - 1 ? NROWS : g_sel - remap_top());           /* an action (or Reset): as the old table's rows */
             }
             else if (rclick && !g_op) input_inject(GC_B, 6);
         }
@@ -1020,7 +1094,11 @@ void ui_button_update(CPUState* c) {
             else n = 0;
             step = g_op == 6 ? 48.0f : 34.0f;              /* (the page's own spacing too: the Sound page's is 48) */
         }
-        if (!g_dirty && g_bars_dirty && pk == 5 && g_op == 6) {     /* (only a volume changed: the bars alone) */
+        if (pk == 2) {                                              /* (Device changed the rows' number) */
+            n = remap_n(); step = remap_step(); sc = g_mode == 2 ? 0.52f : 0.55f;
+            if (remap_trig() && trig_bar_moved()) g_bars_dirty = true;
+        }
+        if (!g_dirty && g_bars_dirty && (pk == 2 || (pk == 5 && g_op == 6))) {     /* (only a volume changed: the bars alone) */
             bool page_redraw_moving(void);
             const u64 t0 = SDL_GetTicksNS();
             if (!page_redraw_moving()) g_dirty = true;
@@ -1031,7 +1109,7 @@ void ui_button_update(CPUState* c) {
             g_dirty = false;
             char buf[16][64]; const char* rows[16]; bool arrows[16];
             for (int r = 0; r < n && r < 16; r++) {
-                rows[r] = buf[r]; arrows[r] = pk == 1 || (pk == 2 && r < remap_top()) || (pk == 5 && g_op == 6 && r == 2);
+                rows[r] = buf[r]; arrows[r] = pk == 1 || (pk == 2 && (r < remap_top() || (remap_trig() && r >= remap_top() + NROWS && r < n - 1))) || (pk == 5 && g_op == 6 && r == 2);
                 if (pk == 5) {
                     static const char* const R1[4] = {"Resume", "Options", "Leave Race", "Quit To Desktop"}, *const R2[4] = {"Video", "Controls", "Sound", "Back"};
                     if (g_op == 6) {
@@ -1046,6 +1124,8 @@ void ui_button_update(CPUState* c) {
                 } else if (pk == 1) settings_video_text(r, buf[r], sizeof buf[r]);
                 else if (r == remap_top() - 2) snprintf(buf[r], sizeof buf[r], "Player: %d", g_bind_player + 1);
                 else if (r == remap_top() - 1) snprintf(buf[r], sizeof buf[r], "Device: %s", g_mode == 1 ? "Keyboard" : "Controller");
+                else if (remap_trig() && r == remap_top() + NROWS) snprintf(buf[r], sizeof buf[r], "Trigger Press: %d%%", g_trig_press);
+                else if (remap_trig() && r == remap_top() + NROWS + 1) snprintf(buf[r], sizeof buf[r], "Trigger Release: %d%%", g_trig_release);
                 else if (r == n - 1) snprintf(buf[r], sizeof buf[r], "%s", g_note[0] ? g_note : "Reset to Defaults");
                 else if (g_capture == r - remap_top())             /* (the pictures: remap_row_pics) */
                     snprintf(buf[r], sizeof buf[r], "%s", g_mode == 1 ? "Press a key (Esc)" : "Press a button (Esc)");
@@ -1058,6 +1138,8 @@ void ui_button_update(CPUState* c) {
                        g_op == 7 ? "LEAVE RACE?" : g_op == 8 ? "QUIT TO DESKTOP?" : NULL);
             void page_moving(void (*fn)(int k, float cy, bool sel), int rows, float x0, float x1, float dy0, float dy1);
             if (pk == 5 && g_op == 6) page_moving(op_bar, 2, OPB_X - 14.0f, OPB_X + OPB_W + 14.0f, 21.0f - 11.0f, 21.0f + 11.0f);
+            void page_moving_from(int first);
+            if (pk == 2 && remap_trig()) { page_moving(trig_bar, remap_top() + NROWS + 2, TB_X - 6.0f, TB_X + TB_W + 4.0f, -9.0f, 9.0f); page_moving_from(remap_top() + NROWS); }
             const u64 t0 = SDL_GetTicksNS();
             page_draw(rows, arrows, n, g_sel, Y0, step, sc, pk == 2 ? remap_row_pics : NULL);
             if (getenv("SNC_UITIME")) fprintf(stderr, "uitime: page %.3f ms%c", (SDL_GetTicksNS() - t0) / 1e6, 10);   /* (tests) */
@@ -1373,6 +1455,24 @@ void ui_button_update(CPUState* c) {
                 if (ow >= 0x8000000Cu && ow < SNC_GRAM_END && rd32(ow - 0xC) == 0x802BA530u) my_sel = ow - 0xC;
                 if (my_sel && rd32(my_sel) != 0x802BA530u) my_sel = 0;
                 if (input_local_players()) my_sel = cs_selector(0);   /* (the focus can be on another player's panel) */
+                {   /* online too: this PC's own panel = the one on pad 0 (the game gives the others -1: 0x8003B578 ->
+                       0x8017AADC writes +0xC0), not the focused one. The focus starts on the HOST's panel on every PC, so
+                       once the host was ready a client's panel counted as picked: no hat step, its first A went to the
+                       game = ready without a hat (user 2026-12-27: "if the host selects the hat first and is ready, then
+                       the clients can't select a hat because the A press to select a character on the client makes the
+                       host think that the client is ready even when the client hasn't selected a hat yet") */
+                    int net_mgr_me(void);
+                    const int on = net_mgr_me();
+                    const u32 own = on >= 0 ? cs_selector(0) : 0;
+                    if (own) {
+                        static u32 told;
+                        if (own != my_sel && told != own && getenv("SNC_PICKLOG")) {
+                            told = own;
+                            fprintf(stderr, "picklog: field %llu own panel %08X (player %d), the focus is on %08X's%c", (unsigned long long)f, own, on + 1, my_sel, 10);
+                        }
+                        my_sel = own;
+                    }
+                }
                 hopen = !(my_sel && (rd32(my_sel + 484) & 0x80000000u));
                 /* (its +0xCC: 0x8032BE64 choosing the character, 0x8032BE70 its SELECT PROFILE list - the same selector) */
                 if (my_sel && rd32(my_sel + 0xCC) == 0x8032BE70u) hopen = false;

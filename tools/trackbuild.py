@@ -362,6 +362,77 @@ def user_checkpoints(ent, objects, net, log):
     return text.encode('latin1')
 
 
+SPLIT_CP_CLEAR = 14.0      # a skipped checkpoint's trigger on a split: this clear of the race route beside it
+SPLIT_CP_WIDTH = 60.0      # ... at most this wide, and this high from 6 under the split
+SPLIT_CP_HEIGHT = 60.0
+
+
+def split_checkpoints(ent, objects, net, log):
+    """The checkpoints a racing-line split goes round, on the split too (2026-12-26, user: "why are the bots refusing to
+    take the split route ... it skips a checkpoint on the track but I am fine with it": a racer that took it kept the
+    skipped checkpoint as its next one and its laps never counted). For each split the computer racers take, each
+    checkpoint on the part of the race route it goes round gets a second trigger (EntityAreaTrigger, Enter -> the
+    same checkpoint's Trigger) across the split, in their order, where the split is clear of the race route. The
+    checkpoint only counts for a racer whose next one it is (0x8001126C), so the two triggers do not disturb each
+    other. A finish line on that part is left alone (the lap ends there)."""
+    race = net.race
+    n = race.n
+    text = ent.decode('latin1')
+    near = lambda x, z: min(range(n), key=lambda k: (race.c[k][0] - x) ** 2 + (race.c[k][2] - z) ** 2)
+    cps = [(near(float(o.get('x', 0)), float(o.get('z', 0))), 'Checkpoint_SNCK%d' % i, 'checkpoint %d' % (i + 1))
+           for i, o in enumerate(o for o in objects if o.get('type') == 'checkpoint')]
+    if not cps:                                                  # (the two automatic ones: testtrack.GATE_ENTITIES)
+        TT = sys.modules['testtrack']
+        cps = [(int(round(TT.NEW_AT[k] * n)) % n, nm, 'checkpoint %d' % (i + 1))
+               for i, (k, nm) in enumerate((('cp2', 'Checkpoint_Checkpoint2'), ('cp3', 'Checkpoint_Checkpoint')))]
+    T, N = '\t', '\n'
+    F = (-1.0, 1.0, 1.0)
+    blocks, conns = [], []
+    for a, rev, s, e in net.branches():
+        if getattr(a, 'split', None) is None or s[0] is not race or e[0] is not race or a.ai in ('never', '0'):
+            continue
+        span = (e[1] - s[1]) % n
+        got = sorted(((k - s[1]) % n, nm, what) for k, nm, what in cps if 0 < (k - s[1]) % n < span)
+        if not got:
+            continue
+        P = [tuple(c[:3]) for c in a.c][::-1] if rev else [tuple(c[:3]) for c in a.c]
+        arc = [0.0]
+        for p, q in zip(P, P[1:]):
+            arc.append(arc[-1] + math.dist(p, q))
+        def clear(p):                                            # how far from the race route (its height counts double)
+            return min(math.sqrt((c[0] - p[0]) ** 2 + (c[2] - p[2]) ** 2 + 4 * (c[1] - p[1]) ** 2) for c in race.c)
+        ok = [(k, clear(P[k])) for k in range(1, len(P) - 1) if 0.2 * arc[-1] <= arc[k] <= 0.92 * arc[-1]]
+        ok = [t for t in ok if t[1] >= SPLIT_CP_CLEAR] or ok
+        if len(ok) < len(got) or (len(got) > 1 and arc[ok[-1][0]] - arc[ok[0][0]] < 8.0 * (len(got) - 1)):
+            log('racing line split %d: too short for the checkpoints it goes round (its racers miss them)' % (a.split + 1))
+            continue
+        a0, a1 = arc[ok[0][0]], arc[ok[-1][0]]
+        for m, (_, nm, what) in enumerate(got):
+            at = a0 + (a1 - a0) * (m + 1) / (len(got) + 1)
+            k, d = min(ok, key=lambda t: abs(arc[t[0]] - at))
+            p, q0, q1 = P[k], P[max(0, k - 2)], P[min(len(P) - 1, k + 2)]
+            fx, fz = q1[0] - q0[0], q1[2] - q0[2]
+            L = math.hypot(fx, fz) or 1.0
+            fx, fz = fx / L, fz / L
+            R = [(fz, 0.0, -fx), (0.0, 1.0, 0.0), (fx, 0.0, fz)]
+            rows = ['%.6f %.6f %.6f 0.000000' % tuple(R[r][c] * F[c] * F[r] for c in range(3)) for r in range(3)]
+            w = max(20.0, min(SPLIT_CP_WIDTH, 2.0 * (d - 4.0)))
+            tn = 'AreaTrigger_SNSP%d_%d' % (a.split, m)
+            blocks.append(T + 'EntityAreaTrigger |_ENTITIES|' + tn + N + T + '{' + N + T * 2 + 'Transform' + N + T * 2 + '{' + N +
+                          ''.join(T * 3 + r + N for r in rows) + T * 3 + '%.6f %.6f %.6f 1.000000' % (-p[0], p[1] - 6.0 + SPLIT_CP_HEIGHT / 2, p[2]) + N +
+                          T * 2 + '}' + N + T * 2 + 'TSEVec4 m_v4Extent = %.6f %.6f 4.000000 0' % (w / 2, SPLIT_CP_HEIGHT / 2) + N + T + '}' + N)
+            conns.append(T + '|_ENTITIES|%s EntityAreaTrigger_Output_Enter |_ENTITIES|%s EntityCheckPoint_Input_Trigger' % (tn, nm) + N)
+            log('racing line split %d goes round %s: it counts on the split too, at (%.0f, %.0f, %.0f), %.0f wide' % (a.split + 1, what, *p, w))
+    if not blocks:
+        return ent
+    i = text.find('CONNECTIONS')
+    close = text.rfind('}', 0, i)                   # PLACEMENTS' closing brace
+    text = text[:close] + ''.join(N + b for b in blocks) + text[close:]
+    close = text.rfind('}')                         # CONNECTIONS' closing brace (the file's last)
+    text = text[:close] + ''.join(conns) + text[close:]
+    return text.encode('latin1')
+
+
 def finish_size(ent, objects, log):
     """The finish line's trigger (the stock one, moved to the finish: the box whose Enter triggers Checkpoint_Checkpoint1)
     sized as the editor's finish line says: "width" across, "height" up from where its bottom was (3.26 under the line's
@@ -908,6 +979,20 @@ def scenery_group_collision(game, level, grp):
 PIECE_RETEX_TILE = 8.0      # a plain piece with a game texture ("retex" top / side): units a repeat (the editor's the same)
 
 
+def obj_visible(o):
+    """Drawn in the race? "visible": false (the editor's Visible box, user 2026-12-26): not drawn, but its collision and
+    what it does stay (static objects: their geometry left out; breakables, movers and levers: their models emptied)."""
+    return o.get('visible') is not False
+
+
+def hide_model(e, game):
+    """A trm_clip entry whose model draws nothing: every atomic emptied (its bones, clips and collision stay)."""
+    import trmclips
+    for kk in ('atomics', 'geometry', 'retex', 'retex_size', 'scale', 'scale_clips'):
+        e.pop(kk, None)
+    e['empty'] = list(range(trmclips.Trm(game.get(e['base'])).counts[2]))
+
+
 def obj_retex(o):
     """An object's swapped textures (the editor's Textures list, user 2026-12-05): "retex" {<its texture's name> (a plain
     piece's "top" / "side"): "<level>:<name>"} -> {old: (level, name)}; {} none."""
@@ -947,7 +1032,7 @@ def retex_texs(objects, log):
     """The textures the objects' "retex" bring (copied by the tex_add recipe from their own tracks: _TEX_FROM)."""
     names, n = set(), 0
     for o in objects:
-        rt = obj_retex(o)
+        rt = obj_retex(o) if obj_visible(o) else {}
         n += 1 if rt else 0
         for lv, nm in rt.values():
             _TEX_FROM.setdefault(nm, lv)
@@ -1485,6 +1570,7 @@ def place_scenery(objects, net, TT, game, log, extra=()):
                 info = scenery_atomic(game, lv, a)
                 if info is None:
                     continue
+                np_ = len(places)
                 mx, mz, my = x + ox * cy_ - oz * sn_, z + ox * sn_ + oz * cy_, y + oy * sc
                 Gm = lambda p, mx=mx, my=my, mz=mz: (mx - p[0] * cy_ - p[2] * sn_, my + p[1] * sc, mz - p[0] * sn_ + p[2] * cy_)
                 if groll or gpitch or gfree:             # (its part turned / sized with the whole: model space through the group's)
@@ -1497,8 +1583,11 @@ def place_scenery(objects, net, TT, game, log, extra=()):
                     places.append((o0[0], o0[1], o0[2], yaw, sc, tuple(rows + [-o0[0], o0[1], o0[2], 1.0])))
                 else:
                     places.append((mx, my, mz, yaw, sc))
-                of.append(source(lv, a, rt=rt, rs=retex_size(o)))
-                texs |= {rtm.get(n.lower(), n) for n in info[0]}
+                if obj_visible(o):
+                    of.append(source(lv, a, rt=rt, rs=retex_size(o)))
+                    texs |= {rtm.get(n.lower(), n) for n in info[0]}
+                else:
+                    del places[np_:]                     # (invisible: its collision only)
                 if o.get('collide', True) and not own:
                     tr_ = scenery_tris(game, lv, a) if o.get('collide') != 'box' else []
                     if 0 < len(tr_) <= MESH_COL_MAX or (tr_ and (groll or gpitch or gfree)):
@@ -1522,6 +1611,7 @@ def place_scenery(objects, net, TT, game, log, extra=()):
         X, Z, Y = x + cl * cy_ + cz_ * sn_, z + cl * sn_ - cz_ * cy_, y - lo[1] * sc * s3[1]
         x, z, y = X, Z, Y
         roll, pitch = obj_roll(o), obj_pitch(o)
+        np_ = len(places)
         G1 = lambda p, X=X, Y=Y, Z=Z, cy_=cy_, sn_=sn_, s3=s3: (X - p[0] * s3[0] * cy_ - p[2] * s3[2] * sn_, Y + p[1] * s3[1] * sc,
                                                                 Z - p[0] * s3[0] * sn_ + p[2] * s3[2] * cy_)
         free3 = s3 != (1.0, 1.0, 1.0)
@@ -1543,8 +1633,11 @@ def place_scenery(objects, net, TT, game, log, extra=()):
             lo, hi = (min(lxs), min(lys), min(lzs) if pitch or free3 else lo[2]), (max(lxs), max(lys), max(lzs) if pitch or free3 else hi[2])
         else:
             places.append((X, Y, Z, yaw, sc))
-        of.append(source(lv, ai, rt=rt, rs=retex_size(o)))
-        texs |= {rtm.get(n.lower(), n) for n in names}
+        if obj_visible(o):
+            of.append(source(lv, ai, rt=rt, rs=retex_size(o)))
+            texs |= {rtm.get(n.lower(), n) for n in names}
+        else:
+            del places[np_:]                             # (invisible: its collision only)
         if o.get('collide', True):                       # (its drawn triangles; "collide": "box" or a heavy model: its box)
             tr_ = scenery_tris(game, lv, ai) if o.get('collide') != 'box' else []
             if 0 < len(tr_) <= MESH_COL_MAX:
@@ -1694,6 +1787,8 @@ def place_models(objects, net, TT, project_dir, log):
             ntri += len(p['tris'])
             all_tris += [(W(p['pos'][a]), W(p['pos'][c]), W(p['pos'][b])) for a, b, c in p['tris']]   # (mirrored: winding back)
         flush()
+        if not obj_visible(o):
+            del models[n0:]                                  # (invisible: its collision only)
         mode = o.get('collide', 'none' if o.get('type') == 'sign' else 'box')
         if mode == 'mesh' and len(all_tris) > MODEL_MESH_COLLISION_MAX:
             log('model %s: %d triangles is too many for mesh collision (%d); a box instead' % (o.get('file'), len(all_tris), MODEL_MESH_COLLISION_MAX))
@@ -2062,7 +2157,7 @@ def place_deco(objects, net, TT, log):
     import trackdeco as D
     import trackworld as Wd
     hs = [o for o in objects if o.get('type') == 'house']
-    ps = [o for o in objects if o.get('type') == 'plant']
+    ps = [o for o in objects if o.get('type') == 'plant' and obj_visible(o)]   # (nothing hits a plant: an invisible one is not there)
     fp = []
     TT.FOREIGN_PLANTS = []
     if not hs and not ps:
@@ -2112,6 +2207,8 @@ def place_deco(objects, net, TT, log):
                 col = [tuple(turn(w) for w in q) for q in col]
                 TT.HOUSES[-1] = (faces, col)
                 log('house at (%.0f, %.0f): tipped %g, turned over %g' % (x, z, pitch, roll))
+            if not obj_visible(o):                      # (invisible: its walls only)
+                TT.HOUSES[-1] = ([], TT.HOUSES[-1][1])
             fp.append((x, z, math.hypot(W, Dp) / 2 + 4))
     TT.FOREIGN_PLANTS = []
     if ps:
@@ -2234,6 +2331,30 @@ def mover_size(o):
         return min(2.5, max(0.4, float(o.get('size', 1.0))))
     except (TypeError, ValueError):
         return 1.0
+
+
+def mover_place(o, k, x, y, z, fx, fz):
+    """A gate / trapdoor / drawbridge tipped or turned over (the editor's Rotation; user 2026-12-27: "you can't rotate
+    the opening and closing bridge upside down"): (its entity's place, its rows side / up / front), or None when it
+    stands as usual. Turned about its middle over its spot (track.h mover_pivot: the gate's half height, the middle of
+    a floor's thickness; a model of its own: half its height); the entity's Transform turns its look, its movement and
+    its hulls together (unlike a scale, which racers' hits ignore)."""
+    pitch, roll = obj_pitch(o), obj_roll(o)
+    if not pitch and not roll:
+        return None
+    kind = o.get('kind')
+    h = _MOINFO.get(k, {}).get('h') if k in _MESHES else None
+    if kind == 'floodgate':
+        py = h / 2 if h else MOVER_GATE_H / 2
+    else:
+        py = (-h / 2 if h else -1.0 if kind == 'bridge' else 0.4) * (mover_size(o) if kind == 'bridge' else 1.0)
+    p, r = math.radians(pitch), math.radians(roll)       # Ry(face) Rx(pitch) Rz(roll), as the pads' (boost)
+    cp, sp, cr, sr = math.cos(p), math.sin(p), math.cos(r), math.sin(r)
+    mm = lambda A, B: [[sum(A[i][j] * B[j][c] for j in range(3)) for c in range(3)] for i in range(3)]
+    M = mm(((fz, 0.0, fx), (0.0, 1.0, 0.0), (-fx, 0.0, fz)),
+           mm(((1.0, 0.0, 0.0), (0.0, cp, -sp), (0.0, sp, cp)), ((cr, -sr, 0.0), (sr, cr, 0.0), (0.0, 0.0, 1.0))))
+    R = [tuple(M[i][c] for i in range(3)) for c in range(3)]
+    return (x - py * R[1][0], y + py - py * R[1][1], z - py * R[1][2]), R
 
 
 BRIDGE_RISE = (2.0, 8.0, 30.0)  # the stock bridge clip: its chains' first 2 s (their first key is a stray spot), its length, the leaves' angle at the end
@@ -2671,16 +2792,17 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
             sy = float(rows[5])                                         #  so whatever its Transform says; a scaled copy
             gfx = dgfx = None                                           #  of its models instead, and its hit box scaled)
             brt = {k: nm for k, (l_, nm) in obj_retex(o).items()}       # (its own textures: a copy of its models, renamed)
-            if sz != 1.0 or brt:
+            hid = not obj_visible(o)                                    # (invisible: copies of its models that draw nothing)
+            if sz != 1.0 or brt or hid:
                 mm = re.search(r'm_szGraphicsModelName = "models\|(\w+)\.trm"', blk)
                 dm = re.search(r'm_szDestroyGraphicsModelName = "models\|(\w+)\.trm"', blk)
                 lv = _LEVEL[0]
                 if mm:
                     gfx = 'levels|%s/%s_b%d.trm' % (lv, lv, k)
-                    _BREAKS.append((k, mm.group(1), '%s_b%d.trm' % (lv, k), sz, brt))
+                    _BREAKS.append((k, mm.group(1), '%s_b%d.trm' % (lv, k), sz, brt, hid))
                 if dm:
                     dgfx = 'levels|%s/%s_b%dx.trm' % (lv, lv, k)
-                    _BREAKS.append((k, dm.group(1), '%s_b%dx.trm' % (lv, k), sz, brt))
+                    _BREAKS.append((k, dm.group(1), '%s_b%dx.trm' % (lv, k), sz, brt, hid))
             cy, sn = math.cos(-yaw), math.sin(-yaw)
             # its rows (file: X negated) and place: faces its way; or tipped / turned over (the editor's Rotation, about
             # its model's box, kept centred, sitting where it was: roll_model there, roll_place here; 2026-12-05)
@@ -2735,13 +2857,13 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
                 tr = [frows[0][0], frows[0][1], frows[0][2], float(v[3]), frows[1][0], frows[1][1], frows[1][2], float(v[7]),
                       frows[2][0], frows[2][1], frows[2][2], float(v[11]), -px, py, pz, 1.0]
                 fb = {'level': home[0], 'class': 'EntitySimpleDestructible', 'model': model, 'name': 'DestProp_SNCO%d' % k, 'transform': tr}
-                if sz != 1.0 or brt:                     # (ent_add: contentpack.sized_block)
+                if sz != 1.0 or brt or hid:              # (ent_add: contentpack.sized_block)
                     fb.update(size=sz, **({'gfx': gfx} if gfx else {}), **({'destroy_gfx': dgfx} if dgfx else {}))
                 foreign['blocks'].append(fb)
                 for mm in re.findall(r'"models\|(\w+)\.trm"', blk):
                     foreign['models'].add(mm)
                 continue
-            if sz != 1.0 or brt:
+            if sz != 1.0 or brt or hid:
                 blk = C.sized_block(blk, sz, gfx, dgfx)
             blocks.append(blk + N)
         elif typ == 'effect':
@@ -2875,19 +2997,23 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
                 _COLS.append((k, mv, hull))
                 col = 'levelscommon|%s/%s_m%d.col' % (_LEVEL[0], _LEVEL[0], k)
             gfx = 'models|%s.trm' % mv['model']
-            mrt = {} if own else {a: nm for a, (l_, nm) in obj_retex(o).items()}   # (its own textures: user 2026-12-09, "Add
+            game_look = 'game' in _MOINFO.get(k, {})         # (a moving object with a stock level model's look)
+            mrt = {} if own and not game_look else {a: nm for a, (l_, nm) in obj_retex(o).items()}   # (its own textures: user 2026-12-09, "Add
             if mrt:                                          #  texture support to gates, trapdoors, drawbridges, levers")
                 _MRETEX[k] = mrt
-            _LAUNCH.append((x, y, z, mover_launch(o)))       # (movehit.txt: the port moves its collision exactly with it, and
+            tip = None if mv.get('object') else mover_place(o, k, x, y, z, fx, fz)   # (tipped / turned over: its entity's place, rows)
+            ex, ey, ez = tip[0] if tip else (x, y, z)
+            _LAUNCH.append((ex, ey, ez, mover_launch(o)))    # (movehit.txt: the port moves its collision exactly with it, and
                                                              #  launches the karts it hits unless its "launch" is 0)
+            if not obj_visible(o):                           # (invisible: "visible": false)
+                _HIDDEN.add(k)
             if mv.get('object'):                             # a moving object: always a model of ours (its motion's clip)
-                _CLIPS.append((k, mv, {'motion': o.get('motion') or {}}))
+                _CLIPS.append((k, mv, {'motion': o.get('motion') or {}, 'stand': (obj_pitch(o), obj_roll(o))}))
                 gfx = 'levels|%s/%s_m%d.trm' % (_LEVEL[0], _LEVEL[0], k)
                 mo = o.get('motion') or {}
                 lp = str(mo.get('loop', 'round'))
-                game_look = 'game' in _MOINFO.get(k, {})  # (a stock level model turns the other way round: as place_scenery's)
                 blocks.append(T + 'EntityWorldAnimation |_ENTITIES|' + nm + N + T + '{' + N + transform(x, y, z, -fx if game_look else fx, fz) +
-                              T * 2 + 'enum m_uLODType = UpdateAlways' + N +
+                              T * 2 + 'enum m_uLODType = UpdateAlways' + N +   # (a stock level model turns the other way round: as place_scenery's)
                               T * 2 + 'fp32 m_fSleepRangeSq = 100000000.000000' + N +
                               T * 2 + 'fp32 m_fAnimationBlendTime = 0.000000' + N +   # (the stock 0.1 s blend at each turn back: 20 there and back in 0.1 s moved 1)
                               T * 2 + 'text m_szAnimationName = "idle"' + N +
@@ -2902,10 +3028,15 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
                 log('moving object %d: plays %s, %s' % (k, {'once': 'once', 'back': 'back and forth'}.get(lp, 'round and round'),
                                                          'when set off' if mo.get('start') == 'set off' else 'from the race start'))
                 continue
-            if o.get('clip') or own or mv.get('reverse') or mrt:   # its own movement / model / textures, the bridge: the stock model with ours (trm_clip)
+            if not obj_visible(o):
+                _HIDDEN.add(k)
+            if o.get('clip') or own or mv.get('reverse') or mrt or k in _HIDDEN:   # its own movement / model / textures, the bridge: the stock model with ours (trm_clip)
                 _CLIPS.append((k, mv, o.get('clip') or None))
                 gfx = 'levels|%s/%s_m%d.trm' % (_LEVEL[0], _LEVEL[0], k)
-            blocks.append(T + 'EntityWorldAnimation |_ENTITIES|' + nm + N + T + '{' + N + transform(x, y, z, fx, fz) +
+            if tip:
+                log('mover %d: tipped %g, turned over %g' % (k, obj_pitch(o), obj_roll(o)))
+            blocks.append(T + 'EntityWorldAnimation |_ENTITIES|' + nm + N + T + '{' + N +
+                          (transform_rows(ex, ey, ez, tip[1]) if tip else transform(x, y, z, fx, fz)) +
                           T * 2 + 'fp32 m_fSleepRangeSq = 100000000.000000' + N +
                           (T * 2 + 'fp32 m_fAnimationBlendTime = 0.000000' + N if o.get('clip') else '') +   # (our own clip: exact)
                           T * 2 + 's32 m_nAnimEvent1ForAudio = 21' + N +
@@ -2923,7 +3054,7 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
             if k in gate_of:                                 # route change: while it is shut the AI racers go another way
                 si, li, tgt, alt, hold = gate_of[k]
                 if alt:
-                    _GATES.append((x, z, 1 if o.get('start') == 'open' else 0, si, li))
+                    _GATES.append((ex, ez, 1 if o.get('start') == 'open' else 0, si, li))
                     log('mover %d: on the racing line (section %d, link %d): while it is shut the AI racers take another way' % (k, si, li))
                 else:
                     log('mover %d: on the only way (section %d): the AI racers wait for it to open' % (k, si))
@@ -2940,8 +3071,8 @@ def object_entities(ent, objects, net, stock_ent, log, boxes=None, foreign=None,
             ln, tn, tm = 'Lever_SNCL%d' % k, 'LeverZone_SNCL%d' % k, 'LeverTime_SNCL%d' % k
             lrt = {a: nm for a, (l_, nm) in obj_retex(o).items()}   # (its own textures: a copy of the lever's model, lever_models)
             lgfx = 'models|%s.trm' % LEVER_MODEL
-            if lrt:
-                _LEVERS.append((k, lrt))
+            if lrt or not obj_visible(o):
+                _LEVERS.append((k, lrt, not obj_visible(o)))
                 lgfx = 'levels|%s/%s_l%d.trm' % (_LEVEL[0], _LEVEL[0], k)
             blocks.append(T + 'EntityWorldAnimation |_ENTITIES|' + ln + N + T + '{' + N + transform(x, y, z, fx, fz) +
                           T * 2 + 'fp32 m_fSleepRangeSq = 100000.000000' + N +
@@ -3127,6 +3258,7 @@ _PCOLS = set()               # object_entities: the sizes of item boxes / potion
 _CLIPS = []                  # object_entities: (index, MOVERS entry, "clip") of movers with a movement of their own (mover_clips)
 _MRETEX = {}                 # object_entities: mover index -> its own textures {old: new} (mover_clips "retex")
 _RSIZE = {}                  # object_entities: object index -> its own textures' size [w, l] (retex_size)
+_HIDDEN = set()              # object_entities: movers that are invisible ("visible": false)
 _LEVERS = []                 # object_entities: (index, {old: new}) levers with textures of their own (lever_models)
 _SIZES = {}                  # object_entities: object index -> the drawbridge's size (mover_size; 1 for the others)
 _MESHES = {}                 # mover_models: object index -> {"geo": geometry chunk, "pts": hull points, "lo", "hi"} (model space)
@@ -3200,7 +3332,9 @@ def mover_models(objects, TT, game, project_dir, log):
                 pts = [(a * sc, b * sc, c * sc) for a in (lo[0], hi[0]) for b in (lo[1], hi[1]) for c in (lo[2], hi[2])]
             _MESHES[k] = {'atomics': {}, 'empty': [], 'pts': {mv_name: pts for mv_name, _, _ in MOVERS['object']['leaves']}}
             _MOINFO[k] = {'off': tuple(-v for v in cs), 'h': (hi[1] - lo[1]) * sc, 'game': ('gcn/levels/%s/%s.trm' % (lv, lv), ai), 'scale': sc}
-            _MTEXS.update(names)
+            if obj_visible(o):
+                rtl = {a.lower() for a in obj_retex(o)}
+                _MTEXS.update(n for n in names if n.lower() not in rtl)
             log('moving object %d: game model %s %d, %.1f x %.1f x %.1f, %d texture(s)' % (
                 k, lv, ai, (hi[0] - lo[0]) * sc, (hi[1] - lo[1]) * sc, (hi[2] - lo[2]) * sc, len(names)))
             continue
@@ -3288,8 +3422,7 @@ def mover_models(objects, TT, game, project_dir, log):
         mine = {a for _, a, _ in mv['leaves']}
         ms['empty'] += [a for a in range(t.counts[2]) if a not in mine]        # (the bridge's beams and chains)
         _MESHES[k] = ms
-        if mv.get('object'):                             # (a moving object: it turns about its middle)
-            _MOINFO[k] = {'h': (hi[1] - lo[1]) * sc}
+        _MOINFO[k] = {'h': (hi[1] - lo[1]) * sc}         # (it turns about its middle: object_clip, mover_place)
         log('mover %d: its own model %s: %d triangles, %d texture(s), %.1f x %.1f x %.1f%s' % (
             k, o['model'], ntri, len({n for lf in leaf.values() for n in lf['names']}), (hi[0] - lo[0]) * sc, (hi[1] - lo[1]) * sc,
             (hi[2] - lo[2]) * sc, '' if not floor else ' (cut in two: %s)' % ', '.join('%s %d corners' % (n, len(leaf[n]['pos'])) for n, _, _ in mv['leaves'])))
@@ -3371,9 +3504,11 @@ def mover_clips(out, game, files, lid, log):
                 e['retex'] = dict(sorted(_MRETEX[k].items()))
                 if k in _RSIZE:
                     e['retex_size'] = _RSIZE[k]
+            if k in _HIDDEN:
+                hide_model(e, game)
             e['sha1'] = C.sha1(C.resolve(out, e, game))
             files['trm_m%d' % k] = e
-            log('mover %d: its own %s (%s), the stock movement' % (k, 'model' if k in _MESHES else 'textures', e['name']))
+            log('mover %d: %s (%s), the stock movement' % (k, 'invisible' if k in _HIDDEN else 'its own model' if k in _MESHES else 'its own textures', e['name']))
             continue
         clip = clip or {}
         t = trmclips.Trm(game.get(path))
@@ -3482,6 +3617,9 @@ def mover_clips(out, game, files, lid, log):
             if k in _RSIZE:
                 e['retex_size'] = _RSIZE[k]
             what += ', its own textures'
+        if k in _HIDDEN:
+            hide_model(e, game)
+            what += ', invisible'
         e['sha1'] = C.sha1(C.resolve(out, e, game))
         files['trm_m%d' % k] = e
         log('mover %d: its own movement (%s): %s over %g s%s' % (k, e['name'], what, secs, ', smooth' if ease else ''))
@@ -3538,6 +3676,10 @@ def object_clip(out, game, files, lid, log, k, mv, clip, own_model):
     off = info.get('off', tuple(p0))                     # (its own model / the gate: its geometry is at the bone's rest spot)
     h = float(info.get('h', MOVER_GATE_H))
     pv = (0.0, h / 2, 0.0)
+    pitch, roll = clip.get('stand') or (0.0, 0.0)        # (how it stands, its Rotation: turned over, then tipped, before its keys
+    qb = turn_quat(pitch, 0.0, 0.0) if pitch else (0.0, 0.0, 0.0, 1.0)   #  turn it - the editor's mover_point; x mirrored: the roll the other way)
+    if roll:
+        qb = trmclips.qmul(qb, turn_quat(0.0, 0.0, -roll))
     times = []
     for (t0, m0, r0), (t1, m1, r1) in zip(keys, keys[1:]):
         if t1 <= t0:
@@ -3549,7 +3691,7 @@ def object_clip(out, game, files, lid, log, k, mv, clip, own_model):
     out_keys = []
     for tt in times:
         mvv, tn = motion_pose(keys, tt, ease)
-        q = trmclips.qmul(q0, turn_quat(tn[0], -tn[1], -tn[2]))
+        q = trmclips.qmul(trmclips.qmul(q0, turn_quat(tn[0], -tn[1], -tn[2])), qb)
         R = trmclips.qrows(q)
         a = trmclips._vm([off[i] - pv[i] for i in range(3)], R)
         mm = (-mvv[0], mvv[1], mvv[2])
@@ -3567,6 +3709,16 @@ def object_clip(out, game, files, lid, log, k, mv, clip, own_model):
     elif k in _MESHES:
         own_model(e, k)
         what += ', its own model'
+    if k in _MRETEX:                                     # (its own textures: user 2026-12-26)
+        e['retex'] = dict(sorted(_MRETEX[k].items()))
+        if k in _RSIZE:
+            e['retex_size'] = _RSIZE[k]
+        what += ', its own textures'
+    if k in _HIDDEN:
+        hide_model(e, game)
+        what += ', invisible'
+    if pitch or roll:
+        what += ', standing tipped %g, turned over %g' % (pitch, roll)
     e['sha1'] = C.sha1(C.resolve(out, e, game))
     files['trm_m%d' % k] = e
     log('moving object %d (%s): %s%s' % (k, e['name'], what, ', smooth' if ease else ''))
@@ -3575,32 +3727,189 @@ def object_clip(out, game, files, lid, log, k, mv, clip, own_model):
 MOVER_GATE_H = 15.4          # the wooden gate's height (MOVER_KINDS in the editor): a moving object with its look turns about 7.7 up
 
 
+# THE START CAMERA (user 2026-12-26: "Way to make your own flying camera that plays at the start of the race before
+# countdown"): the stock intro's model (one bone, clip "idle") with a clip of our own. RE (SNC_CAMLOG against Suburbs'
+# keys): the world animation is not relative (m_bRelativeTransform 0), so a key is the camera itself: its position with
+# x mirrored, and M R M (M = x mirrored) for the camera's rows R = right (up x forward), up, forward; m_fSpeed is the
+# clip's speed. Project "intro": {"mode": "auto" (default: Suburbs' own flight, moved to the start line) / "own" /
+# "none", "smooth": true, "keys": [{"secs": from the key before, "at": [x, y, z], "yaw", "pitch": degrees}]}; the
+# editor's view: forward = (cos p sin y, sin p, -cos p cos y). track.h intro_pose is the same path.
+INTRO_TRM = 'gcn/models/animintrosuburbs.trm'
+INTRO_GFX = b'models|AnimIntroSuburbs.trm'
+INTRO_MAX = 60.0
+
+
+def intro_keys(project):
+    keys, t = [], 0.0
+    for k in (project.get('intro') or {}).get('keys') or []:
+        t += max(0.1, float(k.get('secs', 3.0))) if keys else 0.0
+        yaw = float(k.get('yaw', 0.0))
+        if keys:                                             # (the short way round)
+            yaw = keys[-1][2] + (yaw - keys[-1][2] + 180.0) % 360.0 - 180.0
+        keys.append((t, tuple(float(v) for v in k['at'][:3]), yaw, float(k.get('pitch', 0.0))))
+    return keys
+
+
+def intro_pose(keys, t, smooth):
+    """(x, y, z, yaw, pitch) at t: straight between the keys, or a smooth curve through them that starts and ends still."""
+    v = [k[1] + (k[2], k[3]) for k in keys]
+    if t <= keys[0][0] or len(keys) < 2:
+        return v[0]
+    if t >= keys[-1][0]:
+        return v[-1]
+    i = max(j for j in range(len(keys) - 1) if keys[j][0] <= t)
+    h = keys[i + 1][0] - keys[i][0]
+    u = (t - keys[i][0]) / h
+    if not smooth:
+        return tuple(a + (b - a) * u for a, b in zip(v[i], v[i + 1]))
+
+    def tan(j, c):
+        if j <= 0 or j >= len(keys) - 1:
+            return 0.0
+        return (v[j + 1][c] - v[j - 1][c]) / (keys[j + 1][0] - keys[j - 1][0])
+    u2, u3 = u * u, u * u * u
+    return tuple((2 * u3 - 3 * u2 + 1) * v[i][c] + (u3 - 2 * u2 + u) * h * tan(i, c) + (3 * u2 - 2 * u3) * v[i + 1][c] + (u3 - u2) * h * tan(i + 1, c) for c in range(5))
+
+
+def rows_quat(R):
+    """(x, y, z, w) of rows R (trmclips.qrows the other way)."""
+    import trmclips
+    m = [[R[c][r] for c in range(3)] for r in range(3)]
+    tr = m[0][0] + m[1][1] + m[2][2]
+    if tr > 0:
+        s = math.sqrt(tr + 1.0) * 2
+        q = ((m[2][1] - m[1][2]) / s, (m[0][2] - m[2][0]) / s, (m[1][0] - m[0][1]) / s, s / 4)
+    else:
+        i = max(range(3), key=lambda a: m[a][a])
+        j, k = (i + 1) % 3, (i + 2) % 3
+        s = math.sqrt(max(1e-12, 1.0 + m[i][i] - m[j][j] - m[k][k])) * 2
+        q = [0.0] * 4
+        q[i] = s / 4
+        q[j], q[k] = (m[j][i] + m[i][j]) / s, (m[k][i] + m[i][k]) / s
+        q[3] = (m[k][j] - m[j][k]) / s
+        q = tuple(q)
+    n = math.sqrt(sum(a * a for a in q))
+    q = tuple(a / n for a in q)
+
+    def err(w):
+        Q = trmclips.qrows(w)
+        return sum(abs(Q[a][b] - R[a][b]) for a in range(3) for b in range(3))
+    return min((q, (-q[0], -q[1], -q[2], q[3])), key=err)       # (either handedness of qrows)
+
+
+def intro_key(pos, yaw, pitch):
+    """A camera (the editor's frame) as the clip's (quaternion, position)."""
+    y, p = math.radians(yaw), math.radians(pitch)
+    f = (math.cos(p) * math.sin(y), math.sin(p), -math.cos(p) * math.cos(y))
+    u = (-math.sin(p) * math.sin(y), math.cos(p), math.sin(p) * math.cos(y))
+    r = (u[1] * f[2] - u[2] * f[1], u[2] * f[0] - u[0] * f[2], u[0] * f[1] - u[1] * f[0])
+    M = (-1.0, 1.0, 1.0)
+    return rows_quat([[M[a] * R[b] * M[b] for b in range(3)] for a, R in enumerate((r, u, f))]), (-pos[0], pos[1], pos[2])
+
+
+def intro_mode(project, fast):
+    if fast and not project.get('test_intro'):
+        return 'none'
+    it = project.get('intro') or {}
+    m = it.get('mode', 'auto')
+    return m if m in ('none', 'auto') or it.get('keys') else 'auto'
+
+
+def intro_entity(ent, lid, mode):
+    """The level entities: no fly-through (straight to the start flags), or our clip's model at full speed."""
+    if mode == 'none':
+        return ent.replace(b'|_ENTITIES|LEVEL_LEVEL EntityLevel_Output_LevelLoaded |_ENTITIES|FlyThroughController_FlyThroughController '
+                           b'EntityFlyThroughController_Input_Start',
+                           b'|_ENTITIES|LEVEL_LEVEL EntityLevel_Output_LevelLoaded |_ENTITIES|AnimStartFlags_AnimStartFlags '
+                           b'EntityWorldAnimation_Input_Start')
+    i = ent.index(INTRO_GFX)
+    j = ent.index(b'}', i)
+    blk = ent[i:j].replace(INTRO_GFX, b'levels|%s/%s_intro.trm' % (lid.encode(), lid.encode()))
+    return ent[:i] + re.sub(rb'(fp32 m_fSpeed = )[\d.]+', b'\\g<1>1.000000', blk) + ent[j:]
+
+
+def _start_place(ent):
+    """The starting grid's position and forward (game space) in level entities."""
+    t = ent.decode('latin1')
+    v = [float(x) for x in re.search(r'EntityStartingGrid \S+\s*\{\s*Transform\s*\{\s*([^}]*)\}', t).group(1).split()]
+    n = math.hypot(v[8], v[10]) or 1.0
+    return (-v[12], v[13], v[14]), (-v[8] / n, v[10] / n)
+
+
+def intro_clip(out, game, files, lid, project, mode, ent, log):
+    """files["trm_intro"]: the stock intro camera's model with the project's flight (see above)."""
+    import struct
+    import trmclips
+    t = trmclips.Trm(game.get(INTRO_TRM))
+    c = t.clip('idle')
+    bh, typ, ks = c['channels'][0]
+    if mode == 'auto':                                       # Suburbs' flight, turned and moved from its start line to this one
+        (gx, gy, gz), (fx, fz) = _start_place(game.get(level_paths(SUBURBS)['ent']))
+        (hx, hy, hz), (kx, kz) = _start_place(ent)
+        co, si = fx * kx + fz * kz, fx * kz - fz * kx        # (the turn from one way to the other: x' = x co - z si)
+        q2 = rows_quat([[co, 0.0, -si], [0.0, 1.0, 0.0], [si, 0.0, co]])   # (in the clip's mirrored x)
+        secs, keys = 10.0, []
+        for tt, k in ks:
+            p = struct.unpack_from('<3f', k, 8)
+            dx, dz = -p[0] - gx, p[2] - gz
+            keys.append([round(tt * 2, 6), [round(v, 6) for v in trmclips.qmul(q2, trmclips.key_quat(k))],
+                         [round(-(hx + dx * co - dz * si), 4), round(hy + p[1] - gy, 4), round(hz + dx * si + dz * co, 4)]])
+        what = "Suburbs' flight at this start line, %g s" % secs
+    else:
+        pts = intro_keys(project)
+        smooth = bool((project.get('intro') or {}).get('smooth', True))
+        if len(pts) == 1:
+            pts.append((3.0,) + pts[0][1:])
+        if pts[-1][0] > INTRO_MAX:                           # (no longer than a minute: played faster)
+            pts = [(a * INTRO_MAX / pts[-1][0],) + tuple(b) for a, *b in pts]
+        secs = pts[-1][0]
+        n = min(400, max(2, int(secs * 15)))
+        ts = sorted({round(secs * j / n, 6) for j in range(n + 1)} | {round(p[0], 6) for p in pts})
+        keys = []
+        for tt in ts:
+            x, y, z, yaw, pitch = intro_pose(pts, tt, smooth)
+            q, p = intro_key((x, y, z), yaw, pitch)
+            if keys and sum(a * b for a, b in zip(q, keys[-1][1])) < 0:
+                q = tuple(-a for a in q)
+            keys.append([tt, [round(v, 6) for v in q], [round(v, 4) for v in p]])
+        what = 'your own flight, %d points, %.1f s%s' % (len((project.get('intro') or {}).get('keys') or []), secs, ', smooth' if smooth else '')
+    e = {'derive': 'trm_clip', 'base': INTRO_TRM, 'name': '%s_intro.trm' % lid,
+         'clips': [{'name': 'idle', 'seconds': secs, 'events': [], 'channels': [{'bone': '%08X' % bh, 'keys': keys}]}]}
+    e['sha1'] = C.sha1(C.resolve(out, e, game))
+    files['trm_intro'] = e
+    log('start camera: %s' % what)
+
+
 def lever_models(out, game, files, lid, log):
     """Levers with textures of their own: a copy of the lever's model (and its clip) with them renamed (contentpack
     trm_clip "retex"), files "trm_l<k>" -> gcn/levels/<level>/<level>_l<k>.trm ("levels|<level>/<name>")."""
-    for k, rt in _LEVERS:
+    for k, rt, hid in _LEVERS:
         fn = '%s_l%d.trm' % (lid, k)
         e = {'derive': 'trm_clip', 'base': 'gcn/models/%s.trm' % LEVER_MODEL.lower(), 'name': fn, 'retex': dict(sorted(rt.items()))}
         if k in _RSIZE:
             e['retex_size'] = _RSIZE[k]
+        if hid:                                          # (invisible: "visible": false)
+            hide_model(e, game)
         e['sha1'] = C.sha1(C.resolve(out, e, game))
         files['trm_l%d' % k] = e
-        log('lever %d: its own textures (%s)' % (k, fn))
+        log('lever %d: %s (%s)' % (k, 'invisible' if hid else 'its own textures', fn))
 
 
 def breakable_models(out, game, files, lid, log):
     """Breakables of another size or with textures of their own: their models (and break models) scaled / renamed copies
     (contentpack trm_clip "scale" + "scale_clips", "retex"), files "trm_b<k>" / "trm_b<k>x" (installed at
     gcn/levels/<level>/, "levels|<level>/<name>")."""
-    for k, model, fn, sz, rt in _BREAKS:
+    for k, model, fn, sz, rt, hid in _BREAKS:
         e = {'derive': 'trm_clip', 'base': 'gcn/models/%s.trm' % model.lower(), 'name': fn, 'scale': sz, 'scale_clips': True}
         if rt:
             e['retex'] = dict(sorted(rt.items()))
             if k in _RSIZE:
                 e['retex_size'] = _RSIZE[k]
+        if hid:
+            hide_model(e, game)
         e['sha1'] = C.sha1(C.resolve(out, e, game))
         files['trm_' + fn[len(lid) + 1:-4]] = e
-        log('breakable %d: %s at %g times its size%s (%s)' % (k, model, sz, ', own textures' if rt else '', fn))
+        log('breakable %d: %s at %g times its size%s%s (%s)' % (k, model, sz, ', own textures' if rt else '', ', invisible' if hid else '', fn))
 
 
 def pickup_cols(out, game, files, lid, log):
@@ -4523,6 +4832,8 @@ def place_pieces(objects, net, TT, log):
     own = {}                                                 # a plain piece's game texture ("retex" top / side): name -> quads
 
     def put(o, key, qs, face=None):
+        if not obj_visible(o):                           # (invisible: its collision only)
+            return
         lv_nm = obj_retex(o).get(key)
         rs, mvv = o.get('retex_size'), o.get('retex_move')
         if face is not None:                             # (a face with a look of its own: "face_tex" / "face_tile" /
@@ -4570,10 +4881,11 @@ def place_pieces(objects, net, TT, log):
                     w = PK.placed(make(W, L, H, hide=hide), float(o.get('x', 0.0)), float(o.get('z', 0.0)), float(o.get('yaw', 0.0)),
                                   L, gr, TR.PIECE_LIFT)
                 w = _retex_model(w, obj_retex(o))
-                themed.append(w)
-                stock |= {t.split(':', 1)[1] for t in w.parts}
-                for t in w.parts:                            # (each from its own track's dictionary)
-                    _TEX_FROM.setdefault(t.split(':', 1)[1], t.split(':', 1)[0])
+                if obj_visible(o):
+                    themed.append(w)
+                    stock |= {t.split(':', 1)[1] for t in w.parts}
+                    for t in w.parts:                        # (each from its own track's dictionary)
+                        _TEX_FROM.setdefault(t.split(':', 1)[1], t.split(':', 1)[0])
                 floors += [(tuple(f), tuple((q[0], q[2]) for q in f)) for f in w.floors]
                 walls += [TR._facing(tuple(f), tuple((q[0] + q[2], q[1]) for q in f), n) for f, n in w.walls]
                 kk = '%s %s' % (PK.STYLE_NAMES.get(st, st).lower(), k)
@@ -4660,8 +4972,9 @@ def place_shapes(objects, TT, log):
         tint = st['color']
         if tint != (255, 255, 255):
             m.tint = tint
-        worlds.append(m)
-        for tx in {st['texture']} | set(st['faces'].values()):   # (its faces' own textures too: "face_tex")
+        if obj_visible(o):
+            worlds.append(m)
+        for tx in ({st['texture']} | set(st['faces'].values())) if obj_visible(o) else ():   # (its faces' own textures too: "face_tex")
             lv, nm = tx.split(':', 1)
             _TEX_FROM.setdefault(nm, lv)
             names.add(nm)
@@ -5765,6 +6078,8 @@ def bridge_decks(objects, links):
     for o in objects or ():
         if o.get('type') != 'mover' or o.get('kind') != 'bridge':
             continue
+        if abs(obj_pitch(o)) > 0.01 or abs(obj_roll(o)) > 0.01:   # (tipped / turned over: no level deck to ride; the line keeps to
+            continue                                     #  the road or the height it was drawn at)
         try:
             f = mover_size(o)
             a = math.radians(float(o.get('yaw', 0.0)))
@@ -6894,6 +7209,8 @@ def col_faces_off(project, b, log):
         p = e.get('p') if isinstance(e, dict) else None
         if isinstance(p, list) and len(p) >= 3 and all(isinstance(c, list) and len(c) >= 3 for c in p):
             offs.append([[float(c[0]), float(c[1]), float(c[2])] for c in p])
+    # (switched off as a quad before bent quads became two triangles (testtrack.flat_parts, 2026-12-26): its triangles)
+    parts = [(k, [q[i] for i in t]) for k, q in enumerate(offs) if len(q) == 4 for t in ((0, 1, 2), (0, 2, 3), (1, 2, 3), (1, 3, 0))]
     if not offs:
         return 0
 
@@ -6907,7 +7224,7 @@ def col_faces_off(project, b, log):
         L = math.sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]) or 1.0
         return tuple(sum(c[k] for c in q) / len(q) for k in range(3)), (-n[0] / L, -n[1] / L, -n[2] / L)
     grid = {}
-    for k, q in enumerate(offs):
+    for k, q in list(enumerate(offs)) + parts:
         m, n = mid_n(q)
         grid.setdefault((int(m[0] // 0.5), int(m[1] // 0.5), int(m[2] // 0.5)), []).append((k, m, n))
     w = b['w']
@@ -7004,7 +7321,8 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
         TT.HEIGHT_AT = height_at
         log('banked turns: %s' % ', '.join('road %d up to %.0f degrees' % (r.order + 1, math.degrees(math.atan(max(abs(t) for t in r.tb))))
                                            for r in roads if r.tb))
-    gate_fractions(TT, net.bypassed(), log, roads[0].length)
+    # (a split round more than half the lap: the automatic gates stay where they are, and count on it: split_checkpoints)
+    gate_fractions(TT, [t for t in net.bypassed() if (t[1] - t[0]) % 1.0 <= 0.5], log, roads[0].length)
     ff = finish_fraction(project.get('objects') or [], roads[0])
     if ff is not None:                                           # (a finish line placed by hand: the start there)
         TT.NEW_AT = dict(TT.NEW_AT, start=ff)
@@ -7120,6 +7438,7 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     _MRETEX.clear()
     _RSIZE.clear()
     del _LEVERS[:]
+    _HIDDEN.clear()
     del _BREAKS[:]
     del _SPOTS[:]
     del _SINGLES[:]
@@ -7173,6 +7492,7 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     ent = object_entities(ent, project.get('objects') or [], net, game.get(level_paths(SUBURBS)['ent']).decode('latin1'), log,
                           placed_boxes, foreign, game, project.get('links'))
     ent = user_checkpoints(ent, project.get('objects') or [], net, log)
+    ent = split_checkpoints(ent, project.get('objects') or [], net, log)
     ent = finish_size(ent, project.get('objects') or [], log)
     ent = test_spawn(ent, project, log)
     for hz in net.hazards:
@@ -7191,11 +7511,8 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
             log('road %d: %s jump %.0f long, landing %+.0f' % (a.spec_index + 1, kind, math.dist((A[0], A[2]), (B[0], B[2])), B[1] - A[1]))
     laps = int(project.get('laps', 3))
     ent = re.sub(rb'(u32 m_uNumberOfLaps = )\d+', b'\\g<1>%d' % laps, ent)
-    if fast:                                                     # (Test) no intro fly-through: straight to the start flags
-        ent = ent.replace(b'|_ENTITIES|LEVEL_LEVEL EntityLevel_Output_LevelLoaded |_ENTITIES|FlyThroughController_FlyThroughController '
-                          b'EntityFlyThroughController_Input_Start',
-                          b'|_ENTITIES|LEVEL_LEVEL EntityLevel_Output_LevelLoaded |_ENTITIES|AnimStartFlags_AnimStartFlags '
-                          b'EntityWorldAnimation_Input_Start')
+    imode = intro_mode(project, fast)                            # the start camera (Test: skipped, straight to the start flags)
+    ent = intro_entity(ent, lid, imode)
     uvanim = game.get(level_paths(SUBURBS)['uvanim'])
     if uv_lines:                                                 # (the zones' scrolling textures, after Suburbs' own; a
         mine = {l.split()[0].lower() for l in uv_lines if l.split()}   #  Suburbs line of a texture the zones set a speed for: theirs)
@@ -7217,6 +7534,8 @@ def build(project_path, game_folder, out, fast=False, log=print, colcheck=None, 
     mover_clips(out, game, files, lid, log)
     breakable_models(out, game, files, lid, log)
     lever_models(out, game, files, lid, log)
+    if imode != 'none':
+        intro_clip(out, game, files, lid, project, imode, ent, log)
     pickup_cols(out, game, files, lid, log)
     # other tracks' objects and creatures: RECIPES (devtools/contentpack.py tex_add / ent_add), never their bytes -
     # the pack's own file is the base, the pieces are copied from the player's game when the pack is installed

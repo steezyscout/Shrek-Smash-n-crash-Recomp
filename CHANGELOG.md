@@ -3,6 +3,51 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
+## 1.5.2 – 2026-12-27
+
+Game (`ShrekSnC_Patcher`, `Update.cmd`):
+
+- **Added:**
+  - Custom tracks can have their own camera flight before the countdown, and objects that are not drawn but still
+    collide and work (both made with the track editor).
+  - Options > Controls > Remap Controls, controller mode: Trigger Press and Trigger Release set how far a trigger is
+    pulled before it counts as pressed, and how far back before it counts as let go. A bar shows the pull live.
+- **Changed:**
+  - Remap Controls opens on the device it was opened with: keyboard or controller.
+- **Fixed:**
+  - Letting go of a controller's trigger could count as a second press, for example the boost sound of the pixie dust
+    playing again. It happened most on PCs where Windows adds a second copy of the controller.
+  - A hurt voice line played about two seconds late, after a spin-out had ended.
+  - Online: the race could stay on the loading screen or a frozen picture forever on a player's PC. It ran out of the
+    game's memory on heavier tracks. This looked like it came from picking hats.
+  - Online: a player who joined could throw two items with one press, most often when tapping the button quickly. One
+    press now makes one item.
+  - Online: players who joined couldn't pick a hat when the host was ready first.
+  - Online: a player who joined saw their own attacks and item throws start late, depending on the ping. They now start
+    at the press.
+  - Online: battle mode opened the game's "quit the race?" question instead of the pause menu, and used the menu
+    controls during the battle.
+  - Online: a player's game could stop getting the other racers' updates after going back to the menus, or in a very
+    long session.
+- **Online:** everyone needs 1.5.2 (1.5.1 games can't join 1.5.2 games).
+
+Track editor (`ShrekSnC_Track_Editor`, still work in progress):
+
+- **Added:**
+  - Look > Start camera: make the camera flight before the countdown from your own views, with a preview in the 3D view.
+    Or let the editor do it, or have none. "Show it in Test" plays it in the Test race.
+  - "Visible" box on objects: without the tick the object is not drawn in the race, but still collides and works.
+  - Moving objects can have changed or own textures.
+  - Moving objects can be rotated without key frames. The game's gate, trapdoor and drawbridge turn any way too, upside
+    down included, with the rotation rings and the Rotation fields.
+  - The track's name can be changed in Look > Sky and music too.
+- **Changed:**
+  - Checkpoints that a split goes round now count for racers on that split, so their lap counts.
+- **Fixed:**
+  - Bots didn't take a split that goes round more than half the lap, even at 100 %.
+  - Painted ground could have collision that didn't match what is drawn.
+  - The camera flight before the race showed the wrong place on custom tracks. It now starts at the track's start line.
+
 ## 1.5.1 – 2026-12-25
 
 1.5.0 was never released as a download: this is everything since 1.4.0.

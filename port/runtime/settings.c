@@ -133,6 +133,8 @@ void settings_save(void) {
     fprintf(f, "refresh_rate = %d\naspect = %s\nresolution = %d\nfiltering = %d\n", g_hz, ASPECT[g_aspect], g_res, g_filter);
     fprintf(f, "# online, when hosting: the karts' and enemies' updates a second (20 / 30 / 60)%conline_tick_rate = %d%c", 10, g_tick, 10);
     fprintf(f, "fullscreen = %d%cvsync = %d%cfast_loading = %d%cfps_counter = %d%cshow_ping = %d%c", g_fs, 10, g_vsync, 10, g_fastload, 10, g_fps, 10, g_ping, 10);
+    { extern int g_trig_press, g_trig_release;
+      fprintf(f, "# controller triggers: how far they are pulled (percent) to count as pressed, and to be let go again%ctrigger_press = %d%ctrigger_release = %d%c", 10, g_trig_press, 10, g_trig_release, 10); }
     fprintf(f, "# sound output (Options > Sound; empty: the system's default)\naudio_device = %s\n", g_audio_dev);
     fprintf(f, "# keyboard: SDL key names; controller: SDL gamepad button names, lefttrigger / righttrigger,\n"
                "# leftx- / leftx+ / lefty- / lefty+ / rightx- ... (stick directions: x- left, y- up)\nbindings_version = 3\n");
@@ -203,6 +205,8 @@ void settings_init(void) {
             else if (!strcmp(k, "fast_loading")) g_fastload = atoi(v) != 0;
             else if (!strcmp(k, "fps_counter")) g_fps = atoi(v) != 0;
             else if (!strcmp(k, "show_ping")) g_ping = atoi(v) != 0;
+            else if (!strcmp(k, "trigger_press")) { extern int g_trig_release; void input_trigger_points(int, int); input_trigger_points(atoi(v), g_trig_release); }
+            else if (!strcmp(k, "trigger_release")) { extern int g_trig_press; void input_trigger_points(int, int); input_trigger_points(g_trig_press, atoi(v)); }
             else if (!strcmp(k, "audio_device")) {                        /* (the name to the line end: spaces) */
                 char* val = strchr(line, '=') + 1;
                 while (*val == ' ' || *val == '\t') val++;

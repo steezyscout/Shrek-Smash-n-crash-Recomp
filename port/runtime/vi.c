@@ -157,10 +157,10 @@ static void half_line(u64 now, u32 arg) {
             if (rt >= 0 && (s64)g_fields >= rt) {
                 struct timespec ts; timespec_get(&ts, TIME_UTC);
                 double t = ts.tv_sec + ts.tv_nsec * 1e-9;
-                if (!rt0) rt0 = t - (double)((s64)g_fields - rt) / 60.0;
-                double due = rt0 + (double)((s64)g_fields - rt) / 60.0;
+                if (!rt0) rt0 = t - (double)((s64)g_fields - rt) / (double)(g_vi_hz ? g_vi_hz : 60);
+                double due = rt0 + (double)((s64)g_fields - rt) / (double)(g_vi_hz ? g_vi_hz : 60);
                 if (t < due) { extern void __stdcall Sleep(unsigned long); Sleep((unsigned long)((due - t) * 1000.0)); }
-                else if (t - due > 0.5) rt0 = t - (double)((s64)g_fields - rt) / 60.0;   /* (behind: no catching up) */
+                else if (t - due > 0.5) rt0 = t - (double)((s64)g_fields - rt) / (double)(g_vi_hz ? g_vi_hz : 60);   /* (behind: no catching up) */
             }
         }
         /* SNC_VIDEOTEST=n,res,aspect,filter (test): n fields into the run, a live video change as Options > Video makes it */

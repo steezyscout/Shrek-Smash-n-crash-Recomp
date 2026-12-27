@@ -244,6 +244,27 @@ def _down(q):
     return u[2] * v[0] - u[0] * v[2] < 0
 
 
+FLAT_OFF = 0.02      # a collision quad with a corner further than this off the plane of the others: two triangles
+
+
+def flat_parts(q):
+    """A quad as the collision wants it: itself, or - bent (raised / lowered ground, a twisted road) - the two triangles
+    it is drawn as (trackworld.join_tris: across 0-2). The game keeps one plane a polygon (its load-time list: a normal,
+    then the corners), so a bent quad's floor was up to 5.6 off the ground drawn (user 2026-12-26: "painted geometry has
+    bad collision ... camera position 229 27 -411": 2000 of the track's ground cells over 0.02 off, racers bumped on steps
+    that are not there and sank in)."""
+    if len(q) != 4:
+        return [q]
+    a, b, c, d = q
+    u, x = [b[k] - a[k] for k in range(3)], [c[k] - a[k] for k in range(3)]
+    n = (u[1] * x[2] - u[2] * x[1], u[2] * x[0] - u[0] * x[2], u[0] * x[1] - u[1] * x[0])
+    ln = math.sqrt(sum(v * v for v in n))
+    if ln < 1e-9 or abs(sum(n[k] * (d[k] - a[k]) for k in range(3))) / ln <= FLAT_OFF:
+        return [q]
+    import trackworld as Wd
+    return [tuple(q[i] for i in t) for t in Wd.join_tris(q)]
+
+
 def collision(fr, hs, extra=(), houses=(), drive=((), ())):
     """A Wcol: road / verges / walls (road-facing) and a grass catch plane 25 below the lowest point."""
     w = wcol.Wcol()
@@ -276,12 +297,15 @@ def collision(fr, hs, extra=(), houses=(), drive=((), ())):
             w.src.append(sc)
             mat = PIECE_MAT(o)[j] if PIECE_MAT else mat0
             if floor:
-                q = q if _down(q) else q[::-1]
-                w.polys.append((mat, [v(p) for p in q]))
+                for part in flat_parts(q):
+                    w.polys.append((mat, [v(p) for p in (part if _down(part) else part[::-1])]))
+                w.src += [sc] * (len(w.polys) - len(w.src))
             else:
                 # walls: one face, towards the road (quads() orders them so -(b-a)x(c-a) points at the road, the
                 # stock normal convention); both faces snagged the karts (2026-11-15)
-                w.polys.append((mat, [v(p) for p in q]))
+                for part in _wall_parts(q):
+                    w.polys.append((mat, [v(p) for p in part]))
+                w.src += [sc] * (len(w.polys) - len(w.src))
     for j, q in ORIENTED:                                 # (as wound: a loop's road)
         w.polys.append((PIECE_MAT(-1)[j] if PIECE_MAT else (MAT_ROAD, MAT_GRASS, MAT_WALL)[j], [v(p) for p in q]))
         w.src.append('w' if j == 2 else 'r')
@@ -298,9 +322,9 @@ def collision(fr, hs, extra=(), houses=(), drive=((), ())):
             w.src.append('w')
     for q in drive[0]:                                    # drivable ground (GROUND_DRIVE): quads, or (quad, material)
         q, mat = (q[0], q[1]) if len(q) == 2 else (q, MAT_GRASS)
-        q = q if _down(q) else q[::-1]
-        w.polys.append((mat, [v(p) for p in q]))
-        w.src.append('g')
+        for part in flat_parts(q):
+            w.polys.append((mat, [v(p) for p in (part if _down(part) else part[::-1])]))
+            w.src.append('g')
     for q in drive[1]:                                    # the play area's edge (facing in)
         w.polys.append((MAT_WALL, [v(p) for p in q]))
         w.src.append('w')
@@ -324,6 +348,12 @@ def collision(fr, hs, extra=(), houses=(), drive=((), ())):
     w.grid_inv = (1.0 / 6.0, 1.0 / 6.0)
     w.build_cells('box')
     return w, y0
+
+
+def _wall_parts(q):
+    """A wall quad as flat_parts, across 0-2 (upright: join_tris looks from above)."""
+    p = flat_parts(q)
+    return p if len(p) == 1 else [(q[0], q[1], q[2]), (q[0], q[2], q[3])]
 
 
 def _drop_degenerate(w):
@@ -414,7 +444,7 @@ def level_model(stock, fr, extra=(), houses=(), world=None):
     nseg = (n + SEG - 1) // SEG
     tiles, props, under = world if world else ([], [], ())
     slots = [k for k in range(len(ats)) if k not in W.KEEP_ATOMICS]
-    pieces = [('seg', k) for k in range(nseg)] + [('house', k) for k in range(len(houses))] + \
+    pieces = [('seg', k) for k in range(nseg)] + [('house', k) for k in range(len(houses)) if houses[k][0]] + \
              [('ground', k) for k in range(len(tiles))] + [('xseg', k) for k in range(len(EXTRA.pieces) if EXTRA else 0)]
     nsrc = (max(SCENERY_OF) + 1 if SCENERY_OF else 0) if SCENERY_OF is not None else len(SCENERY)
     # soft texture edges (trackworld.FRINGE): see-through atomics after every other piece; with few atomics left,

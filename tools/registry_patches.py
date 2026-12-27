@@ -216,6 +216,10 @@ SITES.append((0x80028CE8, 0x7C99E8AE, 'post', '{ extern u32 snc_grid_pos(u32, u3
 for a, k in ((0x8007FCFC, 0), (0x8007FD30, 1), (0x8007FD64, 2), (0x8007FD98, 3)):
     SITES.append((a, 0x9421FFF8, 'pre', '{ extern void snc_sndscript_log(CPUState*, int); snc_sndscript_log(ctx, %d); }' % k,
                   '(tests) a sound script started on an instance: stwu r1, -8(r1)'))
+# an action's sound that comes too late (the hurt line after a spin-out): none (smooth.c smooth_late_sound; the beq
+# at 0x8004B70C skips the sound when r4 is 0)
+SITES.append((0x8004B704, 0x808B01E0, 'post', '{ extern int smooth_late_sound(u32, u32); if (smooth_late_sound((u32)ctx->gpr[27], (u32)ctx->gpr[30])) ctx->gpr[4] = 0; }',
+              'action start 0x8004B64C: lwz r4, 480(r11) (the instance its sound plays on)'))
 SITES.append((0x8007E54C, 0x9421FFE8, 'pre', '{ extern void snc_sndscript_log(CPUState*, int); snc_sndscript_log(ctx, 9); }',
               '(tests) a sound script entry stopped: stwu r1, -24(r1)'))
 # online: a character's sound set is kept per kind - this PC's own racer's (its attack voice, ...) and the others' -

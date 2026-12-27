@@ -42,7 +42,7 @@ void snc_oob_report(void) {
     if (g_oob_n) printf(" (first %08X, pc %08X)", g_oob_first, g_oob_first_pc);
     printf("\n");
 }
-u32 g_game_ram = 0x01800000u;         /* RAM size the game is told (machine.h); 24 MB unless packs are loaded */
+u32 g_game_ram = 0x01800000u;         /* RAM size the game is told (machine.h); 48 MB from harness.c */
 u32 phys_slow(u32 addr) {
     u32 o = addr & 0x03FFFFFFu;
     snc_oob(addr, 0);

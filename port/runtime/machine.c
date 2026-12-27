@@ -329,13 +329,14 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x8014D438) { bool nvis_exit(CPUState*); return nvis_exit(c); }
     if (a == 0x801051DC) { void tool_cam_end(CPUState*); tool_cam_end(c); return false; }   /* RwCameraEndUpdate: the SnC tool (tool.c) */
     if (a == 0x801C0C14) { void behaviours_body_step(CPUState*); behaviours_body_step(c); }   /* board_floor */
+    if (a == 0x8004BC1C) { void smooth_late_reactions(CPUState*); smooth_late_reactions(c); }   /* hit sounds that came too late (smooth.c) */
     if (a == 0x801C0C14 || a == 0x80092D6C || a == 0x80045CC0 || a == 0x8004BC1C || a == 0x80105204 || a == 0x8014CE5C ||
         a == 0x800513D4 || a == 0x80144858 || a == 0x801449D8 || a == 0x8014C48C || a == 0x8014C5A8 || a == 0x801053F0 ||
         a == 0x8014D114 || a == 0x8014D53C || a == 0x800530CC || a == 0x80047768) { bool tool_hook(CPUState*, u32); return tool_hook(c, a); }   /* the SnC tool (tool.c, tool_game.c) */
     if (a == 0x8004F31C || a == 0x8004F990) { void snc_entnet_effect(CPUState*, u32); snc_entnet_effect(c, a); return false; }   /* a racer's effect flags (net.c) */
     if (a >= 0x8006C2E4 && a <= 0x8006D16C) { bool netmgr_hook(CPUState*, u32); return netmgr_hook(c, a); }   /* the game's network manager (netmgr.c) */
     if (a == 0x8003C0FC || a == 0x8003BEB0 || a == 0x8003B578 || a == 0x8003B6FC || a == 0x8016EE40 || a == 0x8016EE54 ||
-        a == 0x800439C8 || a == 0x800438F8 || a == 0x8000FE90 || a == 0x80010028 || a == 0x80059E84 || a == 0x8004DBB0 || a == 0x8004DEA4 || a == 0x8015DC90 || a == 0x8015DE28 || a == 0x8016377C || a == 0x801638B4 || a == 0x80053008 || a == 0x80055170 || a == 0x8004B2F0 || a == 0x80052A58 || a == 0x80052B20 || a == 0x80052C50 || a == 0x80052D08 || a == 0x80034DB8 || a == 0x80034CEC || a == 0x80034E80 || a == 0x80052E00 || a == 0x80052DC0 || a == 0x80052DE0) {
+        a == 0x800439C8 || a == 0x800438F8 || a == 0x8000FE90 || a == 0x80010028 || a == 0x80059E84 || a == 0x8004DBB0 || a == 0x8004DEA4 || a == 0x8015DC90 || a == 0x8015DE28 || a == 0x8016377C || a == 0x801638B4 || a == 0x80053008 || a == 0x80055170 || a == 0x8004B2F0 || a == 0x8004B64C || a == 0x8004B9D4 || a == 0x80052A58 || a == 0x80052B20 || a == 0x80052C50 || a == 0x80052D08 || a == 0x80034DB8 || a == 0x80034CEC || a == 0x80034E80 || a == 0x80052E00 || a == 0x80052DC0 || a == 0x80052DE0) {
         bool netmgr_entity_hook(CPUState*, u32);
         if (a != 0x800438F8) return netmgr_entity_hook(c, a);   /* online screens (netmgr.c) */
         if (netmgr_entity_hook(c, a)) return true;        /* (the item roll: online forcing first, then a pack's odds) */
