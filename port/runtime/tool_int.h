@@ -13,6 +13,7 @@
 
 /* ---- guest RAM: reads from any thread, writes on the game thread only ---- */
 static inline bool ok(u32 a, u32 n) { return a >= 0x80000000u && a + n <= 0x80000000u + SNC_GAME_RAM && a + n > a; }
+#define TOOL_T60 ((u32)(g_m.cycles / (CPU_HZ / 60)))   /* game time in 60ths of a second (g_game_frame counts pictures: any rate) */
 static inline u32 r32(u32 a) { const u8* p = g_m.cpu->ram + (a - 0x80000000u); return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 static inline u16 r16(u32 a) { const u8* p = g_m.cpu->ram + (a - 0x80000000u); return (u16)(p[0] << 8 | p[1]); }
 static inline float rf(u32 a) { u32 v = r32(a); float f; memcpy(&f, &v, 4); return f; }

@@ -9,6 +9,7 @@
 Machine g_m;
 
 /* ---- events (few at a time: a small array kept sorted by due time) ---- */
+u32 g_oc = 1, g_oc_want = 1;              /* (machine.h; the new one is taken between two dispatches) */
 typedef struct { u64 due; EventFn fn; u32 arg; } Event;
 static Event g_ev[4096];
 static int g_nev;
@@ -20,8 +21,8 @@ void m_schedule(u64 delay, EventFn fn, u32 arg) {
     /* due before the running dispatch's budget ends: end it there (as the budget would have, had the event been
        known at the dispatch's start), so the event is handled at the same point whatever the dispatch boundaries */
     if (g_m.in_dispatch) {
-        u64 end = g_m.cycles + (u64)(g_m.dc_start + 256);
-        if (due < end) { s64 cut = (s64)(end - due); g_m.cpu->downcount -= cut; g_m.dc_start -= cut; }
+        u64 end = g_m.cycles + (u64)(g_m.dc_start + 256) / g_oc;
+        if (due < end) { s64 cut = (s64)(end - due) * g_oc; g_m.cpu->downcount -= cut; g_m.dc_start -= cut; }
     }
     int i = g_nev++;
     while (i > 0 && g_ev[i - 1].due > due) { g_ev[i] = g_ev[i - 1]; i--; }
@@ -312,11 +313,55 @@ bool hle_skin2(CPUState* c);
 bool hle_skin3(CPUState* c);
 static int g_hle = -1;
 
+static inline bool sqrt_hook(CPUState* c) {
+    /* sqrt(double) of the game's C library (fdlibm e_sqrt: a bit-by-bit integer loop, ~4% of race time).
+       fdlibm's result is the correctly rounded square root, so for +finite and +-0 the host's sqrt gives the
+       same bits; it returns in f1 (and leaves the value in f0). Negative, inf and NaN inputs run the guest
+       code (PowerPC NaN encodings). */
+    f64 x = c->fpr[1];
+    if (x == 0.0 || (x > 0.0 && isfinite(x))) {
+        f64 r = x == 0.0 ? x : sqrt(x);
+        c->fpr[1] = r;
+        c->fpr[0] = r;
+        c->pc = c->lr;
+        st_hle++;
+        return true;
+    }
+    return false;
+}
+#ifdef SNC_HOOKCOUNT   /* (tests, never in a real build) how often each hooked address runs: "hookcount: address times" at the end */
+static u32 g_hcnt[(0x80400000u - 0x80000000u) / 4];
+void hookcount_out(void) { for (u32 i = 0; i < sizeof g_hcnt / 4; i++) if (g_hcnt[i]) fprintf(stderr, "hookcount: %08X %u%c", 0x80000000u + i * 4, g_hcnt[i], 10); }
+#define HOOKCOUNT(a) do { if ((a) < 0x80400000u) g_hcnt[((a) - 0x80000000u) / 4]++; } while (0)
+#else
+#define HOOKCOUNT(a) ((void)0)
+#endif
 bool snc_hook(CPUState* c, u32 a) {
+    HOOKCOUNT(a);
     if (g_hle < 0) { const char* e = getenv("SNC_HLE"); g_hle = !(e && !strcmp(e, "0")); }
     /* hooks read, write and save the FP registers: the running thread's own first (not in the idle waits below) */
     if (!(c->msr & 0x2000u) && a != 0x80287314u && a != 0x800D2EA8u && a != 0x80070B6Cu && a != 0x80070C10u) m_own_fpu(c);
-    if (a == 0x800B4F40) { void packsizes_tick(void); packsizes_tick(); bool net_loop_top(CPUState*); return net_loop_top(c); }   /* (packs' trolls: packsizes.c) */  /* main loop top: ticks (net.c) */
+    /* the ones that run most, first (hundreds to a thousand times a picture; the chain below is ~100 comparisons long) */
+    switch (a) {
+    case 0x800A198C: return sqrt_hook(c);
+    case 0x800EC98C: { bool natframe_hook(CPUState*); return natframe_hook(c); }
+    case 0x801788A8: { void ui_button_update(CPUState*); ui_button_update(c); return false; }
+    case 0x800A226C: return g_hle && hle_sqrtf(c);
+    case 0x80127D9C: { bool natlight_hook(CPUState*); return natlight_hook(c); }
+    case 0x8008B7E8: { bool smooth_visual_hook(CPUState*); return smooth_visual_hook(c); }
+    case 0x800AFA6C: { bool snc_view_rng(CPUState*); return snc_view_rng(c); }
+    case 0x8014D53C: case 0x801449D8: case 0x80144858: case 0x8014C5A8: case 0x8014C48C: { bool tool_hook(CPUState*, u32); return tool_hook(c, a); }
+    case 0x8007FF70: case 0x80166854: case 0x80166870: case 0x80166878: case 0x8016664C: case 0x801665D8: case 0x801667E8: {
+        bool natover_hook(CPUState*, u32); return natover_hook(c, a); }   /* the transparent sort, the overlap pass (natover.c) */
+    default: break;
+    }
+    if (a == 0x80146438) {                                /* one object of a view's world */
+        bool snc_view_obj(CPUState*);
+        if (snc_view_obj(c)) return true;                 /* own view only: another view's (views.c) */
+        { bool tool_hook(CPUState*, u32); tool_hook(c, a); }   /* the SnC tool: objects kept clear of the x-ray tint (never skips) */
+        bool natdraw_hook(CPUState*); return natdraw_hook(c);   /* native per-object draw glue */
+    }   /* native per-object draw glue */
+    if (a == 0x800B4F40) { void packsizes_tick(void); packsizes_tick(); bool net_loop_top(CPUState*); if (net_loop_top(c)) return true; void vi_loop_top(void); vi_loop_top(); return false; }   /* (packs' trolls: packsizes.c) */  /* main loop top: ticks (net.c) */
     if (a == 0x801388B4 || a == 0x8013ED8C || a == 0x80287AB8) {   /* a model / particle quads / a skinned model: the SnC
                                                                   tool's marks (objects clear of its x-ray tint; never skips) */
         bool tool_hook(CPUState*, u32); tool_hook(c, a);
@@ -350,6 +395,12 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x80049C7C) { bool smooth_voice_follow(CPUState*); return smooth_voice_follow(c); }   /* voice lines follow their racer (smooth.c) */
     if (a == 0x8007FDCC) { bool smooth_statelog(CPUState*); return smooth_statelog(c); }   /* (tests) sound state changes (smooth.c) */
     if (a == 0x8007EB78) { bool smooth_picklog(CPUState*); return smooth_picklog(c); }   /* (tests) sound script random picks (smooth.c) */
+    if (a == 0x8009AF18) { bool smooth_water_steps(CPUState*); return smooth_water_steps(c); }   /* water: once a physics step (smooth.c) */
+    if (a == 0x80098194) { bool smooth_water_drag(CPUState*); return smooth_water_drag(c); }
+    if (a == 0x8008FF54) { bool smooth_steer(CPUState*); return smooth_steer(c); }   /* a kart's steering and acceleration, smoothed by time (smooth.c) */
+    if (a == 0x8016B160) { bool smooth_bot_decide(CPUState*); return smooth_bot_decide(c); }   /* a bot's decision delay, by time (smooth.c) */
+    if (a == 0x8008DE30) { bool smooth_accel_time(CPUState*); return smooth_accel_time(c); }
+    if (a == 0x8008DEA0) { bool smooth_accel(CPUState*); return smooth_accel(c); }
     if (a == 0x80034C88) { bool smooth_mine_update(CPUState*); return smooth_mine_update(c); }   /* a set-off pumpkin's update: its time (smooth.c) */
     if (a == 0x80034CB4) { bool smooth_mine_sound(CPUState*); return smooth_mine_sound(c); }     /* ... its sound: once a 60th above 60 Hz */
     if (a == 0x80088F64) { bool movehit_follow(CPUState*); return movehit_follow(c); }   /* a mover's collision steered to its bone: packs' movers exactly (movehit.c) */
@@ -378,12 +429,6 @@ bool snc_hook(CPUState* c, u32 a) {
     if (a == 0x8013ED8C) { bool natpq_hook(CPUState*); return natpq_hook(c); }   /* PTank particle quads (natpq.c) */
     if (a == 0x800EC98C) { bool natframe_hook(CPUState*); return natframe_hook(c); }   /* frame LTM sync (natframe.c) */
     if (a == 0x80077BE4) { bool natpart_exit_hook(CPUState*); return natpart_exit_hook(c); }
-    if (a == 0x80146438) {                                /* one object of a view's world */
-        bool snc_view_obj(CPUState*);
-        if (snc_view_obj(c)) return true;                 /* own view only: another view's (views.c) */
-        { bool tool_hook(CPUState*, u32); tool_hook(c, a); }   /* the SnC tool: objects kept clear of the x-ray tint (never skips) */
-        bool natdraw_hook(CPUState*); return natdraw_hook(c);   /* native per-object draw glue */
-    }   /* native per-object draw glue */
     if (a == 0x800AFA6C) { bool snc_view_rng(CPUState*); return snc_view_rng(c); }   /* the game's LCG (views.c) */
     if (a == 0x8014D92C || a == 0x8014DA20 || a == 0x8014DC64 || a == 0x801463B4) {   /* one list of a view's world */
         { bool tool_hook(CPUState*, u32); tool_hook(c, a); }   /* the SnC tool: which list is drawn (never skips) */
@@ -417,22 +462,6 @@ bool snc_hook(CPUState* c, u32 a) {
                            void snc_entnet_output(CPUState*); snc_entnet_output(c); return false; }
     if (a == 0x8015565C) return thp_entry(c);
     if (a == 0x8015589C) { thp_exit(c); return false; }
-    if (a == 0x800A198C) {
-        /* sqrt(double) of the game's C library (fdlibm e_sqrt: a bit-by-bit integer loop, ~4% of race time).
-           fdlibm's result is the correctly rounded square root, so for +finite and +-0 the host's sqrt gives the
-           same bits; it returns in f1 (and leaves the value in f0). Negative, inf and NaN inputs run the guest
-           code (PowerPC NaN encodings). */
-        f64 x = c->fpr[1];
-        if (x == 0.0 || (x > 0.0 && isfinite(x))) {
-            f64 r = x == 0.0 ? x : sqrt(x);
-            c->fpr[1] = r;
-            c->fpr[0] = r;
-            c->pc = c->lr;
-            st_hle++;
-            return true;
-        }
-        return false;
-    }
     if (!(c->msr & 0x8000u)) return false;                 /* interrupts off: nothing can wake it */
     u32 runq = rd32(0x803EEC78);                           /* OS RunQueueBits: bit 31 - priority per ready queue */
     switch (a) {
@@ -523,7 +552,7 @@ bool snc_fp_unavailable(CPUState* c, u32 cia) {
     s64 dc = c->downcount, bias = g_dc_bias, start = g_m.dc_start;
     /* the outer block's cycles so far go into `cycles` now; it resumes with a fresh start mark */
     s64 outer_used = start - dc - bias;
-    if (outer_used > 0) g_m.cycles += (u64)outer_used;
+    if (outer_used > 0) g_m.cycles += (u64)outer_used / g_oc;
     st_fpu++;
     g_snc_irqs++;
     ppc_take_exception(c, PPC_EXC_FP_UNAVAILABLE, 0x800, cia, 0);
@@ -544,7 +573,7 @@ bool snc_fp_unavailable(CPUState* c, u32 cia) {
         }
         s64 used = g_m.dc_start - c->downcount - g_dc_bias;
         g_m.in_dispatch = false;
-        g_m.cycles += used > 0 ? (u64)used : 1;
+        g_m.cycles += used > (s64)g_oc ? (u64)used / g_oc : 1;
         if (c->exception && !sync_exception()) { fprintf(stderr, "[cpu] %s\n", g_stop); abort(); }
         if (g_nev && g_ev[0].due <= g_m.cycles) run_events();
     }
@@ -576,7 +605,7 @@ void m_own_fpu_swap(CPUState* c) {
 void m_call_guest(CPUState* c, u32 func) {
     s64 dc = c->downcount, bias = g_dc_bias, start = g_m.dc_start;
     s64 outer_used = start - dc - bias;
-    if (outer_used > 0) g_m.cycles += (u64)outer_used;
+    if (outer_used > 0) g_m.cycles += (u64)outer_used / g_oc;
     c->lr = GUEST_CALL_RET;
     c->pc = func;
     for (int guard = 0; c->pc != GUEST_CALL_RET; guard++) {
@@ -595,7 +624,7 @@ void m_call_guest(CPUState* c, u32 func) {
         }
         s64 used = g_m.dc_start - c->downcount - g_dc_bias;
         g_m.in_dispatch = false;
-        g_m.cycles += used > 0 ? (u64)used : 1;
+        g_m.cycles += used > (s64)g_oc ? (u64)used / g_oc : 1;
         if (c->exception && !sync_exception()) { fprintf(stderr, "[cpu] %s\n", g_stop); abort(); }
         if (g_nev && g_ev[0].due <= g_m.cycles) run_events();
     }
@@ -645,6 +674,7 @@ const char* m_run(u64 max_blocks) {
             if (c->pc == 0x80000114u) { void netmgr_call_ret(CPUState*); netmgr_call_ret(c); }   /* netmgr.c: a chain of calls */
             else { void snc_entnet_recv_ret(CPUState*); snc_entnet_recv_ret(c); }
         }
+        { extern int g_tl_on; void tl_watch(void); if (g_tl_on > 0) tl_watch(); }   /* (tests: lagtest.c) */
         c->timebase = m_tb();
         /* cycle budget: call-free loops in the generated code run until the next event is due (they exit at a
            back-edge once downcount <= -DOLRECOMP_C_LOOP_CYCLE_BUDGET), instead of one iteration per dispatch */
@@ -654,7 +684,8 @@ const char* m_run(u64 max_blocks) {
             budget = due > g_m.cycles ? (s64)(due - g_m.cycles) : 0;
             if (budget > (1 << 20)) budget = 1 << 20;
         }
-        c->downcount = budget - 256;
+        g_oc = g_oc_want;
+        c->downcount = budget * g_oc - 256;
         g_dc_bias = 0;
         s64 before = c->downcount;
         u32 pc = c->pc;
@@ -694,7 +725,8 @@ const char* m_run(u64 max_blocks) {
                         pc, c->pc, (long long)used, c->msr, g_m.pi_cause, g_m.pi_mask);
         }
         if (used <= 0) { static u64 zero; if (++zero <= 5 || zero % 100000 == 0) fprintf(stderr, "[cpu] dispatch at %08X used %lld cycles (exit %08X) #%llu\n", pc, (long long)used, c->pc, (unsigned long long)zero); }
-        g_m.cycles += used > 0 ? (u64)used : 1;
+        if (g_oc == 1) g_m.cycles += used > 0 ? (u64)used : 1;
+        else { static u64 rem; rem += used > 0 ? (u64)used : 1; g_m.cycles += rem / g_oc; rem %= g_oc; }
         g_m.blocks++;
         if (g_dispstat) dispstat_add(pc, c->pc);
         st_disp++;

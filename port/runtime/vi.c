@@ -6,6 +6,8 @@
 #include "machine.h"
 #include "gfx.h"
 
+void gfx_poll(void); void si_latch(void);
+
 #include <stdio.h>
 #include <math.h>
 #include <stdlib.h>
@@ -17,6 +19,8 @@ static u32 g_half_line;
 static u64 g_line_start;
 static u64 g_fields;
 static u32 g_next_si_poll = 15;
+int g_top;                                          /* the game's loop top was reached since the last field's first poll (vi_loop_top) */
+static int g_polled;                                /* this field's first poll is over */
 
 #define HI(o) r[(o) >> 1]
 #define LO(o) r[((o) >> 1) + 1]
@@ -30,6 +34,9 @@ static u32 half_lines_odd(void) { return 3 * equ() + prb(0x0C) + 2 * acv() + psb
 static u32 half_lines_even(void) { return 3 * equ() + prb(0x10) + 2 * acv() + psb(0x10); }
 /* SNC_VI_HZ=n (experiment): the video beam runs n/60 times as fast (fields at n Hz for an NTSC mode) */
 static u32 g_vi_hz = 60;
+static double g_t60;                     /* game time in 60ths of a second (vi_time60) */
+extern u32 g_oc_want;                    /* machine.c: the counted processor time - a picture has at least as much of it as at 60 */
+static void set_hz(u32 hz) { g_vi_hz = hz; g_oc_want = (hz + 59u) / 60u; }
 u64 g_spk_disc_ns, g_spk_disc_bytes; u32 g_spk_disc_n;   /* (SNC_SPIKELOG: disc reads since the last field, di.c) */
 static u64 ticks_per_half_line(void) {
     u32 clock = (r[0x6C >> 1] & 1) ? 54 : 27;        /* VI_CLOCK: 27 or 54 MHz */
@@ -85,6 +92,9 @@ static void half_line(u64 now, u32 arg) {
     bool boundary = g_half_line == 0 || g_half_line == half_lines_odd();
     if (boundary) {
         g_fields++;
+        { void lag_wave(int); lag_wave(0); }
+        { extern int g_tl_on; void tl_ev(const char*, u32); if (g_tl_on) tl_ev("field", g_vi_hz); }   /* (tests: lagtest.c) */
+        g_t60 += g_vi_hz == 60 ? 1.0 : 60.0 / (double)g_vi_hz;
         /* SNC_STOPFIELD=n: stop the run when field n starts (a guest-time point that does not depend on how the
            recompiled code is split into dispatches: exact RAM comparisons between builds) */
         static s64 stopf = -2;
@@ -250,8 +260,16 @@ static void half_line(u64 now, u32 arg) {
         }
     }
     /* SI polls: the first 15 half-lines after a field starts, then every 2 * X lines (SIPOLL) */
-    if (g_half_line == g_next_si_poll) { si_poll(); g_next_si_poll += 2 * si_poll_lines(); }
-    if (boundary) g_next_si_poll = g_half_line + 15;
+    /* (2026-12-29) the wait for real time comes at the field's FIRST poll only: the game reads that one. At the later ones the
+       picture is already made: waiting there held it back by most of a field (gfx_gl.c gfx_poll) */
+    if (g_half_line == g_next_si_poll) {
+        extern int g_poll_later;
+        g_poll_later = g_top ? 4 : g_polled;       /* 4: no wait, the loop's top has it (vi_loop_top) */
+        if (!g_polled) g_top = 0;
+        si_poll(); g_next_si_poll += 2 * si_poll_lines();
+        g_poll_later = 0; g_polled = 1;
+    }
+    if (boundary) { g_next_si_poll = g_half_line + 15; g_polled = 0; }
     if (++g_half_line >= total) g_half_line = 0;
     g_line_start = now;
     for (int i = 0; i < 4; i++) {
@@ -264,6 +282,31 @@ static void half_line(u64 now, u32 arg) {
     schedule_next();
 }
 
+/* THE TOP OF THE GAME'S MAIN LOOP (hook 0x800B4F40, 2026-12-29, user: "make it read them faster to reduce input lag"): the last picture is
+   drawn and the game is about to read the pads. So this is where the picture goes out (gx.c gx_show_now) and where the port
+   waits for real time; then the pads are read, and what they do is in the very next picture. The field's own polls
+   do not wait then (g_top: until the first one of the next field); where the loop does not come round (a level loading, a
+   film) they do, as before. Online (every PC runs its own game): the same, from harness.c before the tick (net.c free_tick then
+   takes the input and does not wait itself); the old lockstep sessions and the tick tests keep the old places.
+   SNC_LOOPWAIT=0: the old places. */
+void vi_loop_top(void) {
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SNC_LOOPWAIT"); on = !(e && !strcmp(e, "0")); }
+    bool net_ticks_on(void); int net_mgr_me(void);
+    const bool net = net_ticks_on();
+    if (!on || (net && net_mgr_me() < 0)) return;
+    static u64 last;                             /* (loading: thousands of passes a second) */
+    if (last == g_fields) return;
+    last = g_fields;
+    extern int g_poll_later;
+    g_poll_later = 3;
+    gfx_poll();                                  /* shows the picture, waits, takes the window's events */
+    g_poll_later = 0;
+    { extern int g_tl_on; void tl_ev(const char*, u32); if (g_tl_on > 0) tl_ev("top", 0); }   /* (tests: lagtest.c) */
+    if (!net) si_latch();                        /* the pads as they are now (online: net.c apply_input) */
+    g_top = 1;
+}
+
 static void set32(u32 off, u32 v) { r[off >> 1] = (u16)(v >> 16); r[(off >> 1) + 1] = (u16)v; }
 
 /* settings.c (Options > Video): a new refresh rate while running - the next half-line event uses it */
@@ -272,11 +315,11 @@ u32 vi_get_hz(void) { return g_vi_hz; }
 double snc_menu_step(void) { return 60.0 / (double)g_vi_hz; }
 /* a per-frame ease v' = v x k: already multiplied once (v = old x k), made old x k^(60/hz) */
 double snc_menu_decay(double v, double k) { return k > 0.0 && k < 1.0 ? v * pow(k, snc_menu_step() - 1.0) : v; }
-void vi_set_hz(u32 hz) { if (hz >= 30 && hz <= 480) g_vi_hz = hz; }
+void vi_set_hz(u32 hz) { if (hz >= 30 && hz <= 1000) set_hz(hz); }
 
 void vi_init(void) {
     memset(r, 0, sizeof r);
-    { const char* hz = getenv("SNC_VI_HZ"); g_vi_hz = hz && atoi(hz) >= 30 && atoi(hz) <= 480 ? (u32)atoi(hz) : 60; }
+    { const char* hz = getenv("SNC_VI_HZ"); set_hz(hz && atoi(hz) >= 30 && atoi(hz) <= 1000 ? (u32)atoi(hz) : 60); }
     /* SNC_VIDEO=pal: the registers as the console's boot code leaves them for a PAL disc (Dolphin's
        VideoInterface::Preset): display on, format PAL. The SDK's VIInit reads that and keeps the boot info's PAL
        (0x800000CC = 1), so the game runs at 50 Hz like a PAL GameCube and Dolphin. Without it the registers start
@@ -304,6 +347,8 @@ void vi_init(void) {
 }
 
 u64 vi_fields(void) { return g_fields; }
+u64 vi_time60(void) { return (u64)(g_t60 + 1e-6); }
+double vi_time60f(void) { return g_t60; }
 
 /* the half-line the beam is on now (plain steps since the last event included) and when it began */
 static u32 cur_half_line(u64* start) {

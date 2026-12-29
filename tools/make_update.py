@@ -23,10 +23,13 @@ def make(folder, dst):
     if base != cfg['base']:
         raise SystemExit('%s: python or toolchain changed since make_patcher.py made it' % P)
     h = kit.kit_hashes(P)
-    man = {'id': kit.digest(h), 'made': cfg['made'], 'base': base, 'files': h}
+    man = {'id': kit.digest(h), 'made': cfg['made'], 'base': base, 'files': h, 'version': cfg.get('version')}
     if os.path.exists(dst):
         os.remove(dst)
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+        z.writestr('Version %s.txt' % man['version'],      # (the zip's name never changes: seen when it is opened)
+                   "Shrek Smash n' Crash Racing - PC port: update to version %s\r\nDrag this zip onto Update.cmd in the "
+                   "game folder.\r\n" % man['version'])
         z.writestr(kit.MANIFEST, json.dumps(man, indent=1))
         for f in sorted(h):
             z.write(os.path.join(P, f), f)

@@ -63,10 +63,13 @@ static inline u8* ram_at(u32 addr) { return g_m.cpu->ram + phys(addr); }
 /* Guest time now, in CPU cycles: also exact in the middle of a dispatch (time base and decrementer reads, device
    registers, events scheduled by a register write), so what the game sees does not depend on where the
    recompiled code happens to return to the dispatcher. */
+/* Work per cycle of game time: 1 = the console's processor (at 60 fields a second and below); above, as many times faster as there
+   are more pictures to make (vi.c), or the counted time of a picture (over 1 ms) ends at ~350 pictures a second. */
+extern u32 g_oc;
 static inline u64 m_now(void) {
     if (!g_m.in_dispatch) return g_m.cycles;
     s64 used = g_m.dc_start - g_m.cpu->downcount - g_m.dc_bias;
-    return g_m.cycles + (used > 0 ? (u64)used : 0);
+    return g_m.cycles + (used > 0 ? (u64)used / g_oc : 0);
 }
 static inline u64 m_tb(void) { return m_now() / TB_DIV + g_m.tb_offset; }
 u32 m_dec_read(void);
@@ -102,6 +105,8 @@ void vi_init(void);
 u32 vi_read16(u32 off);
 void vi_write16(u32 off, u16 v);
 u64 vi_fields(void);
+u64 vi_time60(void);                  /* game time in 60ths of a second (at 60 fields a second: a count of fields) */
+double vi_time60f(void);
 void ai_init(void);
 u32 ai_read(u32 off);
 void ai_write(u32 off, u32 v);

@@ -222,7 +222,7 @@ static void open_pads(void) {
 static void pads_refresh(void) {
     if (!g_sdl) return;
     static u64 last;
-    u64 f = vi_fields();
+    u64 f = vi_time60();
     if (f - last < 30 && last) return;
     last = f;
     int n = 0, k = 0;
@@ -968,6 +968,7 @@ static void pad_raw(int port, PadState* p) {
     if (g_nscript < 0) parse_script();
     memset(p, 0, sizeof *p);
     p->sx = p->sy = p->cx = p->cy = 0x80;
+    if (port == 0) { int lagtest_stick(void); const int lt = lagtest_stick(); if (lt >= 0) { p->connected = true; p->sx = (u8)lt; p->buttons = B_A; return; } }   /* (tests) */
     const int local = local_mode();
     if (port == 0) { bool ui_char_select_on(void); if (g_sdl) slots_tick(local >= 2 && ui_char_select_on(), local); }
     p->connected = port == 0 || port < g_script_pads || (g_own ? dev_live(g_dev[port]) : port < g_npads && local < 2);   /* (local, before the slots: every panel starts empty) */
@@ -1159,6 +1160,8 @@ static void pad_raw(int port, PadState* p) {
     if (port == 0 && !race) menu_repeat(p);
     if (port == 0 && !race) { u16 ui_menu_filter(u16 b); p->buttons = ui_menu_filter(p->buttons); }   /* (ui.c: the port's rows on game screens) */
     if (port > 0 && g_own && !race) { u16 ui_cs_filter(int player, u16 b); p->buttons = ui_cs_filter(port, p->buttons); }   /* (the other players' hat steps) */
+    if (!race) { bool ui_cs_rows_on(int player);                  /* (the character and the profile: no Up / Down, ui.c) */
+        if (ui_cs_rows_on(port)) { p->buttons &= (u16)~(B_UP | B_DOWN); p->sy = 0x80; } }
     if (port == 0) {   /* SNC_INPUTLOG: the buttons the game gets, when they change (tests) */
         static int lg = -1; static u16 lb;
         if (lg < 0) lg = getenv("SNC_INPUTLOG") != NULL;

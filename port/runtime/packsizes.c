@@ -154,7 +154,7 @@ void packsizes_tick(void) {
     if (g_troll && !(str_at(r32(g_troll + 0x50), "models|CreatureTroll.trm") && str_at(r32(g_troll + 0x5C), "run"))) g_troll = 0;
     if (!g_troll) {
         if (!want) return;                              /* (looked for only when a level of ours is chosen) */
-        const u64 now = vi_fields();
+        const u64 now = vi_time60();
         if (now < g_next_scan) return;
         g_next_scan = now + 60;
         g_troll = find_troll();

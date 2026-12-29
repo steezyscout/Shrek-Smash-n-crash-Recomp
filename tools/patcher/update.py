@@ -32,6 +32,10 @@ PAGE = 'https://github.com/steezyscout/Shrek-Smash-n-crash-Recomp/releases'
 AGENT = 'ShrekSnC-Updater'
 
 
+# the versions before VERSION.txt, by the build in port_id.txt
+OLD = {'196b04e86a52248a': '1.5.0', '0a7196d6883f2f1f': '1.5.1', 'ad27a9de4be4b363': '1.5.2'}
+
+
 class Stop(Exception):
     pass
 
@@ -102,6 +106,21 @@ def day(t):
     return time.strftime('%Y-%m-%d', time.localtime(t)) if t else 'unknown'
 
 
+def old_version(port_id):
+    try:
+        return OLD.get(open(port_id).readline().split()[-1])
+    except (OSError, IndexError):
+        return None
+
+
+def yours(inst):
+    """The version of this game folder, as text."""
+    v = (inst.get('version') or '').lstrip('v')
+    if not v:
+        v = old_version(os.path.join(OUT, 'port_id.txt'))
+    return '%s (made on %s)' % (v, day(inst.get('made'))) if v else 'made on %s' % day(inst.get('made'))
+
+
 def main(a):
     opts = [x for x in a if x.startswith('--')]
     zips = [x for x in a if not x.startswith('--')]
@@ -123,9 +142,9 @@ def main(a):
         if not kit.undo(OUT, prev):
             raise Stop('There is no earlier version to go back to.')
         inst = kit.load(os.path.join(TOOLS, 'installed.json'), {})
-        say('Done: back to the version made on %s.' % day(inst.get('made')))
+        say('Done: back to version %s.' % yours(inst))
         return
-    say('Your version: %s' % (inst.get('version') or 'made on %s' % day(inst.get('made'))))
+    say('Your version: %s' % yours(inst))
     work = os.path.join(OUT, '_update')
     kit.remove(work)
     os.makedirs(work)
@@ -153,6 +172,9 @@ def main(a):
         new = os.path.join(work, 'kit')
         man = unpack(z, new)
         zsha = kit.sha256(z)
+        version = man.get('version') or version or old_version(os.path.join(new, 'files', 'port_id.txt'))
+        if version:
+            say('This update:  %s (made on %s)' % (version, day(man['made'])))
         if man['id'] == inst.get('id') and '--force' not in opts:
             kit.save(os.path.join(TOOLS, 'installed.json'), dict(inst, version=version or inst.get('version'), zip_sha256=zsha))
             say('You have this version already (%s).' % (version or 'made on %s' % day(man['made'])))

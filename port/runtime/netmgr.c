@@ -93,7 +93,7 @@ void snc_sndplay_log(CPUState* c) {
     if (!on) return;
     u32 e = (u32)c->gpr[4];
     int id = e >= 0x80000000u && e < SNC_GRAM_END && r32(e) == 0x802B05D0u ? (int)r32(e + 0xA90) : -9;
-    fprintf(stderr, "sndplay: field %llu sound %d from %08X (class %08X, racer id %d) bank %08X lr %08X%c", (unsigned long long)vi_fields(),
+    fprintf(stderr, "sndplay: field %llu sound %d from %08X (class %08X, racer id %d) bank %08X lr %08X%c", (unsigned long long)vi_time60(),
             (int)c->gpr[3], e, e >= 0x80000000u && e < SNC_GRAM_END ? r32(e) : 0, id, (u32)c->gpr[5], (u32)c->lr, 10);
     if (getenv("SNC_SNDCHAIN")) {                    /* (tests) + the callers: the stack's return addresses */
         u32 sp = (u32)c->gpr[1]; fprintf(stderr, "sndplay:   chain");
@@ -105,7 +105,7 @@ void snc_sndscript_log(CPUState* c, int k) {
     static int on = -1; if (on < 0) on = getenv("SNC_SNDPLAY") != NULL;
     if (!on) return;
     u32 inst = (u32)c->gpr[4], own = inst >= 0x80000000u && inst < SNC_GRAM_END ? r32(inst + 4) : 0;
-    fprintf(stderr, "sndscript: field %llu: kind %d profile %08X instance %08X (owner id %08X) index %u lr %08X%c", (unsigned long long)vi_fields(), k,
+    fprintf(stderr, "sndscript: field %llu: kind %d profile %08X instance %08X (owner id %08X) index %u lr %08X%c", (unsigned long long)vi_time60(), k,
             (u32)c->gpr[3], inst, own, (u32)c->gpr[5], (u32)c->lr, 10);
 }
 void snc_sndprof_log(CPUState* c, int k) {
@@ -114,7 +114,7 @@ void snc_sndprof_log(CPUState* c, int k) {
     u32 obj = (u32)c->gpr[30] - 408u, own = r32(obj + 24);
     own = own >= 0x80000000u + 12u && own < SNC_GRAM_END ? own - 12u : 0;
     int id = own && r32(own) == 0x802B05D0u ? (int)r32(own + 0xA90) : -9;
-    fprintf(stderr, "sndprof: field %llu: object %08X (class %08X, key %u) owner %08X (racer id %d): %s %08X%c", (unsigned long long)vi_fields(),
+    fprintf(stderr, "sndprof: field %llu: object %08X (class %08X, key %u) owner %08X (racer id %d): %s %08X%c", (unsigned long long)vi_time60(),
             obj, r32(obj), r32(obj + 432), own, id, k ? "instance" : "profile", (u32)c->gpr[3], 10);
 }
 /* registry_patches.py 0x80028C54: the slot put on grid spot p (0..n-1, in order): each slot once */
@@ -173,6 +173,60 @@ void snc_char_sound_kind(CPUState* c) {
    the hat its racer wears (hats.c), its depth (+0x88: the lower one in front - the better place); the count, 0 out
    of a race */
 static float rfl(u32 a);
+/* THE ICONS AFTER THE FINISH (2026-12-29, user: "Hat icon doesn't follow in result screen. it often also gets left somewhere on
+   the screen when it is meant to be unloaded"): the race icons were taken as shown for as long as the level was there (now:
+   Button2D +0x128, on screen), and the later screens' icons had no hats. Those are: a racer's "1st 02:10.21" line (its HUD
+   at racer +0xA54, class 0x802B9A40, the icon +0x244) and the result rows (level +492, class 0x802AD240: rows of 0x14 from
+   +0x80, the icon second; +0x100 the finishing order: count +1, entries of 16 at +0x10, one per racer in the level's order,
+   byte 3 its place). Each slides with its own animation (+0x19C, as the race's icons). -> how many, xy the middles */
+static bool icon_at(u32 w, float* xy) {
+    if (w < 0x80000000u || w >= SNC_GRAM_END || r32(w) != 0x802BA3A0u || r32(w + 0x128) != 1) return false;
+    xy[0] = rfl(w + 128); xy[1] = rfl(w + 132);
+    const u32 an = r32(w + 412);
+    if (an >= 0x80000000u && an < SNC_GRAM_END) { xy[0] += rfl(an + 0x38); xy[1] += rfl(an + 0x3C); }
+    return true;
+}
+static u32 results_screen(void) {
+    const u32 lv = level(), s = lv ? r32(lv + 492) : 0;
+    return s >= 0x80000000u && s < SNC_GRAM_END && r32(s) == 0x802AD240u ? s : 0;
+}
+bool netmgr_results_up(void) {                          /* (gx.c: the first row is on screen) */
+    const u32 s = results_screen(); float p[2];
+    return s && icon_at(r32(s + 0x84), p);
+}
+int netmgr_result_icons(float* xy, int* hat, int max) {
+    const u32 lv = level();
+    int n = 0;
+    int hats_for_racer(int id, bool human);
+    if (!lv) return 0;
+    for (u32 j = 0; j < 8 && n < max; j++) {
+        const u32 r = r32(lv + 616 + 4 * j);
+        if (r < 0x80000000u || r >= SNC_GRAM_END || r32(r) != 0x802B05D0u || r32(r + 0xAA8) != 1) continue;
+        if (net_mgr_me() >= 0 && (int)r32(r + 0xA90) != my_number()) continue;       /* (online: this PC's player's) */
+        const u32 h = r32(r + 0xA54);
+        if (h < 0x80000000u || h >= SNC_GRAM_END || r32(h) != 0x802B9A40u) continue;
+        const int ht = hats_for_racer((int)r32(r + 0xA90), true);
+        if (ht > 0 && icon_at(r32(h + 0x244), xy + 2 * n)) hat[n++] = ht;
+    }
+    const u32 s = results_screen(), o = s ? r32(s + 0x100) : 0;
+    const u32 t = o >= 0x80000000u && o < SNC_GRAM_END ? r32(o + 0x10) : 0;
+    if (t < 0x80000000u || t >= SNC_GRAM_END) return n;
+    const u32 cnt = (r32(o) >> 16) & 0xFF;
+    for (u32 k = 0; k < 6 && n < max; k++) {
+        float p[2];
+        if (!icon_at(r32(s + 0x84 + 0x14 * k), p)) continue;
+        for (u32 j = 0; j < cnt && j < 8; j++) {
+            if ((r32(t + 16 * j) & 0xFF) != k) continue;
+            const u32 r = r32(lv + 616 + 4 * j);
+            if (r >= 0x80000000u && r < SNC_GRAM_END && r32(r) == 0x802B05D0u) {
+                const int ht = hats_for_racer((int)r32(r + 0xA90), r32(r + 0xAA8) == 1);
+                if (ht > 0) { xy[2 * n] = p[0]; xy[2 * n + 1] = p[1]; hat[n++] = ht; }
+            }
+            break;
+        }
+    }
+    return n;
+}
 int netmgr_hud_icons(float* xy, int* hat, float* depth, int max) {
     u32 lv = level();
     if (!lv) return 0;
@@ -188,15 +242,16 @@ int netmgr_hud_icons(float* xy, int* hat, float* depth, int max) {
         u32 w = r32(L + 236 + 4u * (u32)k);
         k++;
         if (w < 0x80000000u || w >= SNC_GRAM_END || r32(w) != 0x802BA3A0u) continue;
+        if (r32(w + 0x128) != 1) continue;                          /* (not on screen: after the finish) */
         if (net_mgr_me() < 0 && r32(r + 0xAA0) == 0) continue;      /* (before the go the icons are not on screen: the flyover, the countdown) */
         xy[2 * n] = rfl(w + 128); xy[2 * n + 1] = row[n] = rfl(w + 132); place[n] = rfl(w + 0x88);
         {   u32 an = r32(w + 412);                                  /* (its slide: the offset from its row, as drawn) */
             if (an >= 0x80000000u && an < SNC_GRAM_END) { xy[2 * n] += rfl(an + 0x38); xy[2 * n + 1] += rfl(an + 0x3C); slid[n] = true; } }
         hat[n] = r32(r) == 0x802B05D0u ? hats_for_racer((int)r32(r + 0xA90), r32(r + 0xAA8) == 1) : 0;
         {   static int on = -1; if (on < 0) on = getenv("SNC_ICONPROBE") != NULL;
-            static u64 nlog; if (on && (vi_fields() % 120) == 0 && nlog++ < 400) {
+            static u64 nlog; if (on && (vi_time60() % 120) == 0 && nlog++ < 400) {
                 float f88; u32 v88 = r32(w + 0x88); memcpy(&f88, &v88, 4);
-                fprintf(stderr, "iconlog: field %llu icon %d racer %08X id %u char-pic %u: widget %08X at %.1f %.1f +88 %.1f hat %d%c", (unsigned long long)vi_fields(),
+                fprintf(stderr, "iconlog: field %llu icon %d racer %08X id %u char-pic %u: widget %08X at %.1f %.1f +88 %.1f hat %d%c", (unsigned long long)vi_time60(),
                         k - 1, r, r32(r + 0xA90), r32(L + 284 + 4u * (u32)(k - 1)), w, xy[2 * n], xy[2 * n + 1], f88, hat[n], 10); } }
         n++;
     }
@@ -214,10 +269,10 @@ int netmgr_hud_icons(float* xy, int* hat, float* depth, int max) {
     {   /* (tests) SNC_SLIDESHOT: a frame saved halfway through a slide (at most 12) */
         static int on = -1, shots; static u64 last; if (on < 0) on = getenv("SNC_SLIDESHOT") != NULL;
         extern volatile int g_gfx_dump_force;
-        if (on && shots < 12 && n > 1 && vi_fields() > last + 30) for (int i = 0; i < n; i++) {
+        if (on && shots < 12 && n > 1 && vi_time60() > last + 30) for (int i = 0; i < n; i++) {
             float d = xy[2 * i + 1] - row[i], step = 38.25f, fr = d / step - floorf(d / step);
-            if (slid[i] && fr > 0.4f && fr < 0.6f) { g_gfx_dump_force = 1; shots++; last = vi_fields();
-                fprintf(stderr, "slideshot: field %llu icon %d at %.1f (row %.1f)%c", (unsigned long long)vi_fields(), i, xy[2 * i + 1], row[i], 10); break; }
+            if (slid[i] && fr > 0.4f && fr < 0.6f) { g_gfx_dump_force = 1; shots++; last = vi_time60();
+                fprintf(stderr, "slideshot: field %llu icon %d at %.1f (row %.1f)%c", (unsigned long long)vi_time60(), i, xy[2 * i + 1], row[i], 10); break; }
         }
     }
     if (depth) for (int i = 0; i < n; i++) depth[i] = place[i];
@@ -244,7 +299,7 @@ void netmgr_icon_probe(void) {
             for (u32 o = 0; o < 0x200; o += 4) {
                 u32 v = r32(base + o);
                 if (!full && v == pv[o / 4]) continue;
-                if (!head) { fprintf(stderr, "iconprobe: field %llu slot %u widget %08X anim %08X%s:", (unsigned long long)vi_fields(), k, w, an, full ? " (all)" : ""); head = true; }
+                if (!head) { fprintf(stderr, "iconprobe: field %llu slot %u widget %08X anim %08X%s:", (unsigned long long)vi_time60(), k, w, an, full ? " (all)" : ""); head = true; }
                 float f; memcpy(&f, &v, 4);
                 if (!full || v) { if ((v & 0x7F800000u) && f > -1e5f && f < 1e5f) fprintf(stderr, " %c%X=%.3f", part ? 'a' : 'w', o, f); else fprintf(stderr, " %c%X=%08X", part ? 'a' : 'w', o, v); }
                 pv[o / 4] = v;
@@ -717,7 +772,7 @@ bool netmgr_entity_hook(CPUState* c, u32 a) {
            local copy ran its own collisions here, its own kart set it off; traps need no local start) */
         if (mode() == 6 && active() && (u32)c->gpr[3] == racer_of_player(my_number())) {
             static u32 n; if (lg() && ++n <= 20) fprintf(stderr, "netmgr: client: own trap %08X not made here (the host's comes)%c", a, 10);
-            extern u64 g_my_trap_f; g_my_trap_f = vi_fields();
+            extern u64 g_my_trap_f; g_my_trap_f = vi_time60();
             return ret(c, 0);
         }
         return false;
@@ -731,7 +786,7 @@ bool netmgr_entity_hook(CPUState* c, u32 a) {
         u32 r = (u32)c->gpr[3];
         if (on && active() && r == racer_of_player(my_number()))
             fprintf(stderr, "itemlog: %s field %llu: own racer fire %s (r4 %08X, from %08X, call from %d; slot %u used %u, +AF4 %u, +AC4 %u)%c", mode() == 5 ? "host" : "client",
-                    (unsigned long long)vi_fields(), a == 0x80053008 ? "press" : "release", (u32)c->gpr[4], (u32)c->lr, net_ent_from(),
+                    (unsigned long long)vi_time60(), a == 0x80053008 ? "press" : "release", (u32)c->gpr[4], (u32)c->lr, net_ent_from(),
                     r32(r + 0x1BC) ? r32(r32(r + 0x1BC) + 0x28) : 99, r32(r + 0x1BC) ? r32(r32(r + 0x1BC) + 0x2C) : 99, r32(r + 0xAF4), r32(r + 0xAC4), 10);
         return false;
     }
@@ -919,11 +974,11 @@ static void results_press(void) {
     void input_script_set(const char* s, unsigned long long base);
     if (q && *q && s2 == LEVEL_STATES + 12u * 18u) {  /* (SNC_RACEOVER_PRESS: from the race's end, sub state 18, waiting for A) */
         input_script_set(q, vi_fields());
-        fprintf(stderr, "netmgr: test: race over (field %llu): press script started%c", (unsigned long long)vi_fields(), 10);
+        fprintf(stderr, "netmgr: test: race over (field %llu): press script started%c", (unsigned long long)vi_time60(), 10);
     }
     if (p && *p && s2 == LEVEL_STATES + 12u * 45u) {
         input_script_set(p, vi_fields());
-        fprintf(stderr, "netmgr: test: results on screen (field %llu): press script started%c", (unsigned long long)vi_fields(), 10);
+        fprintf(stderr, "netmgr: test: results on screen (field %llu): press script started%c", (unsigned long long)vi_time60(), 10);
     }
 }
 /* QUITTING A RACE (the race's own "Do you wish to quit this multiplayer game?" box, Start in an online race; the
@@ -991,14 +1046,14 @@ static void melee_log(void) {
         u32 r = racer_of_player(q); if (!r) continue;
         u32 v[4] = {r32(r + 0xAC4), r32(r + 0xAC8), r32(r + 0x3C4), r32(r + 0x3CC)}; float t = rfl(r + 0x3D0);
         if (memcmp(v, was[q - 1], sizeof v) || t < t0[q - 1])
-            fprintf(stderr, "melee: field %llu: player %d action %d play %d entry %08X anim %08X time %.3f%c", (unsigned long long)vi_fields(), q, (int)v[0], (int)v[1], v[2], v[3], t, 10);
+            fprintf(stderr, "melee: field %llu: player %d action %d play %d entry %08X anim %08X time %.3f%c", (unsigned long long)vi_time60(), q, (int)v[0], (int)v[1], v[2], v[3], t, 10);
         memcpy(was[q - 1], v, sizeof v); t0[q - 1] = t;
     }
 }
 /* the host's players' spin-outs as this PC shows them, for the late hurt lines (smooth.c smooth_late_sound) */
 static void spin_seen_tick(void) {
-    extern void smooth_spin_seen(u32, float); extern u32 vi_get_hz(void);
-    static u64 last; const u64 f = vi_fields(); const float dt = (float)(f - last) / (float)vi_get_hz();
+    extern void smooth_spin_seen(u32, float);
+    static double last; const double f = vi_time60f(); const float dt = (float)((f - last) / 60.0);
     last = f;
     if (mode() != 6 || !active() || !level()) return;
     u32 n = r32(0x802B05D0u + 0x70);                      /* every racer (the class's list, linked at +0x2C) */
@@ -1014,7 +1069,7 @@ void netmgr_level_log(void) {
         static u32 was[8][2]; u32 list = level() + 616;
         for (u32 k = 0; k < 8; k++) { u32 e = r32(list + 4 * k); if (e < 0x80000000u || e >= SNC_GRAM_END) continue;
             u32 it = r32(e + 0xAF4), us = r32(e + 0x190);
-            if (it != was[k][0] || us != was[k][1]) { fprintf(stderr, "heldlog: field %llu racer %u (%s) item %u uses %u%c", (unsigned long long)vi_fields(), r32(e + 0xA90), r32(e + 0xAA8) == 1 ? "human" : "ai", it, us, 10); was[k][0] = it; was[k][1] = us; } }
+            if (it != was[k][0] || us != was[k][1]) { fprintf(stderr, "heldlog: field %llu racer %u (%s) item %u uses %u%c", (unsigned long long)vi_time60(), r32(e + 0xA90), r32(e + 0xAA8) == 1 ? "human" : "ai", it, us, 10); was[k][0] = it; was[k][1] = us; } }
     }
     if (getenv("SNC_STARTLOG") && level()) {          /* (tests) this PC's kart every 10 fields until the race runs */
         u32 lv = level(), me = racer_of_player(my_number()); float kp[3];
@@ -1025,9 +1080,9 @@ void netmgr_level_log(void) {
         if (done_lv != lv && me && kart_pos(me, kp)) {
             if (p0[0] == 1e9f && n > 30) { p0[0] = kp[0]; p0[1] = kp[1]; p0[2] = kp[2]; }
             u32 st = r32(me + 0xAA0);
-            if (st != st0) { fprintf(stderr, "startlog: %s field %llu: racer status %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), st, 10); st0 = st; }
+            if (st != st0) { fprintf(stderr, "startlog: %s field %llu: racer status %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), st, 10); st0 = st; }
             if (!moved && p0[0] != 1e9f && fabsf(kp[0] - p0[0]) + fabsf(kp[2] - p0[2]) > 0.5f) {
-                moved = true; fprintf(stderr, "startlog: %s field %llu: kart moved (%.2f %.2f) status %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), kp[0] - p0[0], kp[2] - p0[2], st, 10); }
+                moved = true; fprintf(stderr, "startlog: %s field %llu: kart moved (%.2f %.2f) status %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), kp[0] - p0[0], kp[2] - p0[2], st, 10); }
             n++;
         }
         if (racing && done_lv != lv && n > 2000) done_lv = lv;
@@ -1134,7 +1189,7 @@ static void pickup_tick(void) {
                press threw an item it never had here - user's test of Z: "clients still throw double the amount") */
             u32 w[2] = {r32(b + 4), g_pk_had ? 0u : r32(b + 0xE0)};
             send(M_PICKUP, 0, w, 2);
-            if (w[1] >= 1 && w[1] <= 16) { g_my_item = w[1]; g_my_take_f = vi_fields(); }   /* (its own item now: item_tick) */
+            if (w[1] >= 1 && w[1] <= 16) { g_my_item = w[1]; g_my_take_f = vi_time60(); }   /* (its own item now: item_tick) */
             if (lg()) fprintf(stderr, "netmgr: client: took box %08X (id %08X) here (item %u) - the host is told%c", b, w[0], w[1], 10);
             g_pk_box = 0;
         } else if (++g_pk_ticks > 600) g_pk_box = 0;
@@ -1143,7 +1198,7 @@ static void pickup_tick(void) {
     float p[3];
     bool kp = kart_pos(me, p);
     if (lg() && getenv("SNC_BOXLOG")) {             /* (tests) the nearest box now and then */
-        static u64 last; u64 f = vi_fields();
+        static u64 last; u64 f = vi_time60();
         if (f - last >= 60) {
             last = f;
             u32 head = PICKUP_CLASS + 112, n = r32(head), best = 0; float bd = 1e9f; int cnt = 0;
@@ -1187,11 +1242,11 @@ static void pickup_tick(void) {
 static struct { int q; u32 id, item; u64 f; } g_pend[8];
 void netmgr_pickup_from(int q, u32 id, u32 item) {
     int k = 0; for (int i = 0; i < 8; i++) { if (!g_pend[i].f) { k = i; break; } if (g_pend[i].f < g_pend[k].f) k = i; }
-    g_pend[k].q = q; g_pend[k].id = id; g_pend[k].item = item; g_pend[k].f = vi_fields() | 1;
+    g_pend[k].q = q; g_pend[k].id = id; g_pend[k].item = item; g_pend[k].f = vi_time60() | 1;
 }
 static void pickup_pending_tick(void) {
     if (mode() != 5 || !active() || !level()) { memset(g_pend, 0, sizeof g_pend); return; }
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     for (int i = 0; i < 8; i++) {
         if (!g_pend[i].f) continue;
         int q = g_pend[i].q; u32 r = racer_of_player(q), box = box_by_id(g_pend[i].id), item = g_pend[i].item;
@@ -1292,9 +1347,9 @@ static float kart_speed(u32 racer) {                 /* (tests) its kart's speed
     return -1;
 }
 static u32 g_probe_r; static u64 g_probe_at; static float g_probe_v;
-void netmgr_probe(u32 r) { if (!g_probe_at) { g_probe_r = r; g_probe_at = vi_fields() + 30; g_probe_v = kart_speed(r); } }
+void netmgr_probe(u32 r) { if (!g_probe_at) { g_probe_r = r; g_probe_at = vi_time60() + 30; g_probe_v = kart_speed(r); } }
 static void probe_tick(void) {
-    if (!g_probe_at || vi_fields() < g_probe_at) return;
+    if (!g_probe_at || vi_time60() < g_probe_at) return;
     fprintf(stderr, "netmgr: host: player %d's speed %.1f at the pad, %.1f half a second later; boost flags %X count %u%c", (int)r32(g_probe_r + 0xA90) + 1, g_probe_v,
             kart_speed(g_probe_r), r32(g_probe_r + 0xAB8), r32(g_probe_r + 0x174), 10);
     g_probe_at = 0;
@@ -1303,8 +1358,8 @@ static void boost_tick(void) {
     static u32 inside[32]; static int ninside; static u32 for_lv;
     probe_tick();
     if (getenv("SNC_PADLIST") && level() && active()) {       /* (tests) each boost pad: id, centre, half sizes, once 10 s into the level */
-        static u64 t0; static u32 lvp; if (lvp != level()) { lvp = level(); t0 = vi_fields(); }
-        if (vi_fields() - t0 == 600) {
+        static u64 t0; static u32 lvp; if (lvp != level()) { lvp = level(); t0 = vi_time60(); }
+        if (vi_time60() - t0 == 600) {
             u32 hd = AREA_CLASS + 112, nn = r32(hd);
             for (int g = 0; nn != hd && nn >= 0x80000000u && nn < SNC_GRAM_END && g < 512; g++, nn = r32(nn)) {
                 u32 a = nn - 44, b = boost_of(a, 0); if (!b) continue;
@@ -1314,7 +1369,7 @@ static void boost_tick(void) {
         }
     }
     static u64 probe_at; static float probe_v;
-    if (probe_at && vi_fields() >= probe_at) {
+    if (probe_at && vi_time60() >= probe_at) {
         u32 me0 = racer_of_player(my_number());
         if (lg()) fprintf(stderr, "netmgr: client: speed %.1f at the pad, %.1f half a second later; boost flags %X count %u%c", probe_v, me0 ? kart_speed(me0) : -1,
                           me0 ? r32(me0 + 0xAB8) : 0, me0 ? r32(me0 + 0x174) : 0, 10);
@@ -1325,7 +1380,7 @@ static void boost_tick(void) {
     if (lv != for_lv) { for_lv = lv; ninside = 0; }
     u32 me = racer_of_player(my_number());
     {   static long jt = -2; if (jt == -2) { const char* e = getenv("SNC_JUMPTEST"); jt = e && *e ? atol(e) : -1; }   /* (tests) a jump pad's boost here at field n */
-        static u64 jf; u64 f = vi_fields();
+        static u64 jf; u64 f = vi_time60();
         if (jt > 0 && me && f == (u64)jt) {
             u32 hd = AREA_CLASS + 112, nn = r32(hd);
             for (int g = 0; nn != hd && nn >= 0x80000000u && nn < SNC_GRAM_END && g < 512; g++, nn = r32(nn)) {
@@ -1345,7 +1400,7 @@ static void boost_tick(void) {
     if (!me || !kart_pos(me, p)) return;
     u32 head = AREA_CLASS + 112, n = r32(head);
     if (lg() && getenv("SNC_BOXLOG")) {
-        static u64 last; u64 f = vi_fields();
+        static u64 last; u64 f = vi_time60();
         if (f - last >= 60) { last = f; float bd = 1e9f; u32 best = 0; int np = 0;
             for (int g = 0; n != head && n >= 0x80000000u && n < SNC_GRAM_END && g < 512; g++, n = r32(n)) {
                 u32 a = n - 44; if (!boost_of(a, 0)) continue; np++;
@@ -1364,7 +1419,7 @@ static void boost_tick(void) {
         if (!t) t = b;
         w32(a + 0x114, me);
         if (!net_mgr_local_call_here(fn, t, a, 0)) return;        /* (busy: next tick) */
-        if (now) { if (ninside < 32) inside[ninside++] = a; if (!probe_at) { probe_at = vi_fields() + 30; probe_v = kart_speed(me); } }
+        if (now) { if (ninside < 32) inside[ninside++] = a; if (!probe_at) { probe_at = vi_time60() + 30; probe_v = kart_speed(me); } }
         else inside[k] = inside[--ninside];
         if (lg()) fprintf(stderr, "netmgr: client: boost pad %08X (%s) here%c", a, now ? "in" : "out", 10);
         return;
@@ -1422,7 +1477,7 @@ static void ctl_watch(void) {
     static int on = -1; if (on < 0) on = getenv("SNC_CTLWATCH") != NULL;
     if (!on || mode() != 6 || !active()) return;
     static u64 last; static u8 prev[0x200]; static u32 pc;
-    u64 f = vi_fields(); if (f - last < 30) return; last = f;
+    u64 f = vi_time60(); if (f - last < 30) return; last = f;
     u32 me = racer_of_player(my_number()), ctl = me ? r32(me + 0xB28) : 0;
     if (ctl < 0x80000000u || ctl >= (SNC_GRAM_END - 0x200u)) return;
     const u8* cur = g_m.cpu->ram + (ctl - 0x80000000u);
@@ -1441,7 +1496,7 @@ static void item_watch(void) {                       /* SNC_ITEMLOG (tests): thi
     u32 me = racer_of_player(my_number());
     if (!me) return;
     u32 it = r32(me + 0xAF4), bar = r32(me + 0xAF0);
-    if (it != last) { fprintf(stderr, "itemlog: %s field %llu: item %u -> %u (bar %08X)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), last, it, bar, 10); last = it; }
+    if (it != last) { fprintf(stderr, "itemlog: %s field %llu: item %u -> %u (bar %08X)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), last, it, bar, 10); last = it; }
     (void)lastbar;
 }
 static void break_tick(void) {
@@ -1531,12 +1586,12 @@ static u32 spin_of_area(u32 a) {                      /* the spin patch an area 
 static u32 g_sp_ids[64], g_sp_lv; static int g_sp_n; static u64 g_sp_first;
 static void spin_scan(u32 lv) {                       /* the track's own patches (ids), this PC */
     if (lv != g_sp_lv) { g_sp_lv = lv; g_sp_n = 0; g_sp_first = 0; }
-    if (g_sp_first && vi_fields() - g_sp_first > 60) return;
+    if (g_sp_first && vi_time60() - g_sp_first > 60) return;
     u32 head = SPIN_CLASS + 112, n = r32(head);
     for (int g = 0; n != head && n >= 0x80000000u && n < SNC_GRAM_END && g < 256; g++, n = r32(n)) {
         u32 e = n - 44, id = r32(e + 4);
         if (spin_of_area(r32(e + 0xC4)) != e) continue;
-        if (!g_sp_first) g_sp_first = vi_fields() | 1;
+        if (!g_sp_first) g_sp_first = vi_time60() | 1;
         bool known = false;
         for (int i = 0; i < g_sp_n; i++) known |= g_sp_ids[i] == id;
         if (!known && g_sp_n < 64) g_sp_ids[g_sp_n++] = id;
@@ -1555,9 +1610,9 @@ u32 netmgr_spin_of(u32 id) {                          /* the spin patch with thi
 }
 static void spin_host_tick(u32 lv) {                  /* the host: the patches' on / off to the players */
     static u32 ids[64], ons[64]; static int nk; static u32 for_lv; static u64 last_all;
-    if (lv != for_lv) { for_lv = lv; nk = 0; last_all = vi_fields(); }
-    bool all = vi_fields() - last_all >= 120;
-    if (all) last_all = vi_fields();
+    if (lv != for_lv) { for_lv = lv; nk = 0; last_all = vi_time60(); }
+    bool all = vi_time60() - last_all >= 120;
+    if (all) last_all = vi_time60();
     u32 head = SPIN_CLASS + 112, n = r32(head);
     for (int g = 0; n != head && n >= 0x80000000u && n < SNC_GRAM_END && g < 256; g++, n = r32(n)) {
         u32 e = n - 44, id = r32(e + 4), on = r32(e + 8) >> 16 & 1;
@@ -1629,7 +1684,7 @@ bool netmgr_boostcall_hook(CPUState* c, u32 a) {
 typedef struct { u32 id; u8 ev; u64 f; } LocalEv;
 static LocalEv g_lev[32];
 bool netmgr_echo_skip(u32 id, u8 ev) {
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     for (int i = 0; i < 32; i++) {
         LocalEv* x = &g_lev[i];
         if (!x->f || x->id != id || x->ev != ev) continue;
@@ -1650,9 +1705,9 @@ bool netmgr_netevent_hook(CPUState* c) {
         if (me && (e == me || e == r32(me + 0xABC))) {
             if (c->gpr[4] != 0x28) {                     /* (not the item update's per-field "in use": the host's are dropped, net.c) */
                 int k = 0; for (int i = 1; i < 32; i++) if (g_lev[i].f < g_lev[k].f) k = i;
-                g_lev[k].id = r32(e + 4); g_lev[k].ev = (u8)c->gpr[4]; g_lev[k].f = vi_fields() | 1;
+                g_lev[k].id = r32(e + 4); g_lev[k].ev = (u8)c->gpr[4]; g_lev[k].f = vi_time60() | 1;
             }
-            static u32 n; if (c->gpr[4] != 0x28 && ((lg() && ++n <= 40) || getenv("SNC_ITEMLOG"))) fprintf(stderr, "netmgr: client: field %llu: own %s event %X from a local use run here%c", (unsigned long long)vi_fields(), e == me ? "racer" : "car", (u32)c->gpr[4], 10);
+            static u32 n; if (c->gpr[4] != 0x28 && ((lg() && ++n <= 40) || getenv("SNC_ITEMLOG"))) fprintf(stderr, "netmgr: client: field %llu: own %s event %X from a local use run here%c", (unsigned long long)vi_time60(), e == me ? "racer" : "car", (u32)c->gpr[4], 10);
             c->pc = 0x8015DBCCu;
             return true;
         }
@@ -1662,7 +1717,7 @@ bool netmgr_netevent_hook(CPUState* c) {
         u32 me = racer_of_player(my_number()), e = (u32)c->gpr[3];
         static u32 n;
         if (me && (e == me || e == r32(me + 0xABC)) && ++n <= 400)
-            fprintf(stderr, "netmgr: client: field %llu: the host's event %X to own %s (speed %.1f)%c", (unsigned long long)vi_fields(), (u32)c->gpr[4],
+            fprintf(stderr, "netmgr: client: field %llu: the host's event %X to own %s (speed %.1f)%c", (unsigned long long)vi_time60(), (u32)c->gpr[4],
                     e == me ? "racer" : "car", kart_speed(me), 10);
     }
     if (mode() != 6 || !active() || c->gpr[4] != 31) return false;
@@ -1690,7 +1745,7 @@ static void enemy_poke(void) {                       /* SNC_ENEMYPOKE=hexoff (te
     float v = 100.0f; u32 u; memcpy(&u, &v, 4);
     u32 tgt = off >= 0x1000 ? pb : b; u32 o2 = (u32)off & 0xFFF;      /* (+0x1000: the physics body, dyn +0x114) */
     if (tgt >= 0x80000000u && tgt < (SNC_GRAM_END - 0x1000u)) { w32(tgt + o2, u); w32(tgt + o2 + 4, u); w32(tgt + o2 + 8, u); }
-    static u64 last; u64 f = vi_fields();
+    static u64 last; u64 f = vi_time60();
     if (f - last >= 60) { last = f; u32 bones = r32(b + 0x44);
         bool okb = bones >= 0x80000000u && bones < (SNC_GRAM_END - 0x1000u);
         fprintf(stderr, "enemypoke: +%lX set; centre (%.1f %.1f %.1f) m118 (%.1f %.1f %.1f) m158 (%.1f %.1f %.1f) root bone (%.1f %.1f %.1f)%c", off, rfl(b), rfl(b + 4), rfl(b + 8),
@@ -1701,7 +1756,7 @@ static void enemy_watch(void) {
     enemy_poke();
     static int on = -1; if (on < 0) on = getenv("SNC_ENEMYWATCH") != NULL;
     if (!on || !active() || !level()) return;
-    static u64 last; u64 f = vi_fields(); if (f - last < 30) return; last = f;
+    static u64 last; u64 f = vi_time60(); if (f - last < 30) return; last = f;
     static u32 addr[8]; static u8 prev[8][0x600]; static int n0;
     static const u32 cls[2] = {0x802AFC70u, 0x802ACF20u};
     int k = 0;
@@ -1778,7 +1833,7 @@ static u32 enemy_body(int t, u32 e) {
 static u32 patrol_body(u32 p) { return enemy_body(0, p); }
 static void enemy_send_tick(void) {
     {   static int on = -1; if (on < 0) on = getenv("SNC_ENEMYPOS") != NULL;    /* (tests) the patrollers' places now and then */
-        static u64 lastp; u64 f = vi_fields();
+        static u64 lastp; u64 f = vi_time60();
         if (on && active() && level() && f - lastp >= 120) { lastp = f;
             char buf[400]; int k = 0;
             for (int t = 0; t < NENEMY; t++) {
@@ -1794,10 +1849,10 @@ static void enemy_send_tick(void) {
     if (getenv("SNC_ENEMYTRACE") && active() && level()) {   /* (tests) every patroller's place each field */
         u32 head = PATROL_CLASS + 112, n = r32(head);
         for (int g = 0; n != head && okp(n) && g < 32; g++, n = r32(n)) { u32 b = enemy_body(0, n - 44);
-            if (b) fprintf(stderr, "enemytrace: %s field %llu P %08X (%.2f %.2f %.2f)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), r32(n - 44 + 4), rfl(b + 0x90), rfl(b + 0x94), rfl(b + 0x98), 10); }
+            if (b) fprintf(stderr, "enemytrace: %s field %llu P %08X (%.2f %.2f %.2f)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), r32(n - 44 + 4), rfl(b + 0x90), rfl(b + 0x94), rfl(b + 0x98), 10); }
     }
     if (mode() != 5 || !active() || !level()) return;
-    static u64 last; u64 f = vi_fields();
+    static u64 last; u64 f = vi_time60();
     if (f - last < (u64)(60 / net_rate())) return;     /* (the host's tick rate: 20 / 30 / 60 a second) */
     last = f;
     for (int t = 0; t < NENEMY; t++) {
@@ -1829,7 +1884,7 @@ static ESm g_es[64];
 static double g_es_off = -1;                         /* this PC's field minus the host's, the smallest seen (slowly let up) */
 #define ES_DELAY 4.0                                 /* fields behind the newest place: a jitter buffer */
 static void enemy_sample(int t, u32 e, u32 body, const u32* m, u32 hf) {   /* m: the body matrix +0x60..+0x9C (16 words) */
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     double off = (double)now - (double)hf;
     if (g_es_off < 0 || off < g_es_off) g_es_off = off;
     int k = -1, fr = -1;
@@ -1849,8 +1904,8 @@ static void enemy_sample(int t, u32 e, u32 body, const u32* m, u32 hf) {   /* m:
 }
 static void enemy_smooth_tick(void) {
     if (mode() != 6 || !active() || !level()) { memset(g_es, 0, sizeof g_es); g_es_off = -1; return; }
-    u64 now = vi_fields();
-    if (g_es_off >= 0) g_es_off += 0.002;            /* (let the smallest delay up slowly: a late spell is not kept) */
+    const double now = vi_time60f(); static double was; const double dt = now > was && now - was < 60.0 ? now - was : 1.0; was = now;
+    if (g_es_off >= 0) g_es_off += 0.002 * dt;            /* (let the smallest delay up slowly: a late spell is not kept) */
     double rt = (double)now - g_es_off - ES_DELAY;   /* (the host's field to show) */
     for (int i = 0; i < 64; i++) {
         ESm* x = &g_es[i];
@@ -1888,7 +1943,7 @@ void netmgr_enemy_from(const u8* b, int n) {
         if (body) enemy_sample(t, e, body, w + 1, hf);    /* (its place: smoothed in enemy_smooth_tick) */
         k += 16;
         for (int i = 0; i < ENEMIES[t].n; i++) w32(e + ENEMIES[t].off[i], w[k++]);
-        if (getenv("SNC_ENEMYTRACE") && body) fprintf(stderr, "enemytrace: field %llu U %d:%08X (%.2f %.2f %.2f)%c", (unsigned long long)vi_fields(), t, w[0], rfl(body + 0x90), rfl(body + 0x94), rfl(body + 0x98), 10);
+        if (getenv("SNC_ENEMYTRACE") && body) fprintf(stderr, "enemytrace: field %llu U %d:%08X (%.2f %.2f %.2f)%c", (unsigned long long)vi_time60(), t, w[0], rfl(body + 0x90), rfl(body + 0x94), rfl(body + 0x98), 10);
         static u32 cnt; if (lg() && (++cnt <= 3 || cnt % 5000 == 0)) fprintf(stderr, "netmgr: client: enemy %d:%08X put where the host has it (%u)%c", t, w[0], cnt, 10);
         return;
     }
@@ -1898,22 +1953,22 @@ void netmgr_enemy_from(const u8* b, int n) {
 bool netmgr_sendevent_hook(CPUState* c) {
     static int on = -1; if (on < 0) on = getenv("SNC_ITEMLOG") != NULL;
     {   static int tr = -1; if (tr < 0) tr = getenv("SNC_INPUTTRACE") != NULL;   /* (tests) every input delivered */
-        if (tr) { u32 e = (u32)c->gpr[3]; fprintf(stderr, "inputtrace: field %llu entity %08X class %08X input %u (from %08X)%c", (unsigned long long)vi_fields(), e,
+        if (tr) { u32 e = (u32)c->gpr[3]; fprintf(stderr, "inputtrace: field %llu entity %08X class %08X input %u (from %08X)%c", (unsigned long long)vi_time60(), e,
                                   e >= 0x80000000u && e < SNC_GRAM_END ? r32(e) : 0, (u32)c->gpr[4], (u32)c->lr, 10); } }
     if (!active()) return false;
     u32 me = racer_of_player(my_number()), e = (u32)c->gpr[3];
     if (!me) return false;
     const char* who = e == me ? "racer" : e == r32(me + 0xABC) ? "car" : e == r32(me + 0xB28) ? "controller" : NULL;
     if (on && who && c->gpr[4] != 8) fprintf(stderr, "itemlog: %s field %llu: %s event %u (len %u) from %08X%c", mode() == 5 ? "host" : "client",
-                                       (unsigned long long)vi_fields(), who, (u32)c->gpr[4], (u32)c->gpr[6], (u32)c->lr, 10);
-    if (on && mode() == 6 && e == r32(me + 0xB28) && c->gpr[4] == 2) { u32 it = r32(me + 0xAF4); if (it >= 1 && it <= 16) { g_spd_r = me; g_spd_f = vi_fields(); } }   /* (tests: speeds after using an item) */
+                                       (unsigned long long)vi_time60(), who, (u32)c->gpr[4], (u32)c->gpr[6], (u32)c->lr, 10);
+    if (on && mode() == 6 && e == r32(me + 0xB28) && c->gpr[4] == 2) { u32 it = r32(me + 0xAF4); if (it >= 1 && it <= 16) { g_spd_r = me; g_spd_f = vi_time60(); } }   /* (tests: speeds after using an item) */
     /* THE FIRE IS THE PLAYER'S OWN (user 2026-11-28: "Rework the system on how item slots work"): its press /
        release runs here (the local handler, no server context), not the game's own event to the host. Only what the
        game then takes here is told to the host (M_FIRE, netmgr_own_fire / netmgr_own_used below): with a press sent
        at once, one that was refused on one PC only (a racer spinning, busy in another animation) threw twice */
     if (mode() == 6 && e == r32(me + 0xB28) && (c->gpr[4] == 2 || c->gpr[4] == 4) && c->gpr[6] == 0) {
         bool ok = net_mgr_local_call_here(0x8015DD2Cu, e, (u32)c->gpr[4], 0);
-        if (on || !ok) fprintf(stderr, "itemlog: client field %llu: own fire %s with item %u%s%c", (unsigned long long)vi_fields(),
+        if (on || !ok) fprintf(stderr, "itemlog: client field %llu: own fire %s with item %u%s%c", (unsigned long long)vi_time60(),
                         c->gpr[4] == 2 ? "press" : "release", r32(me + 0xAF4), ok ? "" : ": the calls are full, not run", 10);
         return ret(c, 0);                                           /* (the game's own send of it: not) */
     }
@@ -1922,7 +1977,7 @@ bool netmgr_sendevent_hook(CPUState* c) {
        voice); the event still goes to the host, whose copy does the hits */
     if (mode() == 6 && e == r32(me + 0xB28) && c->gpr[4] == 7 && c->gpr[6] == 0) {
         net_mgr_local_call_here(0x8015DD2Cu, e, 7, 0);
-        if (on) fprintf(stderr, "itemlog: client field %llu: own attack run here too%c", (unsigned long long)vi_fields(), 10);
+        if (on) fprintf(stderr, "itemlog: client field %llu: own attack run here too%c", (unsigned long long)vi_time60(), 10);
     }
     return false;
 }
@@ -1958,7 +2013,7 @@ static u32 g_ls_cls, g_ls_flags;
 static u64 g_lvl_f; static u32 g_lvl_v;          /* when this level began (spawns before ~4 s: the level's own, ids as the host's) */
 static void ic_add(ItemCopy* t, u32 e, u32 cls) {
     int k = 0; for (int i = 1; i < NIC; i++) if (t[i].f < t[k].f) k = i;   /* (the oldest slot) */
-    t[k].e = e; t[k].cls = cls; t[k].id = r32(e + 4); t[k].f = vi_fields() | 1; t[k].par = g_sp_par;
+    t[k].e = e; t[k].cls = cls; t[k].id = r32(e + 4); t[k].f = vi_time60() | 1; t[k].par = g_sp_par;
 }
 static bool kart_pos(u32 racer, float* p);
 double net_mgr_rtt(int q);
@@ -1974,7 +2029,7 @@ bool netmgr_spawn_hook(CPUState* c, u32 a) {
         u32 cls = (u32)c->gpr[3];
         g_sp_par = (u32)c->gpr[4];
         if (g_ls_cls) { w32(g_ls_cls + 0x50, g_ls_flags); g_ls_cls = 0; }
-        if (!level() || !g_lvl_f || vi_fields() - g_lvl_f < 240 || !racer_of_player(my_number())) return false;   /* (not while the level loads: its ids match the host's) */
+        if (!level() || !g_lvl_f || vi_time60() - g_lvl_f < 240 || !racer_of_player(my_number())) return false;   /* (not while the level loads: its ids match the host's) */
         if (cls < 0x802AA360u || cls >= 0x802C0000u || (r32(cls + 0x50) & 4)) return false;
         u32 par = (u32)c->gpr[4];
         if (par >= 0x80000000u && par < SNC_GRAM_END && (r32(par + 4) >> 29)) return false;   /* (a local parent: local anyway) */
@@ -1995,7 +2050,7 @@ bool netmgr_spawn_hook(CPUState* c, u32 a) {
         g_ls_cls = 0;
     } else if (item_class(r32(e)) && net_ent_from() == 0 && level()) {
         if (!throw_class(r32(e))) ic_add(g_hst, e, r32(e));
-        if (lg()) fprintf(stderr, "netmgr: client: field %llu: the host's item object %08X (class %08X, id %08X, parent %08X) came%c", (unsigned long long)vi_fields(), e, r32(e), r32(e + 4), g_sp_par, 10);
+        if (lg()) fprintf(stderr, "netmgr: client: field %llu: the host's item object %08X (class %08X, id %08X, parent %08X) came%c", (unsigned long long)vi_time60(), e, r32(e), r32(e + 4), g_sp_par, 10);
     }
     return false;
 }
@@ -2064,7 +2119,7 @@ static void state_log(void) {
         u32 r = racer_of_player(q); if (!r) continue;
         u32 v[3] = {r32(r + 0xAB8), r32(r + 0xB00), r32(r + 0xAFC)};
         if (memcmp(v, last[q], sizeof v)) { memcpy(last[q], v, sizeof v);
-            fprintf(stderr, "statelog: %s field %llu player %d: AB8 %08X B00 %08X AFC %08X item %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), q + 1, v[0], v[1], v[2], r32(r + 0xAF4), 10); }
+            fprintf(stderr, "statelog: %s field %llu player %d: AB8 %08X B00 %08X AFC %08X item %u%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), q + 1, v[0], v[1], v[2], r32(r + 0xAF4), 10); }
     }
 }
 static void slot_log(void) {
@@ -2080,7 +2135,7 @@ static void slot_log(void) {
         if (memcmp(v, last[q], sizeof v)) {
             memcpy(last[q], v, sizeof v);
             fprintf(stderr, "slotlog: %s field %llu player %d: AF4 %u bar %.2f uses %d AC4 %u | s0 %u %u %u %u %.2f %.2f | s1 %u %u %u %u %.2f %.2f%c", mode() == 5 ? "host" : "client",
-                    (unsigned long long)vi_fields(), q + 1, v[0], (double)*(float*)&v[1], (int)v[2], v[3], v[4], v[5], v[6], v[7], (double)*(float*)&v[8], (double)*(float*)&v[9],
+                    (unsigned long long)vi_time60(), q + 1, v[0], (double)*(float*)&v[1], (int)v[2], v[3], v[4], v[5], v[6], v[7], (double)*(float*)&v[8], (double)*(float*)&v[9],
                     v[10], v[11], v[12], v[13], (double)*(float*)&v[14], (double)*(float*)&v[15], 10);
         }
     }
@@ -2210,18 +2265,18 @@ static void own_item_countdown(u32 me) {
 static void item_tick(void) {
     start_lock_tick();
     slot_log();
-    if (getenv("SNC_SHIELDLOG") && active() && level() && vi_fields() % 30 == 0) {   /* (tests) the shield objects here */
+    if (getenv("SNC_SHIELDLOG") && active() && level() && vi_time60() % 30 == 0) {   /* (tests) the shield objects here */
         u32 head = 0x802B08F0u + 112, nn = r32(head); int k = 0;
         for (int g = 0; nn != head && nn >= 0x80000000u && nn < SNC_GRAM_END && g < 64; g++, nn = r32(nn)) {
             u32 e = nn - 44; k++;
             u32 dy = r32(e + 0x50), pb = dy >= 0x80000000u && dy < SNC_GRAM_END ? r32(dy + 0x114) : 0; float kp[3] = {0, 0, 0}; u32 me = racer_of_player(my_number()); if (me) kart_pos(me, kp);
-            fprintf(stderr, "shieldlog: %s field %llu: shield %08X id %08X activated %u dyn %08X body %08X at (%.1f %.1f %.1f) kart (%.1f %.1f %.1f)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields(), e, r32(e + 4), r32(e + 0xD8),
+            fprintf(stderr, "shieldlog: %s field %llu: shield %08X id %08X activated %u dyn %08X body %08X at (%.1f %.1f %.1f) kart (%.1f %.1f %.1f)%c", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60(), e, r32(e + 4), r32(e + 0xD8),
                     dy, pb, pb >= 0x80000000u && pb < (SNC_GRAM_END - 0x1000u) ? rfl(pb + 0x90) : 0, pb >= 0x80000000u && pb < (SNC_GRAM_END - 0x1000u) ? rfl(pb + 0x94) : 0, pb >= 0x80000000u && pb < (SNC_GRAM_END - 0x1000u) ? rfl(pb + 0x98) : 0, kp[0], kp[1], kp[2], 10);
         }
     }
     {   static long gf = -2; static u32 gi; static int gp;   /* (tests) SNC_HOSTGIVE=field:item:player - the host gives that player the item every 5 s */
         if (gf == -2) { const char* e = getenv("SNC_HOSTGIVE"); gf = -1; if (e && *e) { char* q; gf = strtol(e, &q, 10); gi = (u32)strtoul(q + 1, &q, 10); gp = atoi(q + 1); } }
-        u64 f = vi_fields();
+        u64 f = vi_time60();
         if (gf > 0 && mode() == 5 && active() && level() && f >= (u64)gf && (f - (u64)gf) % 300 == 0) {
             u32 r = racer_of_player(gp - 1);
             if (r && !(r32(r + 0xAF4) >= 1 && r32(r + 0xAF4) <= 16)) {      /* (a box taken for it, the item forced: as a player's M_PICKUP) */
@@ -2247,13 +2302,13 @@ static void item_tick(void) {
         if (fl >= 0 && !level() && v != (u32)fl) w32(0x803B2C94u, (u32)fl);
     }
     if (g_spd_r && active()) {                       /* (tests) this PC's kart speed every 6 fields for 2 s after a fire press */
-        u64 d = vi_fields() - g_spd_f;
+        u64 d = vi_time60() - g_spd_f;
         if (d % 6 == 0) fprintf(stderr, "itemlog: %s speed +%llu: %.1f flags %X effect %X%c", mode() == 5 ? "host" : "client", (unsigned long long)d, kart_speed(g_spd_r), r32(g_spd_r + 0xAB8), r32(g_spd_r + 0xAFC), 10);
         if (d >= 120) g_spd_r = 0;
     }
     if (g_ls_cls) { w32(g_ls_cls + 0x50, g_ls_flags); g_ls_cls = 0; }   /* (a spawn that failed) */
     if (mode() != 6 || !active() || !level()) { memset(g_loc, 0, sizeof g_loc); memset(g_hst, 0, sizeof g_hst); g_lvl_f = 0; g_lvl_v = 0; return; }
-    if (!g_lvl_f || g_lvl_v != (u32)level()) { g_lvl_f = vi_fields(); g_lvl_v = (u32)level(); }
+    if (!g_lvl_f || g_lvl_v != (u32)level()) { g_lvl_f = vi_time60(); g_lvl_v = (u32)level(); }
     /* the player's item slot for its local fire: the fire (0x80053008) reads the racer's server slot (pointer +0x1BC ->
        slot 1 at +0x28: type, in use +4, +8, timed +0xC, time +0x10, time left +0x14; uses left: racer +0x190), which
        only the game's give (0x80054D8C) fills, in a block a player's PC does not have (null): it gets one of its own
@@ -2272,8 +2327,8 @@ static void item_tick(void) {
             if (gn < 0) { const char* e = getenv("SNC_GIVEITEM"); gn = 0; while (e && *e >= '0' && *e <= '9' && gn < 16) { char* q; gv[gn++] = (u8)strtoul(e, &q, 10); e = q; if (*e == ',') e++; else break; } if (e && *e == ':') gu = atoi(e + 1); }
             static int ge = -1; static u64 gf;       /* (SNC_GIVEEVERY=<fields>: at most that often) */
             if (ge < 0) { const char* e = getenv("SNC_GIVEEVERY"); ge = e && *e ? atoi(e) : 0; }
-            if (gn && !(r32(me + 0xAF4) >= 1 && r32(me + 0xAF4) <= 16) && vi_fields() - gf >= (u64)ge) {
-                gf = vi_fields();
+            if (gn && !(r32(me + 0xAF4) >= 1 && r32(me + 0xAF4) <= 16) && vi_time60() - gf >= (u64)ge) {
+                gf = vi_time60();
                 u32 it = gv[gk++ % gn], sl = ITEM_BLOCK + 0x28; float tm = item_time(it); u32 tb; memcpy(&tb, &tm, 4);
                 w32(sl, it); w32(sl + 4, 0); w32(sl + 8, 0); w32(sl + 0xC, 0); w32(sl + 0x10, tb); w32(sl + 0x14, tb);
                 w32(me + 0xAF4, it); w32(me + 0x190, (u32)gu);
@@ -2289,7 +2344,7 @@ static void item_tick(void) {
             seen = it;
         }
     }
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     for (int i = 0; i < NIC; i++) {
         if (g_loc[i].f && now - g_loc[i].f > 300) g_loc[i].f = 0;      /* (5 s: no host copy came) */
         if (g_hst[i].f && now - g_hst[i].f > 300) g_hst[i].f = 0;
@@ -2351,12 +2406,12 @@ static u32 throw_ci(u32 fn) { return fn == 0x80052B20u ? 0 : fn == 0x80052C50u ?
 static int throw_fields(void) { static int v = -1; if (v < 0) { const char* e = getenv("SNC_THROW_FIELDS"); v = e && *e ? atoi(e) : THROW_FIELDS; } return v; }
 double net_mgr_rtt(int q);
 static bool tlog(void) { static int on = -1; if (on < 0) on = getenv("SNC_ITEMLOG") != NULL || getenv("SNC_THROWLOG") != NULL; return on || lg(); }
-#define TLOG(...) do { if (tlog()) { fprintf(stderr, "throw: %s field %llu: ", mode() == 5 ? "host" : "client", (unsigned long long)vi_fields()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+#define TLOG(...) do { if (tlog()) { fprintf(stderr, "throw: %s field %llu: ", mode() == 5 ? "host" : "client", (unsigned long long)vi_time60()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
 static NThrow* throw_new(int q, u32 r, u32 fn, u32 it, u32 n, u64 due) {
     int k = 0;
     for (int i = 0; i < NTH; i++) { if (g_nt[i].st == TH_NONE) { k = i; break; } if (g_nt[i].f < g_nt[k].f) k = i; }
     memset(&g_nt[k], 0, sizeof g_nt[k]);
-    g_nt[k].st = TH_WAIT; g_nt[k].q = q; g_nt[k].r = r; g_nt[k].fn = fn; g_nt[k].it = it; g_nt[k].n = n; g_nt[k].f = vi_fields(); g_nt[k].due = due;
+    g_nt[k].st = TH_WAIT; g_nt[k].q = q; g_nt[k].r = r; g_nt[k].fn = fn; g_nt[k].it = it; g_nt[k].n = n; g_nt[k].f = vi_time60(); g_nt[k].due = due;
     return &g_nt[k];
 }
 /* (a player) the fire press / release as the game runs it here: the item as it is at the press */
@@ -2379,7 +2434,7 @@ void netmgr_own_used(u32 r) {
         u32 ty = r32(r + 0xA94), ci = throw_ci(g_pr.fn);
         w[2] = ++g_nt_n;
         w[3] = g_pr.direct ? 1u : ty < 64 && g_tlearn[ty][ci] ? g_tlearn[ty][ci] : (u32)throw_fields();
-        throw_new(my_number(), r, g_pr.fn, g_pr.it, w[2], vi_fields() + w[3]);
+        throw_new(my_number(), r, g_pr.fn, g_pr.it, w[2], vi_time60() + w[3]);
     }
     send(M_FIRE, 0, w, 4);
     TLOG("own item %u used: throw %u, its object in %u fields", g_pr.it, w[2], w[3]);
@@ -2387,7 +2442,7 @@ void netmgr_own_used(u32 r) {
 /* (the host) a player's throw n: its object here when that player's own was made */
 static void throw_host_new(int q, u32 r, u32 it, u32 n, u32 dly) {
     u32 fn = item_throw_fn(it);
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     if (!fn) { u32 w[4] = {(u32)q, n, 0, 0}; send(M_THROW, 0, w, 4); return; }
     int d = (int)(net_mgr_rtt(q) / 2.0 / 16.683 + 1.5), w = (int)(dly > 120 ? 120 : dly) - d;       /* (its press: one way + a send late) */
     if (w < 1) w = 1;
@@ -2422,7 +2477,7 @@ static bool throw_made(u32 e) {
         u32 w[4] = {(u32)t->q, t->n, t->id, ty < 64 && g_tlearn[ty][ci] ? (u32)g_tlearn[ty][ci] | ty << 8 | ci << 16 : 0};
         send(M_THROW, 0, w, 4);
         t->st = TH_NONE;
-        g_to_e = e; g_to_id = t->id; g_to_f = vi_fields();
+        g_to_e = e; g_to_id = t->id; g_to_f = vi_time60();
     }
     return true;
 }
@@ -2446,9 +2501,9 @@ static void throw_take_over(const NThrow* t) {
          rfl(hb + 0x90), rfl(hb + 0x94), rfl(hb + 0x98), rfl(hb + 0x210), rfl(hb + 0x214), rfl(hb + 0x218), d);
     if (d < 200.0f) {
         for (u32 k = 0; k < 3; k++) { w32(hb + 0x90 + 4 * k, r32(lb + 0x90 + 4 * k)); w32(hb + 0x210 + 4 * k, r32(lb + 0x210 + 4 * k)); }
-        g_to_e = h; g_to_id = t->hid; g_to_f = vi_fields();
+        g_to_e = h; g_to_id = t->hid; g_to_f = vi_time60();
         int k2 = 0; for (int i = 0; i < 8; i++) { if (!g_tkeep[i].f) { k2 = i; break; } if (g_tkeep[i].f < g_tkeep[k2].f) k2 = i; }
-        g_tkeep[k2].e = h; g_tkeep[k2].id = t->hid; g_tkeep[k2].f = vi_fields();
+        g_tkeep[k2].e = h; g_tkeep[k2].id = t->hid; g_tkeep[k2].f = vi_time60();
         for (u32 k = 0; k < 3; k++) { g_tkeep[k2].p[k] = rfl(lb + 0x90 + 4 * k); g_tkeep[k2].v[k] = rfl(lb + 0x210 + 4 * k); }
     }
 }
@@ -2456,7 +2511,7 @@ static void throw_take_over(const NThrow* t) {
 static void throw_keep_tick(void) {
     for (int i = 0; i < 8; i++) {
         if (!g_tkeep[i].f) continue;
-        const u64 n = vi_fields() - g_tkeep[i].f;
+        const u64 n = vi_time60() - g_tkeep[i].f;
         u32 b = r32(g_tkeep[i].e + 4) == g_tkeep[i].id ? item_body(g_tkeep[i].e) : 0;
         if (!b || n > 4) { g_tkeep[i].f = 0; continue; }
         if (!n) continue;
@@ -2469,9 +2524,9 @@ static void throw_keep_tick(void) {
 }
 static void throw_follow_log(void) {                 /* (tests, SNC_THROWLOG=2) a taken over object's way after it; the host: every numbered one's */
     static int on = -1; if (on < 0) { const char* e = getenv("SNC_THROWLOG"); on = e && atoi(e) > 1; }
-    if (!on || !g_to_e || vi_fields() - g_to_f > 40) return;
+    if (!on || !g_to_e || vi_time60() - g_to_f > 40) return;
     if (r32(g_to_e + 4) != g_to_id) { TLOG("follow %08X gone", g_to_id); g_to_e = 0; return; }
-    u32 b = item_body(g_to_e); if (b) TLOG("follow %08X +%llu at %.1f %.1f %.1f speed %.1f %.1f %.1f", g_to_id, (unsigned long long)(vi_fields() - g_to_f), rfl(b + 0x90), rfl(b + 0x94), rfl(b + 0x98), rfl(b + 0x210), rfl(b + 0x214), rfl(b + 0x218));
+    u32 b = item_body(g_to_e); if (b) TLOG("follow %08X +%llu at %.1f %.1f %.1f speed %.1f %.1f %.1f", g_to_id, (unsigned long long)(vi_time60() - g_to_f), rfl(b + 0x90), rfl(b + 0x94), rfl(b + 0x98), rfl(b + 0x210), rfl(b + 0x214), rfl(b + 0x218));
 }
 /* how many objects of a throw's kind are out here. The game has room for 20 of each (melee 6); a player's local copies
    must leave some for the host's: an object it cannot make takes no id, and every later id would be off by one */
@@ -2486,7 +2541,7 @@ static void throw_tick(void) {
     act_tick();
     if (!active() || !level() || (mode() != 5 && mode() != 6)) { memset(g_nt, 0, sizeof g_nt); memset(g_eat, 0, sizeof g_eat); g_nt_run = -1; g_pr.on = false; return; }
     if (net_ent_from() >= 0) return;                  /* (a call is still running) */
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     bool host = mode() == 5;
     g_nt_run = -1; g_pr.on = false;
     throw_keep_tick();
@@ -2534,7 +2589,7 @@ static struct { bool on, tail, ans; u32 me, code, h4, h8, sda; int idx, owed; u6
 static struct { bool on; u32 code, p4, p8, stop; } g_act_try;
 static u64 g_act_chk;                                  /* (released at that field: act_tick sees that the host's plays) */
 static bool alog(void) { static int on = -1; if (on < 0) on = getenv("SNC_MELEELOG") != NULL; return on; }
-#define ALOG(...) do { if (alog()) { fprintf(stderr, "melee: field %llu: ", (unsigned long long)vi_fields()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
+#define ALOG(...) do { if (alog()) { fprintf(stderr, "melee: field %llu: ", (unsigned long long)vi_time60()); fprintf(stderr, __VA_ARGS__); fputc(10, stderr); } } while (0)
 static bool act_p(u32 a) { return a >= 0x80000000u && a < SNC_GRAM_END - 0x100u; }
 static u32 act_entry(int i) {                         /* the action's entry (EntityStaticCharacterInteraction) */
     u32 t = i >= 0 && i < 512 && g_act.sda ? r32(g_act.sda - 0x7F94u) : 0;
@@ -2546,7 +2601,7 @@ static int act_pri(int i) { u32 e = act_entry(i); return e ? (int)r32(e + 0x64) 
 static void act_release(u32 me, const char* why) {
     u32 e = r32(me + 0x3C4), want = act_entry((int)g_act.h8);
     ALOG("own action %u: %s - the host's %d / %d now", g_act.code, why, (int)g_act.h4, (int)g_act.h8);
-    g_act.on = g_act.tail = false; g_act.owed = 0; g_act_chk = vi_fields() | 1;
+    g_act.on = g_act.tail = false; g_act.owed = 0; g_act_chk = vi_time60() | 1;
     w32(me + 0xAC4, g_act.h4); w32(me + 0xAC8, g_act.h8);
     if (e && e != want) net_mgr_local_call_here(0x8004B9D4u, me, 0, 0);
     if (want && e != want) net_mgr_local_call_here(0x8004B64Cu, me, g_act.h8, 0);
@@ -2563,7 +2618,7 @@ static void act_restore(u32 me) {
     if (n8 >= 0 && n4 == g_act.code) {                /* its copy of the action */
         if (g_act.owed > 0) g_act.owed--;
         g_act.ans = g_act.owed == 0;
-        ALOG("own action %u: the host's copy came %llu fields after the press", n4, (unsigned long long)(vi_fields() - g_act.f));
+        ALOG("own action %u: the host's copy came %llu fields after the press", n4, (unsigned long long)(vi_time60() - g_act.f));
     } else if (n8 >= 0) {
         if (g_act.tail || g_act.owed == 0 || act_pri(n8) > act_pri(g_act.idx)) act_release(me, "another one came");
     } else if (g_act.owed == 0) act_release(me, g_act.on ? "ended by the host" : "done");
@@ -2588,14 +2643,14 @@ static bool act_anim_done(u32 me) {
 static void act_tick(void) {
     {   /* (tests, the host) SNC_ACTAT=field:code,...: player 2's racer starts that action then (a hit in a swing) */
         static const char* at; static int in; if (!in) { in = 1; at = getenv("SNC_ACTAT"); }
-        if (at && *at && mode() == 5 && vi_fields() >= strtoull(at, NULL, 10)) {
+        if (at && *at && mode() == 5 && vi_time60() >= strtoull(at, NULL, 10)) {
             const char* p = strchr(at, ':'); u32 r = racer_of_player(1), code = p ? (u32)atoi(p + 1) : 0;
             if (r && code) { bool k = net_mgr_local_call(0x8004B2F0u, r, code, 0); ALOG("test: action %u for player 1 (%d)", code, k); }
             at = strchr(at, ','); if (at) at++; } }
     u32 me = active() && level() && mode() == 6 ? racer_of_player(my_number()) : 0;
     if (!me || (g_act.me && g_act.me != me)) { u32 s = g_act.sda; memset(&g_act, 0, sizeof g_act); g_act.sda = s; g_act_try.on = false; if (!me) return; }
     if (net_ent_from() >= 0) return;                  /* (a call is still running) */
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     if (g_act_try.on) {
         g_act_try.on = false;
         u32 code = r32(me + 0xAC4); int idx = (int)r32(me + 0xAC8);
@@ -2636,7 +2691,7 @@ static bool throw_hook(CPUState* c, u32 a) {
     if (!active() || !level() || (mode() != 5 && mode() != 6)) return false;
     u32 r = (u32)c->gpr[3];
     if (r < 0x80000000u || r >= SNC_GRAM_END) return false;
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     bool own = mode() == 6 && r == racer_of_player(my_number());
     if (a == 0x8004B2F0) {
         if (own) act_try(c, r);
@@ -2690,7 +2745,7 @@ static void throw_log(CPUState* c, u32 a) {
     if (r < 0x80000000u || r >= SNC_GRAM_END) return;
     if (a == 0x8004B2F0 && !(c->gpr[4] >= 0x11 && c->gpr[4] <= 0x13) && c->gpr[4] != 0x19 && c->gpr[4] != 0x1A) return;
     fprintf(stderr, "itemlog: %s field %llu: racer %08X (player %d) %s %X (from %08X, call from %d)%c", mode() == 5 ? "host" : "client",
-            (unsigned long long)vi_fields(), r, r32(r + 0xAA8) == 1 ? (int)r32(r + 0xA90) + 1 : 0,
+            (unsigned long long)vi_time60(), r, r32(r + 0xAA8) == 1 ? (int)r32(r + 0xA90) + 1 : 0,
             a == 0x8004B2F0 ? "interaction" : "throw spawn", a == 0x8004B2F0 ? (u32)c->gpr[4] : a, (u32)c->lr, net_ent_from(), 10);
 }
 
@@ -2758,7 +2813,7 @@ static void mine_tick(void) {
     u32 me = racer_of_player(my_number());
     float p[3];
     if (!me || !kart_pos(me, p)) return;
-    u64 now = vi_fields();
+    u64 now = vi_time60();
     u32 head = MINE_CLASS + 112, n = r32(head);
     for (int g = 0; n != head && n >= 0x80000000u && n < SNC_GRAM_END && g < 64; g++, n = r32(n)) {
         u32 m = n - 44, id = r32(m + 4);
@@ -2831,7 +2886,7 @@ int net_rate(void) {
 }
 static void rate_tick(void) {
     if (mode() != 5 || !active()) { if (mode() != 6) g_net_rate = 60; return; }
-    static u64 last; u64 f = vi_fields();
+    static u64 last; u64 f = vi_time60();
     if (f - last < 120) return;
     last = f;
     u32 w[1] = {(u32)settings_tick_rate()};

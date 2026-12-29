@@ -66,6 +66,8 @@ static DWORD WINAPI sampler(LPVOID arg) {
 }
 
 static HANDLE g_thread;
+/* SNC_PROFDIR=<folder>: the files go there instead of trial/ (several runs at once) */
+static FILE* pf(const char* n) { char q[600]; const char* d = getenv("SNC_PROFDIR"); snprintf(q, sizeof q, "%s/%s", d && *d ? d : "trial", n); return fopen(q, "w"); }
 
 void prof_start(void) {
     g_host = (u64*)malloc(MAXS * sizeof(u64));
@@ -82,17 +84,17 @@ void prof_stop(void) {
     g_stop = true;
     WaitForSingleObject(g_thread, INFINITE);
     HMODULE base = GetModuleHandleA(NULL);
-    FILE* f = fopen("trial/prof_host.txt", "w");
+    FILE* f = pf("prof_host.txt");
     if (f) {
         fprintf(f, "base %llx\n", (unsigned long long)(u64)base);
         for (LONG i = 0; i < g_n; i++) fprintf(f, "%llx\n", (unsigned long long)g_host[i]);
         fclose(f);
     }
-    f = fopen("trial/prof_guest.txt", "w");
+    f = pf("prof_guest.txt");
     if (f) { for (LONG i = 0; i < g_n; i++) fprintf(f, "%08x\n", g_guest[i]); fclose(f); }
-    f = fopen("trial/prof_scope.txt", "w");             /* per sample: 1 = inside the debug scope */
+    f = pf("prof_scope.txt");             /* per sample: 1 = inside the debug scope */
     if (f) { for (LONG i = 0; i < g_n; i++) fputc('0' + g_scope[i], f); fclose(f); }
-    f = fopen("trial/prof_chain.txt", "w");             /* per sample: the guest call chain (hex, innermost first) */
+    f = pf("prof_chain.txt");             /* per sample: the guest call chain (hex, innermost first) */
     if (f && g_chain) {
         for (LONG i = 0; i < g_n && i < CHAIN_S; i++) {
             for (int d = 0; d < CHAIN_D && g_chain[(size_t)i * CHAIN_D + d]; d++) fprintf(f, "%08x ", g_chain[(size_t)i * CHAIN_D + d]);
@@ -100,7 +102,7 @@ void prof_stop(void) {
         }
     }
     if (f) fclose(f);
-    f = fopen("trial/prof_modules.txt", "w");            /* loaded modules: base size path (profmap.py) */
+    f = pf("prof_modules.txt");            /* loaded modules: base size path (profmap.py) */
     if (f) {
         HMODULE mods[512];
         DWORD need = 0;
@@ -162,4 +164,50 @@ void snc_stack_floor_init(void) {
     extern char* dolrecomp_stack_floor;
     MEMORY_BASIC_INFORMATION mbi;
     if (VirtualQuery(&mbi, &mbi, sizeof mbi)) dolrecomp_stack_floor = (char*)mbi.AllocationBase + (8u << 20);
+}
+
+/* SNC_SPEEDLOG (gfx_gl.c speed_log): the CPU time of the port's threads. which: 0 game, 1 decode, 2 GL, 3 the whole program */
+static HANDLE g_thr[3];
+void thread_note(int which) { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_thr[which], 0, FALSE, DUPLICATE_SAME_ACCESS); }
+double thread_cpu_ms(int which) {
+    FILETIME c, e, k, u;
+    if (which < 3 ? !g_thr[which] || !GetThreadTimes(g_thr[which], &c, &e, &k, &u) : !GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u)) return 0;
+    return (((u64)k.dwHighDateTime << 32 | k.dwLowDateTime) + ((u64)u.dwHighDateTime << 32 | u.dwLowDateTime)) / 1e4;
+}
+
+/* (tests) SNC_STALLS=ms: where the game thread is when it has gone that long without a mark (lagtest.c tl_ev) outside the pacing wait */
+volatile u64 g_mark_ns; volatile int g_mark_pace;
+static HANDLE g_st_t; static double g_st_ms;
+static DWORD WINAPI stall_watch(LPVOID a) {
+    (void)a; u64 SDL_GetTicksNS(void); static int lines;
+    for (u64 told = 0;;) {
+        const u64 m = g_mark_ns, now = SDL_GetTicksNS();
+        if (!m || g_mark_pace || m == told || now < m + (u64)(g_st_ms * 1e6)) { SwitchToThread(); continue; }
+        told = m;
+        if (lines++ > 400 || SuspendThread(g_st_t) == (DWORD)-1) continue;
+        CONTEXT c; c.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        u64 st[160]; SIZE_T got = 0; const BOOL ok = GetThreadContext(g_st_t, &c);
+        if (ok) ReadProcessMemory(GetCurrentProcess(), (void*)c.Rsp, st, sizeof st, &got);
+        ResumeThread(g_st_t);
+        if (!ok) continue;
+        char o[2000]; int n = snprintf(o, sizeof o, "stall:");
+        for (int i = -1; i < (int)(got / 8) && n < 1800; i++) {
+            const u64 p = i < 0 ? c.Rip : st[i]; HMODULE h; char nm[MAX_PATH];
+            if (p < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)p, &h)) continue;
+            GetModuleFileNameA(h, nm, sizeof nm); const char* b = strrchr(nm, '\\');
+            n += snprintf(o + n, sizeof o - n, " %.12s+%llX", b ? b + 1 : nm, (unsigned long long)(p - (u64)h));
+        }
+        fprintf(stderr, "%s%c", o, 10);
+        ULONG64 c1 = 0, c2 = 0; QueryThreadCycleTime(g_st_t, &c1); u64 r2 = 0; const u64 n1 = SDL_GetTicksNS(); int moved = 0; u64 r0 = c.Rip;
+        while (g_mark_ns == m) { for (int k = 0; k < 2000; k++) YieldProcessor();
+            if (SuspendThread(g_st_t) != (DWORD)-1) { CONTEXT d; d.ContextFlags = CONTEXT_CONTROL; GetThreadContext(g_st_t, &d); r2 = d.Rip; ResumeThread(g_st_t); if (r2 != r0) moved++; r0 = r2; } }
+        QueryThreadCycleTime(g_st_t, &c2);
+        fprintf(stderr, "stallrest: %.2f ms more, %.2f million cycles, place changed %d times, cpu %lu%c", (SDL_GetTicksNS() - n1) / 1e6, (c2 - c1) / 1e6, moved, GetCurrentProcessorNumber(), 10);
+    }
+}
+void stall_start(void) {
+    const char* e = getenv("SNC_STALLS"); if (!e) return;
+    g_st_ms = atof(e);
+    DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &g_st_t, 0, FALSE, DUPLICATE_SAME_ACCESS);
+    CreateThread(NULL, 0, stall_watch, NULL, 0, NULL);
 }

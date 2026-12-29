@@ -137,7 +137,14 @@ void audio_stat(int* queued_ms, int* aim_ms) {
     *aim_ms = g_q_ms;
     *queued_ms = g_stream && g_rate ? SDL_GetAudioStreamQueued(g_stream) * 1000 / (int)(g_rate * 4) : -1;
 }
+static void flush_now(void);
 void audio_flush(void) {
+    extern int g_tl_on; void tl_ev(const char*, u32);                   /* (tests: lagtest.c) */
+    if (g_tl_on > 0) tl_ev("aud0", g_n);
+    flush_now();
+    if (g_tl_on > 0) tl_ev("aud1", g_n);
+}
+static void flush_now(void) {
     if (!g_n) return;
     if (g_wav) { fwrite(g_buf, 4, g_n, g_wav); g_wav_frames += g_n; }   /* (the generated samples, before any trim) */
     if (g_stream) {

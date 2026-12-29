@@ -31,7 +31,7 @@ u32 gr_bp[256] = {[0xFE] = 0xFFFFFF}, gr_cp[256], gr_xf[0x1100];   /* the decode
 u32 gb_bp[256] = {[0xFE] = 0xFFFFFF}, gb_xf[0x1100];               /* the GL thread's registers */
 extern u32 gx_bp[256], gx_cp[256], gx_xf[0x1100];
 
-enum { R_CP = 1, R_XF, R_BP, R_DRAW, R_WRAP, R_RAW, R_VTX, R_XF1, R_RAWV, R_DLREF, R_NAP, R_SKIN, R_PAL, R_NMODEL, R_RIG,
+enum { R_DLMARK = 60, R_CP = 1, R_XF, R_BP, R_DRAW, R_WRAP, R_RAW, R_VTX, R_XF1, R_RAWV, R_DLREF, R_NAP, R_SKIN, R_PAL, R_NMODEL, R_RIG,
        R_MESHDEF, R_MESHDRAW, R_MESHRESET, R_MESHINV, R_NODRAW, R_PRESENT, R_TOOL, R_TEX, R_TEXFREE };
 #define QSIZE (64u << 20)
 
@@ -43,6 +43,7 @@ typedef struct {
     u64 wpos;                                            /* producer's write position (>= head until published) */
     _Atomic int sleeping;                                /* the consumer waits on wake */
     SDL_Semaphore* wake;
+    u64 idle_ns;                                         /* (consumer) time without work */
 } Ring;
 static Ring g_r1, g_r2;                                  /* game -> decode, decode -> GL */
 static _Atomic int g_quit;
@@ -53,6 +54,14 @@ static SDL_GLContext g_qctx;
 static u64 st_syncs, st_waits_ns, st_wait_r1_ns, st_glw_n, st_glw_behind, st_glw_ns;
 
 static inline void cpu_relax(void) { __builtin_ia32_pause(); }
+__declspec(dllimport) int __stdcall SwitchToThread(void);
+/* one step of a wait: a short spin, then the processor is left to the others - on a small PC the thread waited for, the
+   driver and the graphics chip share it (its cores, memory and power). far: more than a picture behind, so 1 ms is no loss */
+static void wait_step(u32 n, bool far) {
+    if (n < 2000) cpu_relax();
+    else if (far && n > 8000) SDL_Delay(1);
+    else SwitchToThread();
+}
 void wd_beat(int t); void wd_stage(int t, const char* s);   /* watchdog.c */
 
 /* make everything written so far visible to the consumer (and wake it if it sleeps) */
@@ -72,7 +81,7 @@ static u8* reserve(Ring* g, u32 len, u64* wait_ns) {
         publish(g);                                      /* the consumer must see what is pending to make room */
         wd_stage(g == &g_r1 ? 0 : 1, g == &g_r1 ? "waiting for space in the decode queue" : "waiting for space in the GL queue");
         u64 t0 = SDL_GetTicksNS();
-        while (w + need - atomic_load_explicit(&g->tail, memory_order_acquire) > QSIZE) cpu_relax();
+        for (u32 n = 0; w + need - atomic_load_explicit(&g->tail, memory_order_acquire) > QSIZE; n++) wait_step(n, true);
         if (wait_ns) *wait_ns += SDL_GetTicksNS() - t0;
     }
     if (pos + len > QSIZE) {
@@ -84,16 +93,21 @@ static u8* reserve(Ring* g, u32 len, u64* wait_ns) {
     g->wpos = w + len;
     return g->q + pos;
 }
-/* consumer loop: apply each record, advance the tail; spin briefly, then sleep on the semaphore */
+/* consumer loop: apply each record, advance the tail; spin briefly, then sleep on the semaphore (batches: see below) */
 static void consume(Ring* g, void (*apply)(const u8* r)) {
-    u32 idle = 0;
+    u32 idle = 0; u64 idle_at = 0;
     const int wt = g == &g_r1 ? 1 : 2;   /* (watchdog.c) */
+    /* (2026-12-29, GitHub issue 2, a 2-core PC) records are passed on in batches of 64 and the spin before sleeping is
+       short: one record at a time kept waking the GL thread for next to nothing, and it spun 60 % of its time - with 2
+       cores that is time taken from the game. All threads together -30 % (E:/snc_budget/slow/pair.py) */
+    enum { BATCH = 64, SPIN = 300 };
     for (;;) {
         u64 t = atomic_load_explicit(&g->tail, memory_order_relaxed);
         u64 h = atomic_load_explicit(&g->head, memory_order_acquire);
         if (t == h) {
             if (atomic_load(&g_quit)) break;
-            if (++idle < 4000) { cpu_relax(); continue; }
+            if (!idle_at) idle_at = SDL_GetTicksNS();
+            if (++idle < SPIN) { cpu_relax(); continue; }
             /* re-check after announcing the sleep so a record published in between is not missed */
             wd_stage(wt, "idle");
             atomic_store(&g->sleeping, 1);
@@ -104,20 +118,25 @@ static void consume(Ring* g, void (*apply)(const u8* r)) {
             continue;
         }
         idle = 0;
+        if (idle_at) { g->idle_ns += SDL_GetTicksNS() - idle_at; idle_at = 0; }
         wd_stage(wt, "working");
+        int k = 0;
         while (t != h) {
             const u8* r = g->q + (t % QSIZE);
             u32 len = ((const Rec*)r)->len;
             apply(r);
             wd_beat(wt);
             t += len;
+            if (++k < BATCH && t != h) continue;
+            k = 0;
+            if (wt == 1) publish(&g_r2);                  /* before these records count as consumed (gfxq_sync) */
             atomic_store_explicit(&g->tail, t, memory_order_release);
         }
     }
 }
 static void wait_drained(Ring* g) {
     u64 h = atomic_load_explicit(&g->head, memory_order_acquire);
-    while (atomic_load_explicit(&g->tail, memory_order_acquire) != h) cpu_relax();
+    for (u32 n = 0; atomic_load_explicit(&g->tail, memory_order_acquire) != h; n++) wait_step(n, false);
 }
 
 /* ---- GL stage (GL thread; on the game thread when not threaded) ----
@@ -130,8 +149,11 @@ static void gl_bp(u32 r, u32 v) {
     if (gb_bp[r] != v) g_gfx_dirty = true;
     gb_bp[r] = v;
     gfx_bp(r, v);
-    if (r == 0x52 && (v & (1u << 14))) {
+    if (r == 0x52 && (v & (1u << 14)) && !(v >> 23 & 1)) {       /* (bit 23: shown already, gx.c gx_show_now) */
         atomic_fetch_add_explicit(&g_gl_frames, 1, memory_order_release);
+        { void rate_picture(int, u64, u64); extern u64 g_swap_ns; int settings_vsync(void); rate_picture(1, SDL_GetTicksNS(), g_r2.idle_ns + (settings_vsync() ? g_swap_ns : 0)); }
+        { void lag_wave(int); lag_wave(1); }
+        { extern int g_tl_on; void tl_ev(const char*, u32); if (g_tl_on > 0) tl_ev("shown", (u32)g_gl_frames); }   /* (tests: lagtest.c) */
         static int log = -1; static u64 last; static u64 n, h[5];
         if (log < 0) log = getenv("SNC_AUDIOLOG") != NULL;
         if (log) {                                       /* (tests) intervals between presented frames */
@@ -579,7 +601,9 @@ typedef struct {
     u32 id, gen, nv;
     u8 sreg[MESH_NSIG];
     u32 sval[MESH_NSIG];
-    MRange rng[13];                          /* the display list, then the indexed arrays' used parts */
+    MRange rng[16];                          /* the display list, then the indexed arrays' used parts */
+    /* a character's display list (skin_play): its bind pose instead of the posed arrays, and the hash of its whole list */
+    const u8* skin_in[4]; u32 skin_n, skin_type; u64 dlh;
     u64 fp;
     GfxRawVertex* copy;                      /* verify mode: the vertices as cached */
 } NAMesh;
@@ -671,11 +695,17 @@ static void mesh_fetch(const u8* dl, u32 size, GfxRawVertex* out) {
     }
 }
 static u32 g_mesh_draws[2 * MESH_MAXDRAWS];
-static bool mesh_build(const NAStep* st, const u8* dl) {
+static bool mesh_build(const NAStep* st, const u8* dl, const SkinActive* sk, u64 dlh) {   /* sk: a character's list (skin_play) */
     u32 nd = 0, nv = 0, ni = 0, fmts = 0, maxidx[12];
     memset(maxidx, 0xFF, sizeof maxidx);
     bool ok = mesh_walk(dl, st->size, g_mesh_draws, &nd, &nv, &ni, maxidx, &fmts);
-    if (ok && maxidx[0] != 0xFFFFFFFFu && skin_find(gr_cp[0xA0])) ok = false;     /* a posed array: GPU skinning */
+    if (!sk) { if (ok && maxidx[0] != 0xFFFFFFFFu && skin_find(gr_cp[0xA0])) ok = false; }   /* a posed array: GPU skinning */
+    else if (ok) {                                        /* nothing may come from the posed arrays themselves */
+        if (maxidx[0] == 0xFFFFFFFFu || maxidx[0] >= sk->count) ok = false;
+        if (maxidx[1] != 0xFFFFFFFFu && (maxidx[1] >= sk->count || gr_cp[0xA1] != sk->nrm_out)) ok = false;
+        for (u32 f = 0; f < 8; f++)                       /* (three normals per vertex: read from the posed array) */
+            if ((fmts & (1u << f)) && ((gr_cp[0x70 + f] >> 9) & 1) && ((gr_cp[0x70 + f] >> 31) & 1)) ok = false;
+    }
     if (ok && (g_mesh_vused + nv > GFX_MESH_VERTS || g_mesh_iused + ni > GFX_MESH_IDX || g_mt_n > MESH_SLOTS * 3 / 4))
         mesh_reset_all();
     NAMesh* m = mesh_slot(st->addr);
@@ -691,9 +721,16 @@ static bool mesh_build(const NAStep* st, const u8* dl) {
         SIG_(0x30); SIG_(0x40); SIG_(0x50); SIG_(0x60);
         for (u32 f = 0; f < 8 && ok; f++)
             if (fmts & (1u << f)) { if (++nf > 2) ok = false; else { SIG_(0x70 + f); SIG_(0x80 + f); SIG_(0x90 + f); } }
-        m->rng[nr].addr = st->addr; m->rng[nr].len = st->size; nr++;
+        if (!sk) { m->rng[nr].addr = st->addr; m->rng[nr].len = st->size; nr++; }
+        else {
+            const u8* in[4] = {sk->pos_in, sk->nrm_in, sk->weights, sk->indices};
+            const u32 per = sk->type == 2 ? 2 : sk->type == 4 ? 4 : 3;
+            for (u32 i = 0; i < 4; i++) { m->skin_in[i] = in[i]; m->rng[nr].addr = (u32)(in[i] - ram_at(0)); m->rng[nr].len = sk->count * (i < 2 ? 12 : per); nr++; }
+            m->skin_n = sk->count; m->skin_type = sk->type; m->dlh = dlh;
+        }
         for (u32 a = 0; a < 12 && ok; a++) {
             if (maxidx[a] == 0xFFFFFFFFu) continue;
+            if (sk && a < 2) { SIG_(0xB0 + a); continue; }
             SIG_(0xA0 + a); SIG_(0xB0 + a);
             u64 len = ((u64)maxidx[a] + 1) * gr_cp[0xB0 + a];
             if (!len || len > (8u << 20)) { ok = false; break; }
@@ -780,7 +817,58 @@ static bool mesh_play(const NAStep* st, const u8* dl) {
             if (++m->fails > 12) { m->state = 2; free(m->copy); m->copy = NULL; st_mesh_no++; return false; }   /* keeps changing */
         }
     }
-    return mesh_build(st, dl);
+    return mesh_build(st, dl, NULL, 0);
+}
+/* A character's display list (2026-12-29): its bones change every picture, its vertices (bind pose, weights, colours, texture
+   coordinates) never do. They were fetched, queued and uploaded again every time: ~10,000 - 17,000 vertices in ~2,000 strips a
+   picture, 95 % of all uncached ones. From the cache as above; the key is the list's whole content, the bind pose arrays and the
+   registers. The game thread marks a display list (R_DLMARK) before its bytes (R_RAW). SNC_SKINCACHE=0 off */
+static u32 g_dlm_addr, g_dlm_size;
+static u64 st_skin_hit, st_skin_def;
+static bool skin_draw_pre(SkinActive* sk);
+static inline bool drop_view(void);
+static u32 g_nfx_rec;
+static void mesh_mode_init(void) {
+    if (g_mesh_mode >= 0) return;
+    const char* e = getenv("SNC_MESHCACHE");
+    g_mesh_mode = !e ? MESH_ON : !strcmp(e, "verify") ? MESH_VERIFY : atoi(e) ? MESH_ON : MESH_OFF;
+}
+static bool skin_play(u32 addr, const u8* dl, u32 size) {
+    mesh_mode_init();
+    static int on = -1;
+    if (on < 0) { const char* e = getenv("SNC_SKINCACHE"); on = !(e && !strcmp(e, "0")); }
+    if (!on || !g_mesh_mode || !g_gfx_gpuvtx || gr_xf[0x1026] != 0 || g_suppress || g_cap || g_rig_on || g_nfx_rec || g_nodraw || nmodel_dumping()) return false;
+    if (((gr_cp[0x50] >> 9) & 3) < 2 || (gr_bp[0xFE] & 0xFFFFFF) != 0xFFFFFF) return false;
+    SkinActive* sk = (SkinActive*)skin_find(gr_cp[0xA0]);
+    if (!sk || sk->model >= 0 || drop_view()) return false;
+    if (!g_mt) g_mt = (NAMesh*)calloc(MESH_SLOTS, sizeof(NAMesh));
+    const u64 h = fp_bytes(0x9E3779B97F4A7C15ull ^ size, dl, size);
+    NAStep st; st.addr = addr; st.size = size;
+    NAMesh* m = mesh_slot(addr);
+    if (m && m->addr && m->size == size) {
+        if (m->state == 2) return false;
+        if (m->state == 1 && m->gen == g_mesh_gen) {
+            bool ok = m->dlh == h && m->skin_n == sk->count && m->skin_type == sk->type && m->skin_in[0] == sk->pos_in &&
+                      m->skin_in[1] == sk->nrm_in && m->skin_in[2] == sk->weights && m->skin_in[3] == sk->indices;
+            for (u32 i = 0; ok && i < m->nsig; i++) if (gr_cp[m->sreg[i]] != m->sval[i]) ok = false;
+            if (!ok) st_mesh_sig++;
+            else if (mesh_fp(m, &ok) != m->fp || !ok) { ok = false; st_mesh_stale++; }
+            if (ok && g_mesh_mode == MESH_VERIFY && !mesh_verify(m, &st, dl)) ok = false;
+            if (ok) {
+                skin_draw_pre(sk);
+                st_skin_hit++; st_mesh_verts += m->nv;
+                if (m->hits < 0xFFFF && ++m->hits == 64) m->fails = 0;
+                if (((gr_bp[0x00] >> 14) & 3) != 3) mesh_draw_q(m->id);
+                return true;
+            }
+            m->hits = 0;
+            if (++m->fails > 12) { m->state = 2; free(m->copy); m->copy = NULL; st_mesh_no++; return false; }
+        }
+    }
+    skin_draw_pre(sk);
+    if (!mesh_build(&st, dl, sk, h)) return false;
+    st_skin_def++;
+    return true;
 }
 
 /* replay: the recipe with this frame's matrices, the display lists, then every register back as it was */
@@ -827,6 +915,7 @@ static void na_payload(const NAtomPayload* p) {
 }
 void gfxq_na_report(void) {
     if (st_mesh_def || st_mesh_no)
+        fprintf(stderr, "mesh cache, characters: %llu meshes defined, %llu cached draws%c", (unsigned long long)st_skin_def, (unsigned long long)st_skin_hit, 10);
         fprintf(stderr, "mesh cache: %llu meshes defined, %llu cached draws (%llu vertices not fetched; %llu fetched for other draws), "
                         "%llu register mismatches, %llu stale by fingerprint, %llu invalidated in place, %llu display lists not "
                         "cacheable, %llu resets%c",
@@ -968,7 +1057,10 @@ static inline void bp_apply(u32 r, u32 v) {
        (the game makes it inside the first view of the next frame) */
     if (r == 0x52 && (g_nodraw || (drop_view() && !(v & (1u << 14))))) return;
     if (r == 0x65 && g_gfx_on) dec_tlut_load(v);         /* (in stream order, as the GL stage did it) */
-    if (r == 0x52 && (v & (1u << 14))) atomic_fetch_add_explicit(&g_dec_frames, 1, memory_order_relaxed);
+    if (r == 0x52 && (v & (1u << 14)) && !(v >> 23 & 1)) {
+        atomic_fetch_add_explicit(&g_dec_frames, 1, memory_order_relaxed);
+        void rate_picture(int, u64, u64); rate_picture(2, SDL_GetTicksNS(), g_r1.idle_ns);
+    }
     to_gl2(R_BP, r, v);
 }
 /* a draw: decode its vertices (skipped where the GL side would drop it: cull all) and pass them on */
@@ -998,6 +1090,39 @@ static void nmodel_draw_q(u32 id, u32 ma, u32 mb, u32 slot) {
     a[0] = id; a[1] = ma; a[2] = mb; a[3] = slot;
 }
 
+/* before a character's draws (sk; NULL = another draw): its bones, its hat, its replacement model. true = the draw itself is
+   dropped (replaced). All draws of a display list share one state: once per list is the same as once per draw */
+static bool skin_draw_pre(SkinActive* sk) {
+    static const SkinActive* last_replaced;
+    static u64 last_copies;
+    if (!sk || sk->model < 0 || g_dec_copies != last_copies) last_replaced = NULL;   /* or an EFB copy since */
+    last_copies = g_dec_copies;
+    if (sk) skin_use(sk);                                    /* its own bones (another may have been skinned since) */
+    {   /* its racer's hat (hats.c): drawn once, at the first of its draws (as a replacement model, below); on the
+           character select (no racer) the hat of the panel it is drawn in - which side of the screen: its position
+           matrix's translation in view space (both panels draw one shared model, once each) */
+        static const SkinActive* last_hat; static u64 hat_copies; static int last_side;
+        int model = sk ? sk->hat_model : -1, side = 0;
+        if (sk && model < 0) {
+            u32 mi = gr_cp[0x30] & 63, tb = gr_xf[mi * 4 + 3]; float tx; memcpy(&tx, &tb, 4);
+            int hats_cs_hat(u64 key, float view_x, float screen_x, int* panel); float gfx_ui_wide(void);
+            float tz, pa, pb; memcpy(&tz, &gr_xf[mi * 4 + 11], 4); memcpy(&pa, &gr_xf[0x1020], 4); memcpy(&pb, &gr_xf[0x1021], 4);
+            const float sx = tz < -1e-3f ? 320.0f + 320.0f * gfx_ui_wide() * (pa * tx + pb * tz) / -tz : 320.0f;   /* (menu units) */
+            int panel = 0; int h = hats_cs_hat(sk->key, tx, sx, &panel);
+            {   static int lg = -1; static u32 k; if (lg < 0) lg = getenv("SNC_CSPOS") != NULL;   /* (tests) */
+                if (lg && k++ % 500 == 0) fprintf(stderr, "cshat: model at %.0f: panel %d hat %d%c", sx, panel, h, 10); }
+            if (h > 0) { int hats_model(const SkinActive* a, int hat, int type); model = hats_model(sk, h, -1); side = panel; }
+        }
+        if (!sk || model < 0 || g_dec_copies != hat_copies) last_hat = NULL;
+        hat_copies = g_dec_copies;
+        if (sk && model >= 0 && (last_hat != sk || last_side != side)) { last_hat = sk; last_side = side; nmodel_draw_q((u32)model, gr_cp[0x30], gr_cp[0x40], 0xFFFFFFFFu); }
+    }
+    if (sk && sk->model >= 0) {
+        if (last_replaced != sk) { last_replaced = sk; nmodel_draw_q((u32)sk->model, gr_cp[0x30], gr_cp[0x40], 0xFFFFFFFFu); }
+        return true;
+    }
+    return false;
+}
 static void dec_draw(u8 op, const u8* data, u32 count) {
     if (!g_gfx_on || !count) return;
     u32 prim = (op >> 3) & 7;
@@ -1013,34 +1138,7 @@ static void dec_draw(u8 op, const u8* data, u32 count) {
            BY INDEX from a posed array count: a draw with direct positions (the blob shadows) can leave the array
            register pointing at one. */
         SkinActive* sk = ((gr_cp[0x50] >> 9) & 3) >= 2 ? (SkinActive*)skin_find(gr_cp[0xA0]) : NULL;
-        static const SkinActive* last_replaced;
-        static u64 last_copies;
-        if (!sk || sk->model < 0 || g_dec_copies != last_copies) last_replaced = NULL;   /* or an EFB copy since */
-        last_copies = g_dec_copies;
-        if (sk) skin_use(sk);                                    /* its own bones (another may have been skinned since) */
-        {   /* its racer's hat (hats.c): drawn once, at the first of its draws (as a replacement model, below); on the
-               character select (no racer) the hat of the panel it is drawn in - which side of the screen: its position
-               matrix's translation in view space (both panels draw one shared model, once each) */
-            static const SkinActive* last_hat; static u64 hat_copies; static int last_side;
-            int model = sk ? sk->hat_model : -1, side = 0;
-            if (sk && model < 0) {
-                u32 mi = gr_cp[0x30] & 63, tb = gr_xf[mi * 4 + 3]; float tx; memcpy(&tx, &tb, 4);
-                int hats_cs_hat(u64 key, float view_x, float screen_x, int* panel); float gfx_ui_wide(void);
-                float tz, pa, pb; memcpy(&tz, &gr_xf[mi * 4 + 11], 4); memcpy(&pa, &gr_xf[0x1020], 4); memcpy(&pb, &gr_xf[0x1021], 4);
-                const float sx = tz < -1e-3f ? 320.0f + 320.0f * gfx_ui_wide() * (pa * tx + pb * tz) / -tz : 320.0f;   /* (menu units) */
-                int panel = 0; int h = hats_cs_hat(sk->key, tx, sx, &panel);
-                {   static int lg = -1; static u32 k; if (lg < 0) lg = getenv("SNC_CSPOS") != NULL;   /* (tests) */
-                    if (lg && k++ % 500 == 0) fprintf(stderr, "cshat: model at %.0f: panel %d hat %d%c", sx, panel, h, 10); }
-                if (h > 0) { int hats_model(const SkinActive* a, int hat, int type); model = hats_model(sk, h, -1); side = panel; }
-            }
-            if (!sk || model < 0 || g_dec_copies != hat_copies) last_hat = NULL;
-            hat_copies = g_dec_copies;
-            if (sk && model >= 0 && (last_hat != sk || last_side != side)) { last_hat = sk; last_side = side; nmodel_draw_q((u32)model, gr_cp[0x30], gr_cp[0x40], 0xFFFFFFFFu); }
-        }
-        if (sk && sk->model >= 0) {
-            if (last_replaced != sk) { last_replaced = sk; nmodel_draw_q((u32)sk->model, gr_cp[0x30], gr_cp[0x40], 0xFFFFFFFFu); }
-            return;
-        }
+        if (skin_draw_pre(sk)) return;
         if (g_rig_on && g_rig_model >= 0) {                     /* the first draw of a texture: that slot */
             u32 ki = gr_bp[0x94] ^ (gr_bp[0x88] << 1), k = 0;
             while (k < g_rig_ntex && g_rig_tex[k] != ki) k++;
@@ -1152,7 +1250,13 @@ static void dec_apply(const u8* r) {
         break;
     case R_BP: bp_apply(a[0], a[1]); break;
     case R_DRAW: dec_draw((u8)a[0], (const u8*)(a + 3), a[1]); break;
-    case R_RAW: raw_apply((const u8*)(a + 1), a[0]); break;
+    case R_RAW: {
+        const bool dl = g_dlm_size && a[0] == g_dlm_size;
+        g_dlm_size = 0;
+        if (!dl || !skin_play(g_dlm_addr, (const u8*)(a + 1), a[0])) raw_apply((const u8*)(a + 1), a[0]);
+        break;
+    }
+    case R_DLMARK: g_dlm_addr = a[0]; g_dlm_size = a[1]; break;
     case R_DLREF: na_dlref(a[0], a[1]); break;
     case R_NAP: na_payload((const NAtomPayload*)a); break;
     case R_SKIN: { void skin_apply(const void*); skin_apply(a); break; }
@@ -1163,11 +1267,11 @@ static void dec_apply(const u8* r) {
     case R_TOOL: { u32 len = ((const Rec*)(a) - 1)->len; u8* q = reserve(&g_r2, len, NULL); memcpy(q, (const u8*)a - 8, len); break; }
     default: break;
     }
-    if (g_threaded) publish(&g_r2);                      /* before this record counts as consumed (gfxq_sync) */
 }
 
 static int decode_main(void* arg) {
     (void)arg;
+    { void thread_note(int); thread_note(1); }
     if (getenv("SNC_PROF") && !strcmp(getenv("SNC_PROF"), "render")) { void prof_start(void); prof_start(); }
     consume(&g_r1, dec_apply);
     return 0;
@@ -1187,6 +1291,7 @@ static void gl_apply_timed(const u8* r) {
 }
 static int gl_main(void* arg) {
     (void)arg;
+    { void thread_note(int); thread_note(2); }
     if (!SDL_GL_MakeCurrent(g_qwin, g_qctx)) fprintf(stderr, "[gfx] GL thread: %s\n", SDL_GetError());
     if (getenv("SNC_PROF") && !strcmp(getenv("SNC_PROF"), "gl")) { void prof_start(void); prof_start(); }
     consume(&g_r2, getenv("SNC_GLSTALL") ? gl_apply_timed : gl_apply);
@@ -1288,9 +1393,24 @@ void gfxq_natom(const void* payload, u32 bytes) {
     publish(&g_r1);
 }
 
+/* gx.c: the next raw bytes are this display list (skin_play) */
+void gfxq_dlmark(u32 addr, u32 size) {
+    if (!g_gfx_on || !g_gfx_gpuvtx) return;
+    if (!g_threaded) { g_dlm_addr = addr; g_dlm_size = size; return; }
+    u8* r = reserve(&g_r1, 16, &st_waits_ns);
+    ((Rec*)r)->type = R_DLMARK; ((Rec*)r)->len = 16;
+    u32* a = (u32*)(r + 8);
+    a[0] = addr; a[1] = size;
+    publish(&g_r1);
+}
 void gfxq_raw(const u8* data, u32 bytes) {
     if (!g_gfx_on || !bytes) return;
-    if (!g_threaded) { raw_apply(data, bytes); return; }
+    if (!g_threaded) {
+        const bool dl = g_dlm_size && bytes == g_dlm_size;
+        g_dlm_size = 0;
+        if (!dl || !skin_play(g_dlm_addr, data, bytes)) raw_apply(data, bytes);
+        return;
+    }
     u32 len = (8 + 4 + bytes + 7) & ~7u;
     if (len > QSIZE / 4) return;
     u8* r = reserve(&g_r1, len, &st_waits_ns);
@@ -1354,17 +1474,19 @@ void gfxq_sync_frame(void) {
         atomic_load_explicit(&g_gl_frames, memory_order_acquire) + lag >= atomic_load_explicit(&g_dec_frames, memory_order_acquire))
         return;
     u64 t0 = SDL_GetTicksNS();
+    extern int g_tl_on; void tl_ev(const char*, u32); if (g_tl_on > 0) tl_ev("syn0", 0);
     wd_stage(0, "waiting for the decode thread (frame sync)");
     wait_drained(&g_r1);
     st_wait_r1_ns += SDL_GetTicksNS() - t0;
+    if (g_tl_on > 0) tl_ev("syn1", 0);
     wd_stage(0, "waiting for the GL thread (frame sync)");
     if (atomic_load_explicit(&g_gl_frames, memory_order_acquire) + lag < atomic_load_explicit(&g_dec_frames, memory_order_acquire)) {
         st_glw_n++;
         st_glw_behind += atomic_load(&g_dec_frames) - atomic_load(&g_gl_frames);
         u64 t1 = SDL_GetTicksNS();
         publish(&g_r2);                                  /* (the decode thread publishes per record; to be sure) */
-        while (atomic_load_explicit(&g_gl_frames, memory_order_acquire) + lag < atomic_load_explicit(&g_dec_frames, memory_order_acquire))
-            cpu_relax();
+        for (u32 n = 0; atomic_load_explicit(&g_gl_frames, memory_order_acquire) + lag < atomic_load_explicit(&g_dec_frames, memory_order_acquire); n++)
+            wait_step(n, true);
         st_glw_ns += SDL_GetTicksNS() - t1;
         if (getenv("SNC_GLWAITLOG")) fprintf(stderr, "glwait: %.1f ms at decode frame %llu%c", (SDL_GetTicksNS() - t1) / 1e6,
                                              (unsigned long long)atomic_load(&g_dec_frames), 10);
@@ -1437,6 +1559,7 @@ void gfxq_report(void) {
     { void nfx_report(void); nfx_report(); }
     { void natpart_report(void); natpart_report(); }
     { void natsort_report(void); natsort_report(); }
+    { void natover_report(void); natover_report(); }
     { void natpq_report(void); natpq_report(); }
     { void natframe_report(void); natframe_report(); }
     { void natlight_report(void); natlight_report(); }

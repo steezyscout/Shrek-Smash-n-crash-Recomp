@@ -21,8 +21,70 @@ static unsigned* g_keep_px;
 static unsigned char* g_keep_a;
 static int g_keep_w, g_keep_h;
 static unsigned g_keep_gen;
+/* SEVERAL PICTURES (2026-12-29, user: "Repeated Mouse hover on custom menu options causes stutter"): each page kind keeps its
+   own (uid_ctx), so that the FPS counter's drawing does not undo a page's; and a part of one can be drawn again alone: everything is drawn, but only
+   inside the clip (uid_clip) - the same pixels as the whole drawn again, at the part's cost. */
+static int g_c0x, g_c0y, g_c1x = 1 << 30, g_c1y = 1 << 30;           /* the clip */
+#define NCTX 5
+typedef struct { HDC dc; HBITMAP bm, old; unsigned* px; int w, h; unsigned char* alpha; unsigned gen; unsigned* keep_px; unsigned char* keep_a; int keep_w, keep_h; unsigned keep_gen; } Ctx;
+static Ctx g_ctx[NCTX];
+static int g_cur;
+static void ctx_swap(Ctx* c) {
+    #define SW(a, b) { __typeof__(a) t = a; a = b; b = t; }
+    SW(g_dc, c->dc) SW(g_bm, c->bm) SW(g_old, c->old) SW(g_px, c->px) SW(g_w, c->w) SW(g_h, c->h) SW(g_alpha, c->alpha) SW(g_gen, c->gen)
+    SW(g_keep_px, c->keep_px) SW(g_keep_a, c->keep_a) SW(g_keep_w, c->keep_w) SW(g_keep_h, c->keep_h) SW(g_keep_gen, c->keep_gen)
+    #undef SW
+}
+void uid_ctx(int k) {                                               /* (0: everyone's; whoever takes another gives it back) */
+    if (k == g_cur || k < 0 || k >= NCTX) return;
+    ctx_swap(&g_ctx[g_cur]); ctx_swap(&g_ctx[k]); g_cur = k;
+}
+const unsigned char* uid_pixels(void) { return (const unsigned char*)g_px; }
+void uid_clip_off(void) { g_c0x = g_c0y = 0; g_c1x = g_c1y = 1 << 30; if (g_dc) SelectClipRgn(g_dc, NULL); }
+/* a part emptied, and drawing kept inside it until uid_clip_off */
+void uid_part(int x, int y, int w, int h) {
+    if (!g_dc) return;
+    uid_clip_off();
+    if (x < 0) { w += x; x = 0; } if (y < 0) { h += y; y = 0; }
+    if (x + w > g_w) w = g_w - x; if (y + h > g_h) h = g_h - y;
+    if (w <= 0 || h <= 0) { g_c1x = g_c1y = 0; return; }
+    GdiFlush();
+    for (int j = y; j < y + h; j++) {
+        unsigned* q = g_px + (size_t)j * g_w + x;
+        for (int i = 0; i < w; i++) q[i] = KEY;
+        memset(g_alpha + (size_t)j * g_w + x, 255, (size_t)w);
+    }
+    g_c0x = x; g_c0y = y; g_c1x = x + w; g_c1y = y + h;
+    IntersectClipRect(g_dc, x, y, x + w, y + h);
+}
+/* a layer under the rest, kept as drawn so far (uid_base_keep), and put back inside the clip (uid_base_back: 0 = there is none) */
+static unsigned* g_base_px; static unsigned char* g_base_a; static int g_base_n, g_base_ctx = -1; static unsigned g_base_gen;
+void uid_base_keep(void) {
+    const int n = g_w * g_h;
+    GdiFlush();
+    if (n != g_base_n) { free(g_base_px); free(g_base_a); g_base_px = (unsigned*)malloc((size_t)n * 4); g_base_a = (unsigned char*)malloc((size_t)n); g_base_n = g_base_px && g_base_a ? n : 0; }
+    g_base_ctx = -1; if (!g_base_n) return;
+    memcpy(g_base_px, g_px, (size_t)n * 4); memcpy(g_base_a, g_alpha, (size_t)n); g_base_ctx = g_cur; g_base_gen = g_gen;
+}
+int uid_base_back(void) {
+    if (g_base_ctx != g_cur || g_base_gen != g_gen || g_base_n != g_w * g_h) return 0;
+    GdiFlush();
+    const int n = (g_c1x < g_w ? g_c1x : g_w) - g_c0x;
+    for (int j = g_c0y; n > 0 && j < g_c1y && j < g_h; j++) { const size_t o = (size_t)j * g_w + g_c0x; memcpy(g_px + o, g_base_px + o, (size_t)n * 4); memcpy(g_alpha + o, g_base_a + o, (size_t)n); }
+    return 1;
+}
+/* the part as drawn now goes into the kept picture too (uid_keep) */
+void uid_keep_part(void) {
+    if (!g_keep_px || g_keep_gen != g_gen || g_keep_w != g_w || g_keep_h != g_h) return;
+    GdiFlush();
+    for (int j = g_c0y; j < g_c1y && j < g_h; j++) {
+        const size_t o = (size_t)j * g_w + g_c0x; const int n = (g_c1x < g_w ? g_c1x : g_w) - g_c0x;
+        if (n > 0) { memcpy(g_keep_px + o, g_px + o, (size_t)n * 4); memcpy(g_keep_a + o, g_alpha + o, (size_t)n); }
+    }
+}
 
 int uid_begin(int w, int h) {
+    uid_clip_off();
     if (!g_dc || w != g_w || h != g_h) {
         if (g_dc) { SelectObject(g_dc, g_old); DeleteObject(g_bm); DeleteDC(g_dc); free(g_alpha); }
         BITMAPINFO bi;
@@ -141,29 +203,39 @@ int uid_text_width(const char* s, int px, int bold, int symbol) {
    (the source's columns become the rows: a standing horn lies); tint multiplies the colour (0xFFFFFF none) */
 void uid_blit(int dx, int dy, int dw, int dh, const unsigned char* rgba, int pw, int ph, int sx, int sy, int sw, int sh,
               int flags, unsigned tint) {
-    GdiFlush();
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+    const int cx1 = g_c1x < g_w ? g_c1x : g_w, cy1 = g_c1y < g_h ? g_c1y : g_h;
+    const int xa = dx < g_c0x ? g_c0x - dx : 0, xb = dx + dw > cx1 ? cx1 - dx : dw, ya = dy < g_c0y ? g_c0y - dy : 0, yb = dy + dh > cy1 ? cy1 - dy : dh;
+    if (xa >= xb || ya >= yb) return;
+    GdiFlush();
     float tr = ((tint >> 16) & 255) / 255.0f, tg = ((tint >> 8) & 255) / 255.0f, tb = (tint & 255) / 255.0f;
     float tf = 1.0f - ((tint >> 24) & 255) / 255.0f;                   /* tint's top byte: how see-through (0 = solid) */
-    for (int y = dy < 0 ? -dy : 0; y < dh && dy + y < g_h; y++)
-        for (int x = dx < 0 ? -dx : 0; x < dw && dx + x < g_w; x++) {
-            float u = (x + 0.5f) / dw, v = (y + 0.5f) / dh;          /* 0..1 over the destination */
-            if (flags & 2) { float t = u; u = v; v = 1.0f - t; }      /* (a quarter turn) */
-            if (flags & 1) u = 1.0f - u;
-            float fx = sx + u * sw - 0.5f, fy = sy + v * sh - 0.5f;
-            int x0 = (int)fx, y0 = (int)fy;
-            if (fx < 0) { fx = 0; x0 = 0; }
-            if (fy < 0) { fy = 0; y0 = 0; }
-            float ax = fx - x0, ay = fy - y0;
-            int x1 = x0 + 1 < sx + sw ? x0 + 1 : x0, y1 = y0 + 1 < sy + sh ? y0 + 1 : y0;
-            if (x0 >= pw || y0 >= ph) continue;
-            if (x1 >= pw) x1 = pw - 1;
-            if (y1 >= ph) y1 = ph - 1;
+    static float A[256]; if (!A[255]) for (int i = 0; i < 256; i++) A[i] = i / 255.0f;
+    /* where a column / a row reads: the picture's x from one of them, its y from the other (turned: the other way round) */
+    static struct { int i0, i1; float a; } col[4096];
+    if (xb > 4096) return;
+    const int rot = flags & 2;
+    #define AT(t, s0, sn, lim, I0, I1, F) { float f_ = s0 + (t) * sn - 0.5f; I0 = (int)f_; if (f_ < 0) { f_ = 0; I0 = 0; } F = f_ - I0; I1 = I0 + 1 < s0 + sn ? I0 + 1 : I0; if (I0 >= lim) I0 = -1; if (I1 >= lim) I1 = lim - 1; }
+    for (int x = xa; x < xb; x++) {
+        float u = (x + 0.5f) / dw;                                     /* 0..1 over the destination */
+        if (rot) { u = 1.0f - u; AT(u, sy, sh, ph, col[x].i0, col[x].i1, col[x].a) }
+        else { if (flags & 1) u = 1.0f - u; AT(u, sx, sw, pw, col[x].i0, col[x].i1, col[x].a) }
+    }
+    for (int y = ya; y < yb; y++) {
+        float v = (y + 0.5f) / dh, ra; int r0, r1;
+        if (rot) { if (flags & 1) v = 1.0f - v; AT(v, sx, sw, pw, r0, r1, ra) }
+        else AT(v, sy, sh, ph, r0, r1, ra)
+        if (r0 < 0) continue;
+        for (int x = xa; x < xb; x++) {
+            if (col[x].i0 < 0) continue;
+            const int x0 = rot ? r0 : col[x].i0, x1 = rot ? r1 : col[x].i1, y0 = rot ? col[x].i0 : r0, y1 = rot ? col[x].i1 : r1;
+            const float ax = rot ? ra : col[x].a, ay = rot ? col[x].a : ra;
             const unsigned char *p00 = rgba + ((size_t)y0 * pw + x0) * 4, *p10 = rgba + ((size_t)y0 * pw + x1) * 4,
                                 *p01 = rgba + ((size_t)y1 * pw + x0) * 4, *p11 = rgba + ((size_t)y1 * pw + x1) * 4;
+            if (!(p00[3] | p10[3] | p01[3] | p11[3])) continue;
             float c[4];
+            const float a00 = A[p00[3]], a10 = A[p10[3]], a01 = A[p01[3]], a11 = A[p11[3]];
             for (int k = 0; k < 4; k++) {                          /* premultiplied for the filtering */
-                float a00 = p00[3] / 255.0f, a10 = p10[3] / 255.0f, a01 = p01[3] / 255.0f, a11 = p11[3] / 255.0f;
                 if (k == 3) c[3] = (a00 * (1 - ax) + a10 * ax) * (1 - ay) + (a01 * (1 - ax) + a11 * ax) * ay;
                 else c[k] = ((p00[k] * a00) * (1 - ax) + (p10[k] * a10) * ax) * (1 - ay) + ((p01[k] * a01) * (1 - ax) + (p11[k] * a11) * ax) * ay;
             }
@@ -188,12 +260,14 @@ void uid_blit(int dx, int dy, int dw, int dh, const unsigned char* rgba, int pw,
             g_px[i] = v32;
             g_alpha[i] = (unsigned char)(oa * 255.0f + 0.5f);
         }
+    }
+    #undef AT
 }
 
 /* the alpha of a region (drawn pixels in it; the key colour stays transparent) */
 void uid_alpha_rect(int x, int y, int w, int h, int a) {
-    for (int j = y < 0 ? 0 : y; j < y + h && j < g_h; j++)
-        for (int i = x < 0 ? 0 : x; i < x + w && i < g_w; i++) g_alpha[j * g_w + i] = (unsigned char)a;
+    for (int j = y < g_c0y ? g_c0y : y; j < y + h && j < g_h && j < g_c1y; j++)
+        for (int i = x < g_c0x ? g_c0x : x; i < x + w && i < g_w && i < g_c1x; i++) g_alpha[j * g_w + i] = (unsigned char)a;
 }
 
 /* nothing drawn inside an ellipse any more (what was drawn there is cleared: the game's picture shows) */
@@ -201,8 +275,8 @@ void uid_erase_ellipse(int x, int y, int w, int h) {
     GdiFlush();
     const float cx = x + w * 0.5f, cy = y + h * 0.5f, rx = w * 0.5f, ry = h * 0.5f;
     if (rx <= 0 || ry <= 0) return;
-    for (int j = y < 0 ? 0 : y; j < y + h && j < g_h; j++)
-        for (int i = x < 0 ? 0 : x; i < x + w && i < g_w; i++) {
+    for (int j = y < g_c0y ? g_c0y : y; j < y + h && j < g_h && j < g_c1y; j++)
+        for (int i = x < g_c0x ? g_c0x : x; i < x + w && i < g_w && i < g_c1x; i++) {
             const float dx = (i + 0.5f - cx) / rx, dy = (j + 0.5f - cy) / ry;
             if (dx * dx + dy * dy <= 1.0f) { g_px[j * g_w + i] = KEY; g_alpha[j * g_w + i] = 255; }
         }
@@ -221,6 +295,13 @@ const unsigned char* uid_end(void) {
 int uid_begin(int w, int h) { (void)w; (void)h; return 0; }
 void uid_keep(void) {}
 int uid_kept(void) { return 0; }
+void uid_ctx(int k) { (void)k; }
+const unsigned char* uid_pixels(void) { return 0; }
+void uid_clip_off(void) {}
+void uid_part(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
+void uid_keep_part(void) {}
+void uid_base_keep(void) {}
+int uid_base_back(void) { return 0; }
 void uid_restore_rect(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; }
 const unsigned char* uid_end_rect(int x, int y, int w, int h) { (void)x; (void)y; (void)w; (void)h; return 0; }
 void uid_rect(int x, int y, int w, int h, int r, unsigned a, unsigned b, int c) { (void)x; (void)y; (void)w; (void)h; (void)r; (void)a; (void)b; (void)c; }

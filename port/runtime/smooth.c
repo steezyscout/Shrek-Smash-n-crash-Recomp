@@ -20,6 +20,7 @@
    SNC_ITEMSMOOTH=0 (tests): the game's own way. */
 #include "machine.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -102,6 +103,84 @@ bool smooth_mine_sound(CPUState* c) {
             c->pc = 0x80034CD4u; g_snc_hook_goto = 1;              /* not yet: past the sound's start */
             return true;
         }
+    return false;
+}
+
+/* WATER ABOVE (AND BELOW) 60 Hz (2026-12-29, user: "Slow down of water applies more than it should on high framerates"):
+   the physics update 0x8009ADFC runs once a picture: up to two steps of a 60th (r30 counts down from 2), then the water
+   0x80097880 for each body in some. Its lift and the drag on the turning are multiplied by the last step's length
+   [0x80303F64], which is 0 in a picture without a step - but the drag v -= v |v| x 0.025 / 100 x f24 is not: it slowed
+   the kart in every picture, 4 times too much at 240 Hz (and half as much as it should at 30, two steps a picture).
+   Hooks: 0x8009AF18 (before the bodies): two steps ran - the length is both; 0x80098194 (f24 = the drag's scale, about to
+   be compared with 0): no step, no drag; two, twice. At 60 Hz the game's code runs untouched. */
+bool smooth_water_steps(CPUState* c) {
+    u32 vi_get_hz(void);
+    if (vi_get_hz() >= 60 || (s32)c->gpr[30] != 0) return false;
+    const float one = rfl(0x80303F64u);
+    if (one > 0.0f) wfl(0x80303F64u, one * 2.0f);                  /* (set to 0 again after the bodies) */
+    return false;
+}
+bool smooth_water_drag(CPUState* c) {
+    u32 vi_get_hz(void);
+    static int lg = -1; if (lg < 0) { const char* e = getenv("SNC_WATERLOG"); lg = e ? atoi(e) : 0; }   /* (tests) 1 = log, 2 = and as the game does it */
+    const double raw = c->fpr[24];
+    if (vi_get_hz() != 60 && lg != 2) c->fpr[24] = raw * (double)(int)(rfl(0x80303F64u) * 60.0f + 0.5f);
+    if (lg) { const u32 b = (u32)c->gpr[31]; const float x = rfl(b + 0x210), z = rfl(b + 0x218);
+        fprintf(stderr, "water: %.4f %08X speed %.3f drag %.3f of %.3f step %.5f n %u left %.5f%c", (double)g_m.cycles / CPU_HZ, b, sqrtf(x * x + z * z), c->fpr[24], raw, rfl(0x80303F64u), r32(0x80303F60u), rfl(0x80303F6Cu), 10); }
+    return false;
+}
+
+/* THE KART'S STEERING AND ACCELERATION, SMOOTHED PER PICTURE (2026-12-29, user: "can you check if there's more things being
+   applied per picture instead of per game step?"). Found by running saved moments on at 60 / 240 / 960 and comparing the
+   memory, and by counting how often every "x = x * k + ..." of the game's code runs at 60 and 960. The kart's update
+   0x8008FC9C (once a picture, f31 = the picture's time): the smoothed steering car +0x2BC = 0.8 x + 0.2 steering; 0x8008DE08
+   (f31 the same): the smoothed acceleration car +0x180 = 0.9 x + 0.1 (velocity - the last picture's) x 0.5 / time.
+   Both settled n times faster at n x 60 Hz (and half as fast at 30), and as the velocity only changes in a game step
+   (counted at [0x80303F60]) the acceleration jumped between 0 and n times too much. Hooks, none at 60 Hz:
+   0x8008FF54 (f0 = 0.8, f12 = 0.2 loaded): 0.8 to the power of the picture's time in 60ths; 0x8008DE30 (about to test the
+   time against f0): no step since this kart's last one - as if no time had passed; 0x8008DEA0 (f11 = 0.5 / time, f6 = 0.9,
+   f7 = 0.1): the steps' time, and as often as there were steps. */
+static struct { u32 car, step; int n; } g_acc[16]; static int g_accn, g_acck;
+bool smooth_steer(CPUState* c) {
+    u32 vi_get_hz(void);
+    if (vi_get_hz() == 60) return false;
+    const double k = pow(0.8, c->fpr[31] * 60.0);
+    c->fpr[0] = (double)(float)k; c->fpr[12] = (double)(float)(1.0 - k);
+    return false;
+}
+bool smooth_accel_time(CPUState* c) {
+    const u32 car = (u32)c->gpr[29], now = r32(0x80303F60u);
+    int k = 0;
+    while (k < g_accn && g_acc[k].car != car) k++;
+    if (k == g_accn) {
+        if (g_accn < 16) g_accn++; else k = g_acck = (g_acck + 1) % 16;
+        g_acc[k].car = car; g_acc[k].step = now - 1;
+    }
+    const u32 d = now - g_acc[k].step;
+    g_acc[k].step = now; g_acc[k].n = d > 2 ? 2 : (int)d;
+    u32 vi_get_hz(void);
+    if (vi_get_hz() != 60 && !d) c->fpr[0] = 1e30;
+    return false;
+}
+bool smooth_accel(CPUState* c) {
+    u32 vi_get_hz(void);
+    if (vi_get_hz() == 60) return false;
+    for (int k = 0; k < g_accn; k++)
+        if (g_acc[k].car == (u32)c->gpr[29] && g_acc[k].n > 0) {
+            const int n = g_acc[k].n;
+            c->fpr[11] = c->fpr[11] * c->fpr[31] * 60.0 / n;
+            if (n == 2) { c->fpr[6] = c->fpr[6] * c->fpr[6]; c->fpr[7] = 1.0 - c->fpr[6]; }
+        }
+    return false;
+}
+
+/* A BOT'S DECISION DELAY (2026-12-29, the same check): the bots' update 0x8016AD48 (once a picture) adds 0.1 to bot +0x50 while
+   a yes / no of its is wanted, takes 0.1 off while it is not, and changes its mind (+0x40) at over 0.65 / under 0.35: 50 - 120 ms
+   at 60 pictures a second, 16 times quicker at 960. Hook 0x8016B160 (f13 = the 0.1): the picture's share of a 60th. */
+bool smooth_bot_decide(CPUState* c) {
+    u32 vi_get_hz(void);
+    const u32 hz = vi_get_hz();
+    if (hz != 60 && hz) c->fpr[13] = (double)(float)(c->fpr[13] * 60.0 / hz);
     return false;
 }
 

@@ -95,9 +95,13 @@ def in_use(exe):
 
 
 def _back(out, prev, rels):
-    """Puts back what a swap moved to prev; what the swap brought is dropped into prev/dropped."""
+    """Puts back what a swap moved to prev; what the swap brought is dropped into prev/dropped (also files the version
+    before did not have: swap.json's list 'added')."""
+    added = (load(os.path.join(prev, 'swap.json')) or {}).get('added', [])
     for rel in reversed(rels):
         old, dst = os.path.join(prev, 'old', rel), os.path.join(out, rel)
+        if rel in added and os.path.exists(dst):
+            move(dst, os.path.join(prev, 'dropped', rel))
         if os.path.exists(old):
             if os.path.exists(dst):
                 move(dst, os.path.join(prev, 'dropped', rel))
@@ -123,7 +127,8 @@ def swap(out, new, rels, prev):
     if os.path.exists(prev):
         raise RuntimeError('cannot remove %s' % prev)
     os.makedirs(prev)
-    save(os.path.join(prev, 'swap.json'), {'files': rels, 'done': False})
+    added = [rel for rel in rels if not os.path.exists(os.path.join(out, rel))]
+    save(os.path.join(prev, 'swap.json'), {'files': rels, 'added': added, 'done': False})
     n = 0
     try:
         for rel in rels:
@@ -136,7 +141,7 @@ def swap(out, new, rels, prev):
         _back(out, prev, rels[:n])
         remove(prev)
         raise
-    save(os.path.join(prev, 'swap.json'), {'files': rels, 'done': True})
+    save(os.path.join(prev, 'swap.json'), {'files': rels, 'added': added, 'done': True})
 
 
 def undo(out, prev):

@@ -14,7 +14,8 @@ You need:
 How to make it:
   1. Drag your .iso onto Patch.cmd (or start Patch.cmd and drag the .iso into its window, then press Enter).
   2. Wait: it copies the game files, recompiles the game code and compiles it (several minutes; the
-     compiling step uses all your processor cores).
+     compiling step uses all your processor cores). Last it prepares the graphics for this PC's graphics card, so
+     the first start does not have to. You can leave the PC alone meanwhile.
   3. The game is now in the folder "Shrek SnC PC" next to Patch.cmd. Start it with Play.cmd there.
      The disc image is not needed any more. You can move that folder anywhere.
 
@@ -39,7 +40,9 @@ Playing:
   - Keyboard: W = gas, S = brake / reverse, A / D = steer, N = attack, M = use item, Space = jump,
     Left Shift = look back, Esc = pause, C = X, I/J/K/L = C-stick, T/F/G/H = D-pad,
     Tab (hold) = fast forward. A gamepad works too.
-  - Options > Video: refresh rate, widescreen, resolution, texture filtering. Options > Controls: remap keys / pad.
+  - Options > Video: framerate limit, widescreen, resolution, texture filtering. Options > Controls: remap keys / pad.
+  - "Preparing graphics" with a bar at the start: the game does this once more after a new graphics card or
+    driver, or when the folder was copied to another PC.
   - Your save game is memcard_a.raw in the game folder.
   - Play.cmd's own text lists command-line options.
   - Custom tracks and characters (for example made with the SnC Track Editor) go into the mods folder of the game:

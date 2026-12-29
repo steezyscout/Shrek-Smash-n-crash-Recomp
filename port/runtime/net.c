@@ -1634,7 +1634,8 @@ static bool free_tick(u64 t) {
         if (due > now + 200000) { h0 = now; g0 = g; due = now; }      /* (the clock jumped: start again) */
         else if (now > due + 200000) { h0 = now; g0 = g; due = now; } /* behind: do not try to catch up */
     }
-    if (now > due + 50000) st_late++;
+    { extern int g_top; bool gfx_has_window(void); if (g_mgr && g_top && gfx_has_window()) due = 0; }   /* (vi_loop_top waited, before the input was taken) */
+    if (due && now > due + 50000) st_late++;
     while ((now = ns_now_us()) < due) { if (due - now > 2000) Sleep(1); free_receive(); }
     {   static u64 last_us; if (last_us) { double ms = (double)(now - last_us) / 1000.0; if (ms > 25) st_slow++; if (ms > st_worst_ms) st_worst_ms = ms; } last_us = now; }
     apply_input(in);

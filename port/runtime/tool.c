@@ -334,7 +334,7 @@ u32 tool_player_entity(u32 k) {
 #define player_kart tool_player_kart
 #define player_entity tool_player_entity
 static u32 pad_word(void) { u32 pad = r32(PAD_PTR); return ok(pad, 0x24) ? r32(pad + 0x20) : 0; }   /* buttons << 16 | stick x << 8 | y */
-static void say(const char* m) { extern u32 g_game_frame; snprintf(g_cheat_msg, sizeof g_cheat_msg, "%s", m); g_msg_until = g_game_frame + 150; }
+static void say(const char* m) { snprintf(g_cheat_msg, sizeof g_cheat_msg, "%s", m); g_msg_until = TOOL_T60 + 150; }
 
 /* NOCLIP (noclip.py): the kart's collision list holds only the wheel rays ([rays, sphere], count 1), so the body
    sphere hits nothing while the wheels still ride on floors; off: [sphere, rays], count 2 */
@@ -447,8 +447,8 @@ static void fairy_timetrial(u32 p) {
     }
     if (!want) return;
     static u32 tried;                                                   /* (a whole-RAM scan: at most once a second) */
-    if (!g_fd_tt_tmpl && g_game_frame - tried < 60) return;
-    tried = g_game_frame;
+    if (!g_fd_tt_tmpl && TOOL_T60 - tried < 60) return;
+    tried = TOOL_T60;
     if (!fairy_find()) return;
     if (!g_fd_tt_tmpl) { g_fd_tt_tmpl = g_fd_tmpl; g_fd_tt_amount = r32(g_fd_tmpl + 0x68); }
     wf(g_fd_tmpl + 0x68, 100000.0f);
@@ -457,15 +457,15 @@ static void fairy_frame(void) {
     extern u32 g_game_frame;
     u32 p = player_entity(g_me_kart);
     fairy_timetrial(p);
-    if (g_fd_pending && g_game_frame - g_fd_wait > 30) { g_fd_pending = 0; say("The game did not take it (paused?)"); }
+    if (g_fd_pending && TOOL_T60 - g_fd_wait > 30) { g_fd_pending = 0; say("The game did not take it (paused?)"); }
     bool ask = g_fd_ask != 0;
-    bool keep = g_tool.fd_endless && p && r32(p + 0xAA0) == 1 && r32(p + 0xAF4) == 0 && g_game_frame - g_fd_last >= 60;
+    bool keep = g_tool.fd_endless && p && r32(p + 0xAA0) == 1 && r32(p + 0xAF4) == 0 && TOOL_T60 - g_fd_last >= 60;
     if ((!ask && !keep) || g_fd_pending) return;
     g_fd_ask = 0;
-    g_fd_last = g_game_frame;
+    g_fd_last = TOOL_T60;
     if (!p) { say("Start a race first"); return; }
     if (!fairy_find()) { say("No item box found on this track"); return; }
-    g_fd_pending = p; g_fd_inf = g_tool.fd_endless; g_fd_wait = g_game_frame;
+    g_fd_pending = p; g_fd_inf = g_tool.fd_endless; g_fd_wait = TOOL_T60;
 }
 u32 tool_call_guest(CPUState* c, u32 func, const u32* args, int n) {    /* (behaviours.c call_guest_saved): r3 after */
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
@@ -498,12 +498,12 @@ static void fairy_give(CPUState* c, u32 p) {
    (single player: the game's own item box code) */
 static u32 g_sg_item;
 static void spgive_frame(void) {
-    static u8 it[16]; static int n = -1, ev = 90, k; static u32 last; extern u32 g_game_frame;
+    static u8 it[16]; static int n = -1, ev = 90, k; static u32 last; 
     if (n < 0) { const char* e = getenv("SNC_SPGIVE"); n = 0; while (e && *e >= '0' && *e <= '9' && n < 16) { char* q; it[n++] = (u8)strtoul(e, &q, 10); e = q; if (*e == ',') e++; else break; } if (e && *e == ':') ev = atoi(e + 1); }
     if (!n || g_fd_pending) return;
     u32 p = player_entity(g_me_kart);
-    if (!p || r32(p + 0xAA0) != 1 || r32(p + 0xAF4) != 0 || g_game_frame - last < (u32)ev || !fairy_find()) return;
-    last = g_game_frame; g_sg_item = it[k++ % n]; g_fd_pending = p; g_fd_inf = false; g_fd_wait = g_game_frame;
+    if (!p || r32(p + 0xAA0) != 1 || r32(p + 0xAF4) != 0 || TOOL_T60 - last < (u32)ev || !fairy_find()) return;
+    last = TOOL_T60; g_sg_item = it[k++ % n]; g_fd_pending = p; g_fd_inf = false; g_fd_wait = TOOL_T60;
 }
 static void cheats_frame(void) {
     g_me_kart = player_kart();
@@ -514,7 +514,7 @@ static void cheats_frame(void) {
     if (on && g_tool.freefly) freefly_frame();
     if (on) fairy_frame(); else g_fd_ask = 0;
     game_frame();
-    {   extern u32 g_game_frame; if (g_cheat_msg[0] && (s32)(g_game_frame - g_msg_until) > 0) g_cheat_msg[0] = 0; }
+    {   if (g_cheat_msg[0] && (s32)(TOOL_T60 - g_msg_until) > 0) g_cheat_msg[0] = 0; }
     {   static int lg = -1; extern u32 g_game_frame; if (lg < 0) lg = getenv("SNC_TOOLLOG") != NULL;
         u32 k = g_me_kart, p = player_entity(k), lst, arr, n = 0, chs[2];
         if (lg && k && g_game_frame % 60 == 0) {

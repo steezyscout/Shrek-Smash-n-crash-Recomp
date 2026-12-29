@@ -157,7 +157,7 @@ static void kart_hit(int ki, u32 kart, int pi) {
     for (int i = 0; i < 3; i++) v[i] = (qw[i] - q0[i]) * STEP;       /* the hull's speed there */
     const float sp = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
     if (sp < MIN_SPEED) return;
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     const bool fresh = now >= g_k[ki].hit[pi] + 15;               /* (once a quarter second: the rest only put out) */
     float kv[3] = {rfl(kart + 0x210), rfl(kart + 0x214), rfl(kart + 0x218)};
     const float u[3] = {v[0] / sp, v[1] / sp, v[2] / sp};
@@ -187,7 +187,7 @@ void movehit_controls(CPUState* c) {
     bool any = false;
     for (int i = 0; i < g_n && !any; i++) any = !strcmp(g_mv[i].level, lv);
     if (!any) return;
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     const bool newrace = k0 != g_karts_at || strcmp(lv, g_lv) != 0;
     bool bad = false;
     for (int i = 0; i < g_np && !bad; i++) bad = r32(g_p[i].ent) != WA_CLASS || r32(g_p[i].body + 4) != PART_TYPE;

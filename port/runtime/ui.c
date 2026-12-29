@@ -113,6 +113,28 @@ static void my_hat_set(int h) {
     hats_set_player(me >= 0 ? me : 0, g_my_hat);
     if (me >= 0) { void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); }
 }
+/* CHARACTER AND PROFILE WITHOUT UP AND DOWN (2026-12-29, user: "Remove the ability to press up when picking the profile, this way
+   you don't accidentally press up to go back to character select", then "in character select screen, make it so pressing down or
+   up doesn't go down to select the profile. Also Down currently wraps around"): the game's character and its SELECT PROFILE are two
+   rows of one menu (the selector's +0xA8 / +0xAC), Up and Down went from one to the other, round both ends. Only Select goes on
+   and only Back goes back. input.c takes Up / Down (the buttons and the stick) out while this says yes: while one of the two
+   rows has the focus (+0x194), so a prompt over them keeps its own */
+static u32 cs_selector(int player);
+static bool g_cs_up;
+bool ui_cs_rows_on(int p) {
+    if (!g_cs_up) return false;
+    const u32 e = cs_selector(p & 3);
+    bool on = false;
+    for (int k = 0; e && k < 2; k++) { const u32 b = rd32(e + 0xA8 + 4 * k); if (b >= 0x80000000u && b < SNC_GRAM_END && (rd32(b + 0x194) & 0x40000000u)) on = true; }
+    static int lg = -1; if (lg < 0) lg = getenv("SNC_PICKLOG") != NULL;          /* (tests) */
+    if (lg && e) {
+        static u32 was[4][5]; const u32 v[5] = {rd32(e + 0xCC), rd32(e + 0xD4), rd32(e + 0xC4), rd32(e + 0xD8), (rd32(e + 0x1E4) >> 30) | (u32)on << 4};
+        if (memcmp(was[p & 3], v, sizeof v)) { memcpy(was[p & 3], v, sizeof v);
+            fprintf(stderr, "picklog: field %llu P%d %s, character %d, profile %d %d, ready %u, rows %d%c", (unsigned long long)vi_fields(), (p & 3) + 1,
+                    v[0] == 0x8032BE70u ? "PROFILE" : v[0] == 0x8032BE64u ? "CHARACTER" : "?", (int)v[1], (int)v[2], (int)v[3], v[4] & 3, on, 10); }
+    }
+    return on;
+}
 /* players 2-4 of a local game: A on a character opens the hat step, Left / Right choose, A gives the character to the
    game, B back to the characters */
 u16 ui_cs_filter(int p, u16 b) {
@@ -297,7 +319,11 @@ static void cs_slots(CPUState* c) {
         if (getenv("SNC_INPUTLOG")) fprintf(stderr, "cs: field %llu P%d %s, selector %08X%c", (unsigned long long)vi_fields(), p + 1, want ? "in" : "out", e, 10);
     }
 }
-unsigned ui_confirm_buttons(void) { return btn_live(rd32(FOCUS_PTR)) ? GC_A : (GC_A | GC_START); }
+static u32 remap_title(void); static u32 video_title(void);
+/* (the port's own pages, Video and Remap: their game screen has only a title, nothing with the focus - Enter on a row was A + START
+   there, and START closed the race's pause menu: user 2026-12-29 "Pressing "Return" key on controller remap screen when remapping
+   the keyboard, unpauses and closes the menu") */
+unsigned ui_confirm_buttons(void) { return btn_live(rd32(FOCUS_PTR)) || remap_title() || video_title() ? GC_A : (GC_A | GC_START); }
 static u32 remap_title(void) {
     for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i]) && rd32(g_btns[i] + 0x104) == T_REMAP_TITLE) return g_btns[i];
     return 0;
@@ -514,6 +540,30 @@ static void remap_row_pics(int k, float cy, bool sel) {
     if (g_capture != k) {
         if (g_mode == 1) keycap(g_key_bind[act] > 0 ? input_key_name(g_key_bind[act]) : "--", 460, y, 0xF2F4F8);
         else pad_icon(g_pad_bind[act], 460, y, act);
+    }
+}
+
+/* GAS AND STICK UP ON ONE KEY (user 2026-12-29: "it should have an animated exclamation point and when you hover over it, it says ..."):
+   a mark that beats beside the two rows' keys, and what it means beside the banner while the mouse is on a mark or one of the
+   two rows was chosen with the keys. Drawn as the page's moving part (ui_page.c page_moving). */
+#define WM_X 492.0f
+static bool g_warn_tip, g_warn_keys;                          /* the text is shown; the row was chosen without the mouse */
+static bool remap_clash(void) { return g_mode == 1 && g_key_bind[ACT_A] > 0 && g_key_bind[ACT_A] == g_key_bind[ACT_STICK_UP]; }
+static int row_of(int act) { for (int i = 0; i < NROWS; i++) if (ROWS[i].act == act) return remap_top() + i; return -1; }
+static void clash_mark(int k, float cy, bool sel) {
+    (void)sel;
+    const int a = row_of(ACT_STICK_UP), b = row_of(ACT_A);
+    if (k == a || k == b) {
+        const float t = (float)((double)(vi_time60() % 60) / 60.0), beat = t < 0.5f ? sinf(t * 2.0f * 3.14159265f) : 0.0f;
+        const float r = 7.5f + 1.6f * beat; const int x = (int)((WM_X - r) * S), y = (int)((cy - r) * S), w = (int)(2 * r * S);
+        uid_ellipse(x, y, w, w, beat > 0.5f ? 0xFFD040u : 0xFFB020u, 0x5A2A00u, 2);
+        uid_text(x, y - 1, w, w, "!", (int)(r * 2.9f), 1, 0x5A1400u, 1, 0);
+    }
+    if (k == b && g_warn_tip) {
+        static const char* const T[6] = {"Having Gas and Stick Up", "bound to the same key", "makes turning worse:", "Stick Up will counter", "steer."};
+        const int x = 508, y = (int)(cy - 58.0f);
+        uid_rect(x * S, y * S, 128 * S, 76 * S, 5 * S, 0x1E2128u, 0xFFB020u, 2);
+        for (int i = 0; i < 5; i++) uid_text((x + 2) * S, (y + 5 + 13 * i) * S, 124 * S, 13 * S, T[i], 20, 1, 0xF4F0E0u, 1, 0);
     }
 }
 
@@ -848,7 +898,10 @@ static void ui_hide(void) { if (!closing) gfx_ui_overlay(NULL, 0, 0, false); }
 void settings_remap_refresh(CPUState* c);
 int settings_video_n(void); void settings_video_text(int k, char* s, size_t n); void settings_video_change(int k, int d);
 void ui_button_update(CPUState* c) {
-    if (getenv("SNC_DTLOG") && !g_from_vi) { static u64 lf; if (vi_fields() - lf >= 60) { lf = vi_fields(); fprintf(stderr, "dtlog: field %llu button f1 %.6f%c", (unsigned long long)lf, c->fpr[1], 10); } }   /* (tests) */
+    static int dtlog = -1;                                    /* (looked up once: this runs for every button in every frame, and
+                                                                 getenv here was 16 % of the game thread) */
+    if (dtlog < 0) dtlog = getenv("SNC_DTLOG") != NULL;
+    if (dtlog && !g_from_vi) { static u64 lf; if (vi_fields() - lf >= 60) { lf = vi_fields(); fprintf(stderr, "dtlog: field %llu button f1 %.6f%c", (unsigned long long)lf, c->fpr[1], 10); } }   /* (tests) */
     static u64 last;
     u64 f = vi_fields();
     if (f == last) return;
@@ -905,7 +958,7 @@ void ui_button_update(CPUState* c) {
     bool rclick = (mb & SDL_BUTTON_RMASK) && !(pmb & SDL_BUTTON_RMASK);
     pmx = mx; pmy = my; pmb = mb;
     static u64 last_move;
-    if (moved) last_move = f;
+    if (moved) last_move = vi_time60();                       /* (60ths of a second, not pictures: the rate varies) */
     /* the mouse moved or clicked: keyboard and mouse are in use (the prompts, the pickers' arrows) - user 2026-11-28:
        "moving the cursor should make the arrows appear and switch to keyboard mode" */
     if (host && has_mouse && (moved || click || rclick) && pmx >= 0) { void input_set_last_device(int); input_set_last_device(1); }
@@ -923,7 +976,7 @@ void ui_button_update(CPUState* c) {
     if (dev != prompt_dev) { prompt_dev = dev; draw_prompts(dev); g_dirty = true; }
     /* the cursor: shown in menus while the mouse is used */
     static int shown = -1;
-    int want = (!race && f - last_move < 60 * 4) || ovl_open();   /* (the SnC tool panel needs the cursor) */
+    int want = (!race && vi_time60() - last_move < 60 * 4) || ovl_open();   /* (the SnC tool panel needs the cursor) */
     if (host && want != shown) { shown = want; if (want) SDL_ShowCursor(); else SDL_HideCursor(); }
 
     /* THE PORT-DRAWN PAGES (ui_page.c): Options > Video (its title, id 51) and Remap Controls (the remap title, 169)
@@ -937,11 +990,10 @@ void ui_button_update(CPUState* c) {
     {   /* a screen's title is live for one field as it opens, then gone for about 16 (the screen change), then for
            good: showing the page at once flashed it (user 2026-11-26) - it shows once its title has been live a few
            fields in a row (it goes at once) */
-        static int cand = -1, n;
+        static int cand = -1; static u64 since;        /* (60ths of a second: at a high framerate a step of the game is many fields) */
         int raw = pk ? pk : vis ? 3 : 0;
-        if (raw != cand) { cand = raw; n = 0; }
-        else if (n < 1000) n++;
-        if (raw && n < 3) pk = 0, vis = false;
+        if (raw != cand) { cand = raw; since = vi_time60(); }
+        if (raw && vi_time60() - since < 3) pk = 0, vis = false;
     }
     if (g_op) { pk = g_op == 3 ? 1 : g_op == 4 ? 2 : 5; vis = false; }   /* (the online pause's pages) */
     static int shown_pk;
@@ -953,6 +1005,7 @@ void ui_button_update(CPUState* c) {
         if (pk == 2) g_bind_player = input_page_player(&g_mode);   /* (a local game's pause: the player who opened it) */
         if (pk) { if (!g_op) g_sel = 0; g_capture = -1; g_note[0] = 0; g_dirty = true; }
         else if (!vis) ui_hide();
+        if (!pk) { void page_forget(void); page_forget(); }
     }
     if (vis != g_visible) {
         g_visible = vis;
@@ -996,6 +1049,7 @@ void ui_button_update(CPUState* c) {
         float step = pk == 1 ? 28.0f : pk == 5 ? (g_op == 6 ? 48.0f : 34.0f) : remap_step(), sc = pk == 1 ? 0.62f : pk == 5 ? 0.8f : g_mode == 2 ? 0.52f : 0.55f;
         int n = pk == 1 ? settings_video_n() : pk == 5 ? (g_op == 7 || g_op == 8 ? 2 : 4) : remap_n();   /* (controls: Player, Device, the actions, Reset; 5: the online pause's lists) */
         { static int tst = -1; if (tst < 0) { const char* e = getenv("SNC_PAGESEL"); tst = e ? atoi(e) : 0; } if (tst && g_dirty) g_sel = tst % n; }   /* (tests) */
+        bool sel_only = false;                                         /* (redrawn for another chosen row, nothing else) */
         if (!input_capturing()) {
             int sel = g_sel, d = 0;
             /* (held: again after 0.4 s, 10 a second - as the game's menus, input.c menu_repeat) */
@@ -1019,9 +1073,21 @@ void ui_button_update(CPUState* c) {
             if (tb_drag >= 0) sel = tb_drag;
             else if (op_drag >= 0) sel = op_drag;
             else if (moved && hover >= 0) sel = hover;
-            if (sel != g_sel) { g_sel = sel; g_dirty = true; }
+            if (sel != g_sel) { g_sel = sel; if (!g_dirty) sel_only = true; g_dirty = true; }
             bool act = key_edge(SDL_SCANCODE_RETURN, ks) || key_edge(SDL_SCANCODE_KP_ENTER, ks) || key_edge(SDL_SCANCODE_SPACE, ks) ||
                        (pedge & 4) || (click && hover >= 0);
+            /* a click on a value row's black arrow is Left / Right (user 2026-12-29: "Make black arrows to adjust settings in custom
+               menus work with mouse"); elsewhere on the row it is A, as before. (the trigger rows and the Sound page's device: below) */
+            if (click && hover >= 0 && (pk == 1 || (pk == 2 && hover < remap_top())) && (gx < 176 || gx >= 464)) { act = false; d = gx < 320 ? -1 : 1; }
+            if (pk == 2 && remap_clash()) {
+                const int wa = row_of(ACT_STICK_UP), wb = row_of(ACT_A);
+                if (moved || click) g_warn_keys = false; else if (sel_only) g_warn_keys = true;
+                bool on = g_warn_keys && (g_sel == wa || g_sel == wb);
+                if (has_mouse && gx >= WM_X - 14 && gx < WM_X + 14)
+                    for (int q = 0; q < 2; q++) { const float wy = Y0 + step * (float)(q ? wb : wa); if (gy >= wy - 11 && gy < wy + 11) on = true; }
+                g_warn_tip = on;
+            } else g_warn_tip = false;
+            if (act || d || click || rclick) sel_only = false;
             if (getenv("SNC_MOUSELOG") && (act || d || click))       /* (tests) */
                 fprintf(stderr, "pagelog: field %llu pk %d mouse (%.0f %.0f) hover %d sel %d act %d d %d%c", (unsigned long long)f, pk, gx, gy, hover, g_sel, act, d, 10);
             /* (Esc / the pad's Start: the pause key - the whole online pause closes, on any of its pages; Backspace, B,
@@ -1073,6 +1139,7 @@ void ui_button_update(CPUState* c) {
                 if (v != *p) {
                     if (g_sel == tb0) input_trigger_points(v, g_trig_release);
                     else input_trigger_points(g_trig_press, v);
+                    if (!g_dirty) sel_only = true;                  /* (its text and bar) */
                     changed = true; g_note[0] = 0; g_dirty = true;
                 } else if (changed && !hd && tb_drag < 0) { changed = false; settings_save(); }   /* (let go: kept) */
             }
@@ -1097,6 +1164,13 @@ void ui_button_update(CPUState* c) {
         if (pk == 2) {                                              /* (Device changed the rows' number) */
             n = remap_n(); step = remap_step(); sc = g_mode == 2 ? 0.52f : 0.55f;
             if (remap_trig() && trig_bar_moved()) g_bars_dirty = true;
+            if (remap_clash()) {                                    /* (the mark's beat: 30 pictures a second at most) */
+                static u64 at; static bool tip; const u64 t = vi_time60() / 2;
+                void page_moving_width(float x1);
+                if (tip != g_warn_tip || t != at) { at = t; g_bars_dirty = true; }
+                page_moving_width(tip || g_warn_tip ? 640.0f : WM_X + 12.0f);
+                tip = g_warn_tip;
+            }
         }
         if (!g_dirty && g_bars_dirty && (pk == 2 || (pk == 5 && g_op == 6))) {     /* (only a volume changed: the bars alone) */
             bool page_redraw_moving(void);
@@ -1140,7 +1214,10 @@ void ui_button_update(CPUState* c) {
             if (pk == 5 && g_op == 6) page_moving(op_bar, 2, OPB_X - 14.0f, OPB_X + OPB_W + 14.0f, 21.0f - 11.0f, 21.0f + 11.0f);
             void page_moving_from(int first);
             if (pk == 2 && remap_trig()) { page_moving(trig_bar, remap_top() + NROWS + 2, TB_X - 6.0f, TB_X + TB_W + 4.0f, -9.0f, 9.0f); page_moving_from(remap_top() + NROWS); }
+            if (pk == 2 && remap_clash()) { page_moving(clash_mark, row_of(ACT_A) + 1, WM_X - 12.0f, 640.0f, -62.0f, 20.0f); page_moving_from(row_of(ACT_STICK_UP)); }
             const u64 t0 = SDL_GetTicksNS();
+            void page_same_extra(bool same);
+            page_same_extra(sel_only);
             page_draw(rows, arrows, n, g_sel, Y0, step, sc, pk == 2 ? remap_row_pics : NULL);
             if (getenv("SNC_UITIME")) fprintf(stderr, "uitime: page %.3f ms%c", (SDL_GetTicksNS() - t0) / 1e6, 10);   /* (tests) */
         }
@@ -1486,7 +1563,7 @@ void ui_button_update(CPUState* c) {
                     g_other_hat = me >= 0 && net_mgr_players() == 2 ? hats_of_player(1 - me) : -1;
                     g_other_cx = me == 0 ? 462.0f : 180.0f; }
                 {   int net_mgr_me(void); static u64 sent;                   /* (online: told again now and then) */
-                    if (net_mgr_me() >= 0 && f - sent > 180) { sent = f; void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); } }
+                    if (net_mgr_me() >= 0 && vi_time60() - sent > 180) { sent = vi_time60(); void netmgr_send_hat(int hat); netmgr_send_hat(g_my_hat); } }
             }
             static u64 lab_shown; u64 lab_sig = 0;
             {   /* local multiplayer: the other players' hats (g_hats), and every panel's middle for the hats' models */
@@ -1546,7 +1623,7 @@ void ui_button_update(CPUState* c) {
                shows once that screen has been up a few fields and goes only when it has been gone a while: a screen's
                buttons drop out for a field when the highlight moves (user 2026-11-28: "Exit button flickers every time
                a new menu item is highlighted") */
-            static int mm_n, mm_gone, mm_on;
+            static int mm_n, mm_gone, mm_on, mm_main;
             {
                 int have = 0;
                 for (int i = 0; i < g_nbtns; i++) if (btn_live(g_btns[i])) {
@@ -1556,11 +1633,12 @@ void ui_button_update(CPUState* c) {
                 const bool here = (have & 7) == 7 || (have & 56) == 56;
                 if (here) { mm_gone = 0; if (mm_n < 1000) mm_n++; } else { mm_n = 0; if (mm_gone < 1000) mm_gone++; }
                 const int was_on = mm_on;
+                if (here) mm_main = (have & 7) == 7;           /* (the version is shown on the main menu only) */
                 if (mm_n >= 4) mm_on = 1;
                 else if (mm_gone >= 8) mm_on = 0;
                 if (mm_on != was_on && getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu Quit To Desktop %s%c", (unsigned long long)f, mm_on ? "shown" : "hidden", 10);
             }
-            bool page_quit_at(float x, float y); void page_quit_draw(bool hot, float at); float gfx_ui_wide(void);
+            bool page_quit_at(float x, float y); void page_quit_draw(bool hot, float at, bool version); float gfx_ui_wide(void);
             static bool quitting; static u64 q0;
             const bool mm = !pk2 && (mm_on || quitting);
             const bool qhot = mm && ((has_mouse && page_quit_at(gx, gy)) || quitting);
@@ -1592,19 +1670,23 @@ void ui_button_update(CPUState* c) {
             float at = ak ? (float)((double)(g_m.cycles - a0) / ((double)CPU_HZ * 0.2)) : 1.0f;
             if (at >= 1.0f) { ak = 0; at = 1.0f; }
             const bool anim = ak != 0;
-            if (want != ta_shown || lab_sig != lab_shown || anim || anim_was || quitting) {
+            /* (an arrow's press: 120 pictures a second at most - each is drawn whole) */
+            static u64 drawn_at; const bool soon = (anim || quitting) && want == ta_shown && lab_sig == lab_shown && g_m.cycles - drawn_at < CPU_HZ / 120;
+            if (!soon && (want != ta_shown || lab_sig != lab_shown || anim || anim_was || quitting)) {
+                drawn_at = g_m.cycles; const u64 ut0 = SDL_GetTicksNS();
                 lab_shown = lab_sig;
                 if (want != ta_shown && getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu arrows %s (picker %d)%c", (unsigned long long)f, pk2 ? "shown" : "hidden", pk2, 10);
                 ta_shown = want;
                 if (pk2 || hshow >= 0) picker_draw(step ? 0 : pk2, hot, ak, at, hshow, step, sk_show);
-                else if (mm) page_quit_draw(qhot, qat);
+                else if (mm) page_quit_draw(qhot, qat, mm_main);
                 else if (g_snd_key) {
                     const char* nl[10]; for (int k = 0; k < 10; k++) nl[k] = g_dd_names[k];
                     page_sound_draw(g_snd_text, g_sd != 0, (g_snd_key >> 2) & 1, g_dd != 0, nl, g_dd_n, (g_snd_key >> 8), g_dd_cur);
                 }
                 else ui_hide();
+                if (getenv("SNC_UITIME")) fprintf(stderr, "uitime: menu %.3f ms%c", (SDL_GetTicksNS() - ut0) / 1e6, 10);   /* (tests) */
             }
-            anim_was = anim;
+            if (!soon) anim_was = anim;
         }
         if (click && !input_capturing()) {
             if (getenv("SNC_PICKLOG")) fprintf(stderr, "picklog: field %llu click at (%.0f %.0f) row %08X focus %08X%c", (unsigned long long)f, gx, gy, hit, rd32(FOCUS_PTR), 10);
@@ -1760,15 +1842,25 @@ static void hat_badge(int h, float x, float y) {
 static void hud_hats_tick(bool off) {
     static u64 sig_shown = 0, last_ns;
     static bool shown;
-    float xy[16], depth[8]; int hat[8], n = 0;
+    float xy[40], depth[20]; int hat[20], n = 0, nh;              /* (nh: the race's icons; after them the finish's, smaller) */
+    int netmgr_result_icons(float* xy, int* hat, int max);
     int netmgr_hud_icons(float* xy, int* hat, float* depth, int max); void netmgr_icon_probe(void);
     netmgr_icon_probe();
     if (off) { shown = false; sig_shown = 0; return; }              /* (the pause's pages have the overlay) */
     n = netmgr_hud_icons(xy, hat, depth, 8);
+    {   /* the race's pause menu: the game does not draw its icons then (the widgets do not say so): the race's update
+           counter stands still (online the race goes on, and so do the icons) */
+        static u32 tick; static u64 since; const u32 t = rd32(0x803EE16Cu);
+        bool net_in_session(void);
+        if (t != tick) { tick = t; since = vi_time60(); }
+        if (vi_time60() - since > 2 && !net_in_session()) n = 0;
+    }
     {   /* split screen: the icons are on the middle line, which stays the picture's middle in widescreen (one player:
            at the left edge, where they keep their distance) */
         int input_local_players(void); float gfx_ui_wide(void);
-        if (input_local_players()) for (int i = 0; i < n; i++) xy[2 * i] += 320.0f * (gfx_ui_wide() - 1.0f); }
+        if (input_local_players()) for (int i = 0; i < n; i++) xy[2 * i] += 320.0f * (gfx_ui_wide() - 1.0f);
+        nh = n; n += netmgr_result_icons(xy + 2 * n, hat + n, 12);
+        for (int i = nh; i < n; i++) { depth[i] = -1.0f - i; xy[2 * i] += 320.0f * (gfx_ui_wide() - 1.0f); } }
     u64 sig = 1469598103934665603ull; bool any = false;
     for (int i = 0; i < n; i++) {                                   /* (every icon: one without a hat can cover a hat) */
         if (hat[i] > 0) any = true;
@@ -1777,7 +1869,8 @@ static void hud_hats_tick(bool off) {
     if (!any) { if (shown) { shown = false; sig_shown = 0; gfx_ui_overlay(NULL, 0, 0, false); } return; }
     if (shown && sig == sig_shown) return;
     const u64 now = SDL_GetTicksNS();
-    if (shown && now - last_ns < 16000000ull) return;
+    static int probe = -1; if (probe < 0) probe = getenv("SNC_ICONPROBE") != NULL;   /* (tests: runs without real time) */
+    if (shown && now - last_ns < 16000000ull && !probe) return;
     last_ns = now;
     static int ut = -1; if (ut < 0) ut = getenv("SNC_UITIME") != NULL;   /* (tests) */
     float gfx_ui_wide(void); void gfx_ui_overlay_full(const u8* bgra, int w, int h, bool on);
@@ -1786,16 +1879,16 @@ static void hud_hats_tick(bool off) {
     /* back to front, as the game draws the icons (the higher depth first): an icon that passes over another one mid
        slide (closer than a row) covers that one's hat - its circle cleared before its own hat is drawn; hats of icons
        at rest keep poking out between the rows */
-    int ord[8]; for (int i = 0; i < n; i++) ord[i] = i;
+    int ord[20]; for (int i = 0; i < n; i++) ord[i] = i;
     for (int a = 1; a < n; a++) for (int b = a; b > 0 && depth[ord[b]] > depth[ord[b - 1]]; b--) { int t = ord[b]; ord[b] = ord[b - 1]; ord[b - 1] = t; }
     void uid_erase_ellipse(int x, int y, int w, int h);
     for (int a = 0; a < n; a++) {
         const int i = ord[a];
         bool over = false;
-        for (int b = 0; b < a; b++) { const int j = ord[b];
+        for (int b = 0; b < a && i < nh; b++) { const int j = ord[b];
             if (fabsf(xy[2 * j] - xy[2 * i]) < 10.0f && fabsf(xy[2 * j + 1] - xy[2 * i + 1]) < 36.0f) over = true; }
         if (over) { const float R = 18.5f; uid_erase_ellipse((int)((xy[2 * i] - R) * S), (int)((xy[2 * i + 1] - R) * S), (int)(2 * R * S), (int)(2 * R * S)); }
-        if (hat[i] > 0) hat_badge(hat[i], xy[2 * i], xy[2 * i + 1]);
+        if (hat[i] > 0) hat_badge(hat[i], xy[2 * i], xy[2 * i + 1] + (i < nh ? 0.0f : 3.0f));
     }
     gfx_ui_overlay_full(uid_end(), W, H, true);
     shown = true; sig_shown = sig;

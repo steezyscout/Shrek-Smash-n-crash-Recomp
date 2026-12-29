@@ -412,24 +412,28 @@ static void ways_switch(int k, u32 racer, const char* lv) {
 /* A racer wedged with the gas down: the game's own stuck check does not see it (found on a track with a loop: two
    racers that came off the loop stood against its frame at full throttle to the end of the race, 10700 and 3600
    fields, their place on the line not moving, no respawn). On a level with splits or a loop, a racer in the race that
-   holds the gas and stays within STUCK_R for STUCK_N of its updates is respawned by the game's own respawn
-   (fn_800465C4). SNC_BOTUNSTICK=0: off. */
+   holds the gas and stays within STUCK_R for STUCK_T is respawned by the game's own respawn (fn_800465C4).
+   SNC_BOTUNSTICK=0: off. (2026-12-29: it counted 360 updates, one a picture - 6 s at 60 FPS, but 1.5 s at 240 and a
+   third of a second at 1000: bots were respawned on the spot at the start and after every knock.) */
 #define STUCK_R 8.0f
-#define STUCK_N 360
-static struct { float p[3]; u32 n; } g_st[16];
+#define STUCK_T 360.0        /* 6 s, in 60ths of the game's time */
+static struct { float p[3]; double t, at; } g_st[16];
 static void unstick(CPUState* c, int k, u32 e) {
     static int on_ = -1; if (on_ < 0) { const char* v = getenv("SNC_BOTUNSTICK"); on_ = !(v && !strcmp(v, "0")); }
     if (!on_ || k < 0 || k >= 16 || !okp(e + 0xB00)) return;
     const u32 car = r32(e + 0xABC), kart = okp(car + 0x118) ? r32(car + 0x114) : 0;
     if (!okp(kart + 0x5C8)) return;
     const float p[3] = {rfl(kart + 0x1F0), rfl(kart + 0x1F4), rfl(kart + 0x1F8)};
+    const double now = vi_time60f(), dt = now - g_st[k].at;    /* (over 6: it was not updated for a while, a pause) */
+    g_st[k].at = now;
     const float d[3] = {p[0] - g_st[k].p[0], p[1] - g_st[k].p[1], p[2] - g_st[k].p[2]};
     if (r32(e + 0xAA0) != 1 || rfl(kart + 0x5C0) < 0.5f || d[0] * d[0] + d[1] * d[1] + d[2] * d[2] > STUCK_R * STUCK_R) {
-        memcpy(g_st[k].p, p, sizeof p); g_st[k].n = 0;
+        memcpy(g_st[k].p, p, sizeof p); g_st[k].t = 0;
         return;
     }
-    if (++g_st[k].n < STUCK_N) return;
-    g_st[k].n = 0;
+    if (dt > 0.0 && dt <= 6.0) g_st[k].t += dt;
+    if (g_st[k].t < STUCK_T) return;
+    g_st[k].t = 0;
     fprintf(stderr, "botroute: field %llu racer %08X wedged at (%.0f, %.0f, %.0f) with the gas down: respawned%c", (unsigned long long)vi_fields(), e, p[0], p[1], p[2], 10);
     u32 gpr[32], cr = c->cr, lr = c->lr, ctr = c->ctr, xer = c->xer, pc = c->pc;
     f64 fpr[32], ps1[32];
@@ -469,7 +473,7 @@ bool botroute_ai(CPUState* c) {
         }
     }
     if (!act) return false;
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     if (r32(ctl + 132) == 0 && now - g_sreset > NEW_RACE_GAP) { g_sreset = now; g_races++; memset(g_rk, 0, sizeof g_rk); }
     {   const int k0 = sp_racer(ctl); const u32 e = r32(ctl + 24); g_rk[k0].racer = okp(e) ? e - 12 : 0;
         bool botloop_level(const char*);

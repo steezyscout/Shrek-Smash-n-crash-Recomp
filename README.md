@@ -14,7 +14,7 @@ copy of the PAL GameCube game.
 ## What you get
 
 - The full game running natively on Windows, from your own disc
-- High refresh rates, Resolution scaling, widescreen, anisotropic texture filtering
+- High framerates (limit from 30 FPS up to Unlimited), Resolution scaling, widescreen, anisotropic texture filtering
 - Faster load times (enabled in video settings)
 - Remap page in the game's own Options menu
 - Fast forward (hold Tab)

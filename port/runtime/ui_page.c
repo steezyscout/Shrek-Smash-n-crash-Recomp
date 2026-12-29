@@ -9,6 +9,7 @@
    banner of the flag pieces (red centre, cream sides; each 30 below the last, the lower covering the zigzag of the
    one above) behind the rows, the rows centred, the chosen one yellow with arrows when it has values. */
 #include "machine.h"
+#include "version.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -22,6 +23,10 @@ void uid_blit(int dx, int dy, int dw, int dh, const unsigned char* rgba, int pw,
               int flags, unsigned tint);
 const unsigned char* uid_end(void);
 void gfx_ui_overlay(const u8* bgra, int w, int h, bool on);
+void uid_ctx(int k); const unsigned char* uid_pixels(void); void uid_part(int x, int y, int w, int h); void uid_clip_off(void); void uid_keep_part(void);
+void uid_base_keep(void); int uid_base_back(void);
+bool gfx_ui_shows(const u8* bgra, int w, int h);
+enum { CTX_ALL, CTX_PAGE, CTX_QUIT, CTX_SOUND };       /* (ui_draw.c uid_ctx: each its own picture) */
 
 typedef struct { char name[24]; u32 kind, a, b, len; const u8* data; } Art;
 static Art g_art[16];
@@ -179,8 +184,11 @@ void page_moving(void (*fn)(int k, float cy, bool sel), int rows, float x0, floa
     g_mov = fn; g_mov_first = 0; g_mov_rows = rows; g_mov_x0 = x0; g_mov_x1 = x1; g_mov_dy0 = dy0; g_mov_dy1 = dy1;
 }
 void page_moving_from(int first) { g_mov_first = first; }         /* (after page_moving: rows first .. rows - 1) */
-bool page_redraw_moving(void) {
-    if (!g_kept.fn || !uid_kept()) return false;
+void page_moving_width(float x1) { if (g_kept.fn) g_kept.x1 = x1; }   /* (how far right it is drawn again) */
+static bool redraw_moving(void);
+bool page_redraw_moving(void) { uid_ctx(CTX_PAGE); const bool ok = redraw_moving(); uid_ctx(CTX_ALL); return ok; }
+static bool redraw_moving(void) {
+    if (!g_kept.fn || !uid_kept() || !gfx_ui_shows(uid_pixels(), 640 * S, 480 * S)) return false;
     const int W = 640 * S, H = 480 * S;
     int x = (int)(g_kept.x0 * S), w = (int)((g_kept.x1 - g_kept.x0) * S);
     int y = (int)((g_kept.y0 + g_kept.step * g_kept.first + g_kept.dy0) * S), y1 = (int)((g_kept.y0 + g_kept.step * (g_kept.rows - 1) + g_kept.dy1) * S);
@@ -189,13 +197,24 @@ bool page_redraw_moving(void) {
     gfx_ui_overlay_rect(uid_end_rect(x, y, w, y1 - y), W, H, x, y, w, y1 - y);
     return true;
 }
-void page_draw(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc,
-               void (*extra)(int k, float cy, bool sel)) {
-    void (*mov)(int, float, bool) = g_mov; g_mov = NULL; g_kept.fn = NULL;
-    if (!page_art_ok()) return;
-    const int W = 640 * S, H = 480 * S;
-    if (!uid_begin(W, H)) return;
-    if (g_backdrop > 0) { uid_rect(0, 0, W, H, 0, 0x080A10, 0, 0); uid_alpha_rect(0, 0, W, H, g_backdrop); }
+/* ONLY THE ROWS THAT CHANGED (2026-12-29, user: "Repeated Mouse hover on custom menu options causes stutter and slow down"): the
+   whole page drawn takes 16 ms or more, on the game's thread, and it was drawn for every row the mouse came to. When the page
+   shown is this one with another chosen row (or another text), only those rows' bands are emptied and everything is
+   drawn again clipped to them: the same picture. extra's pictures can change without the texts: ui.c says when only the
+   choice did (page_same_extra). */
+static struct { int n, sel, backdrop; float y0, step, sc; void (*extra)(int, float, bool); void (*mov)(int, float, bool); char title[64]; char text[16][80]; bool arrow[16]; } g_last;
+static bool g_same_extra;
+/* SNC_PAGESUM=1 (tests): a sum of each picture as shown; with SNC_PAGEWHOLE=1 (never a part alone) the sums must be the same */
+static void page_sum(const char* what, int W, int H) {
+    static int on = -1; if (on < 0) on = getenv("SNC_PAGESUM") != NULL;
+    if (!on) return;
+    const u8* q = uid_pixels(); u64 h = 1469598103934665603ull;
+    for (size_t i = 0; i < (size_t)W * H; i++) { u32 v; memcpy(&v, q + i * 4, 4); if (!(v >> 24)) v = 0; h = (h ^ v) * 1099511628211ull; }
+    fprintf(stderr, "pagesum: %s %016llX%c", what, (unsigned long long)h, 10);
+}
+static bool page_whole_only(void) { static int off = -1; if (off < 0) off = getenv("SNC_PAGEWHOLE") != NULL; return off; }
+void page_same_extra(bool same) { g_same_extra = same; }
+static void page_rows(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc, void (*extra)(int, float, bool), float c0, float c1, bool part) {
     Frame red, white, horn;
     bool ok = frame_of("movingflag_shortred", "MovingFlag_ShortRed", 0, &red) &&
               frame_of("movingflag_shortwhite", "MovingFlag_ShortWhite", 0, &white) &&
@@ -206,12 +225,13 @@ void page_draw(const char* const* rows, const bool* arrows, int n, int sel, floa
         if (pieces < 1) pieces = 1;
         /* faded and darker (user 2026-11-26: as the game's rows without the focus), then the chosen row's band of it
            again in full colour */
-        for (int k = 0; k < pieces; k++) {                                 /* top down: each over the one above */
+        for (int k = part && uid_base_back() ? pieces : 0; k < pieces; k++) {      /* top down: each over the one above */
             float y = BANNER_TOP + PIECE_STEP * k;
             blit(&white, 320 - 120 - white.w / 2.0f, y - 4, white.w, white.h, 4, 0xB4B4B4);
             blit(&white, 320 + 120 - white.w / 2.0f, y - 4, white.w, white.h, 5, 0xB4B4B4);
             blit(&red, 320 - red.w / 2.0f, y, red.w, red.h, 4, 0xB4B4B4);
         }
+        if (!part) uid_base_keep();                                        /* (kept: most of the time goes here) */
         if (sel >= 0 && sel < n) {
             int b0 = (int)(y0 + step * sel - step / 2 - FADE / 2), b1 = b0 + (int)step + FADE;   /* (a little taller: the fades) */
             blit_band(&white, 320 - 120 - white.w / 2.0f, BANNER_TOP - 4, 0, pieces, PIECE_STEP, b0, b1);
@@ -225,6 +245,7 @@ void page_draw(const char* const* rows, const bool* arrows, int n, int sel, floa
     for (int k = 0; k < n; k++) {
         float cy = y0 + step * k;
         bool on = k == sel;
+        if (cy + 30 < c0 || cy - 30 > c1) continue;                        /* (not in the part being drawn) */
         /* the chosen row bright yellow, the others faded grey (as the game's rows without the focus) */
         text(rows[k], 320, cy, sc, on ? 0xFFE04A : 0x78B4B4B4);
         if (extra) extra(k, cy, on);
@@ -233,6 +254,47 @@ void page_draw(const char* const* rows, const bool* arrows, int n, int sel, floa
             uid_text(476 * S, (int)((cy - 10) * S), 24 * S, 20 * S, "\xE2\x96\xB6", 30, 0, 0x202020, 1, 1);
         }
     }
+}
+/* each row's finished band, by where the chosen row is (on it, above, below, elsewhere): the mouse going up and down is only copies */
+static u8* g_band[16][4]; static int g_band_at[16][2];
+static void bands_forget(void) { for (int k = 0; k < 16; k++) for (int j = 0; j < 4; j++) { free(g_band[k][j]); g_band[k][j] = NULL; } }
+void page_forget(void) { bands_forget(); g_last.n = -1; }        /* (ui.c: the page is gone) */
+static bool page_part(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc,
+                      void (*extra)(int, float, bool), void (*mov)(int, float, bool)) {
+    const int W = 640 * S, H = 480 * S;
+    if (page_whole_only() || n > 16 || g_last.n != n || g_last.y0 != y0 || g_last.step != step || g_last.sc != sc || g_last.extra != extra || g_last.mov != mov || g_last.backdrop != g_backdrop ||
+        (extra && !g_same_extra) || strcmp(g_last.title, g_title ? g_title : "") || (mov && !uid_kept()) || !gfx_ui_shows(uid_pixels(), W, H)) return false;
+    int from = H, to = 0;
+    for (int k = 0; k < n; k++)
+        if ((arrows && arrows[k]) != g_last.arrow[k] || strncmp(g_last.text[k], rows[k], sizeof g_last.text[k] - 1)) { bands_forget(); break; }
+    for (int k = 0; k < n; k++) {
+        const bool a = arrows && arrows[k];
+        if ((k == sel) == (k == g_last.sel) && a == g_last.arrow[k] && !strncmp(g_last.text[k], rows[k], sizeof g_last.text[k] - 1)) continue;
+        const float cy = y0 + step * k, c0 = cy - step / 2 - 8, c1 = cy + step / 2 + 8;
+        int p0 = (int)(c0 * S), p1 = (int)(c1 * S);
+        if (p0 < 0) p0 = 0; if (p1 > H) p1 = H;
+        const int rel = sel == k ? 0 : sel == k - 1 ? 1 : sel == k + 1 ? 2 : 3; const size_t at = (size_t)p0 * W * 4, len = (size_t)(p1 - p0) * W * 4;
+        if (p0 < from) from = p0; if (p1 > to) to = p1;
+        if (!mov && g_band[k][rel] && g_band_at[k][0] == p0 && g_band_at[k][1] == p1) { memcpy((u8*)uid_pixels() + at, g_band[k][rel], len); continue; }
+        uid_part(0, p0, W, p1 - p0);
+        if (g_backdrop > 0) { uid_rect(0, 0, W, H, 0, 0x080A10, 0, 0); uid_alpha_rect(0, 0, W, H, g_backdrop); }
+        page_rows(rows, arrows, n, sel, y0, step, sc, extra, c0, c1, true);
+        if (mov) { uid_keep_part(); for (int j = g_kept.first; j < g_kept.rows; j++) mov(j, y0 + step * j, j == sel); }
+        uid_clip_off();
+        uid_end_rect(0, p0, W, p1 - p0);
+        if (!mov) { if (!g_band[k][rel]) g_band[k][rel] = (u8*)malloc(len); if (g_band[k][rel]) memcpy(g_band[k][rel], uid_pixels() + at, len); g_band_at[k][0] = p0; g_band_at[k][1] = p1; }
+    }
+    g_kept.sel = sel;
+    if (to > from) gfx_ui_overlay_rect(uid_pixels(), W, H, 0, from, W, to - from);      /* (both rows at once) */
+    return true;
+}
+static void page_whole(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc,
+                       void (*extra)(int, float, bool), void (*mov)(int, float, bool)) {
+    const int W = 640 * S, H = 480 * S;
+    g_kept.fn = NULL; g_last.n = -1; bands_forget();
+    if (!uid_begin(W, H)) return;
+    if (g_backdrop > 0) { uid_rect(0, 0, W, H, 0, 0x080A10, 0, 0); uid_alpha_rect(0, 0, W, H, g_backdrop); }
+    page_rows(rows, arrows, n, sel, y0, step, sc, extra, 0, 480, false);
     if (mov) {
         uid_keep();
         g_kept.fn = mov; g_kept.first = g_mov_first; g_kept.rows = g_mov_rows < n ? g_mov_rows : n; g_kept.sel = sel;
@@ -240,6 +302,21 @@ void page_draw(const char* const* rows, const bool* arrows, int n, int sel, floa
         for (int k = g_kept.first; k < g_kept.rows; k++) mov(k, y0 + step * k, k == sel);
     }
     gfx_ui_overlay(uid_end(), W, H, true);
+}
+void page_draw(const char* const* rows, const bool* arrows, int n, int sel, float y0, float step, float sc,
+               void (*extra)(int k, float cy, bool sel)) {
+    void (*mov)(int, float, bool) = g_mov; g_mov = NULL;
+    if (!page_art_ok()) return;
+    uid_ctx(CTX_PAGE);
+    if (page_part(rows, arrows, n, sel, y0, step, sc, extra, mov)) { if (mov) redraw_moving(); }   /* (a bar may have moved too) */
+    else page_whole(rows, arrows, n, sel, y0, step, sc, extra, mov);
+    page_sum("page", 640 * S, 480 * S);
+    uid_ctx(CTX_ALL);
+    g_same_extra = false;
+    if (n > 16) { g_last.n = -1; return; }
+    g_last.n = n; g_last.sel = sel; g_last.backdrop = g_backdrop; g_last.y0 = y0; g_last.step = step; g_last.sc = sc; g_last.extra = extra; g_last.mov = mov;
+    snprintf(g_last.title, sizeof g_last.title, "%s", g_title ? g_title : "");
+    for (int k = 0; k < n; k++) { snprintf(g_last.text[k], sizeof g_last.text[k], "%s", rows[k]); g_last.arrow[k] = arrows && arrows[k]; }
 }
 
 /* THE MAIN MENU'S QUIT BUTTON (user 2026-11-28: "Add a Quit button to the main menu ... in full screen mode it's
@@ -264,10 +341,16 @@ bool page_quit_at(float x, float y) {
     x += 320.0f * (gfx_ui_wide() - 1.0f);
     return x >= QUIT_L - 4 && x < QUIT_L + quit_w() + 4 && y >= QUIT_Y - 30 && y < QUIT_Y + 22;
 }
-void page_quit_draw(bool hot, float at) {
+void page_quit_draw(bool hot, float at, bool version) {
     if (!page_art_ok()) return;
     const int W = (int)(640.0f * gfx_ui_wide() + 0.5f) * S, H = 480 * S;
-    if (!uid_begin(W, H)) return;
+    static int last_v = -1;
+    uid_ctx(CTX_QUIT);
+    const int py = (int)((QUIT_Y - 34) * S), pw = (int)((QUIT_L + quit_w() * 1.08f + 12) * S);
+    const bool part = !page_whole_only() && last_v == (int)version && gfx_ui_shows(uid_pixels(), W, H);      /* (only the button changed) */
+    if (part) uid_part(0, py, pw, H - py);
+    else if (!uid_begin(W, H)) { uid_ctx(CTX_ALL); return; }
+    last_v = version;
     Frame red, horn;
     float sc = hot ? 1.08f : 1.0f;
     if (at > 0 && at < 1) sc *= 1.0f - 0.12f * sinf(3.14159265f * at);
@@ -280,7 +363,11 @@ void page_quit_draw(bool hot, float at) {
         blit(&horn, cx - hl / 2, top - hh / 2, hl, hh, 2, hot ? 0xFFFFFF : 0xD89058);   /* (copper as the game's other horns) */
     }
     text(QUIT_TEXT, cx, QUIT_Y + 3 * sc, QUIT_TS * sc, hot ? 0xFFE04A : 0x30B4B4B4);
+    if (part) { uid_clip_off(); gfx_ui_overlay_rect(uid_end_rect(0, py, pw, H - py), W, H, 0, py, pw, H - py); page_sum("quit", W, H); uid_ctx(CTX_ALL); return; }
+    if (version) text("Version " SNC_VERSION, 640.0f * gfx_ui_wide() - 62, QUIT_Y + 3, QUIT_TS * 0.8f, 0x30B4B4B4);
     gfx_ui_overlay_full(uid_end(), W, H, true);
+    page_sum("quit", W, H);
+    uid_ctx(CTX_ALL);
 }
 
 
@@ -303,7 +390,13 @@ int page_sound_item_at(float x, float y, int n) {
 void page_sound_draw(const char* t, bool sel, int hot, bool open, const char* const* names, int n, int cur, int cursor) {
     if (!page_art_ok()) return;
     const int W = 640 * S, H = 480 * S;
-    if (!uid_begin(W, H)) return;
+    static int last_h;                                                  /* (how far down the picture shown reaches) */
+    uid_ctx(CTX_SOUND);
+    const int py = (int)((SND_Y - 40) * S), now_h = (int)((open && n > 0 ? DD_TOP + 8 + DD_STEP * n + 8 : SND_Y + 30) * S), ph = (now_h > last_h ? now_h : last_h) - py;
+    const bool part = !page_whole_only() && gfx_ui_shows(uid_pixels(), W, H);
+    if (part) uid_part(0, py, W, ph);
+    else if (!uid_begin(W, H)) { uid_ctx(CTX_ALL); return; }
+    last_h = now_h;
     Frame red, horn;
     const float w0 = SND_R - SND_L, cx = (SND_L + SND_R) / 2;
     const bool art_ok = frame_of("movingflag_shortred", "MovingFlag_ShortRed", 0, &red) && frame_of("mm_btn01_generic", "MM_Btn01_Generic", 1, &horn);
@@ -338,7 +431,10 @@ void page_sound_draw(const char* t, bool sel, int hot, bool open, const char* co
             text(buf, cx, cy + 1, s2, k == cursor ? 0xFFE04A : k == cur ? 0xF0D8A0 : 0x10C8C8C8);
         }
     }
-    gfx_ui_overlay(uid_end(), W, H, true);
+    if (part) { uid_clip_off(); gfx_ui_overlay_rect(uid_end_rect(0, py, W, ph), W, H, 0, py, W, ph); }
+    else gfx_ui_overlay(uid_end(), W, H, true);
+    page_sum("sound", W, H);
+    uid_ctx(CTX_ALL);
 }
 
 

@@ -169,7 +169,7 @@ void botloose_ai(CPUState* c) {
     if (!g_ln || !(g_on || g_log)) return;
     const u32 ctl = (u32)c->gpr[3];
     if (!okp(ctl + 140) || r32(ctl + 132) != 0) return;
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     if (now - g_reset > NEW_RACE_GAP || !g_races) {
         g_races++; memset(g_rk, 0, sizeof g_rk);
         if (g_log) fprintf(stderr, "botloose: race %u begins at field %llu%c", g_races, (unsigned long long)now, 10);
@@ -189,7 +189,7 @@ bool botloose_target(CPUState* c) {
     if (!okp(ctl + 140)) return false;
     u32 nn; const u32 nd = line_nodes(lv, &nn);
     if (!nd) return false;
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     const int k = slot(ctl);
     const u32 ent = okp(ctl + 28) ? r32(ctl + 24) - 12u : 0, car = okp(ent + 0xABC) ? r32(ent + 0xABC) : 0, kart = okp(car + 0x114) ? r32(car + 0x114) : 0;
     float sp_ = 0, vx = 0, vz = 0;

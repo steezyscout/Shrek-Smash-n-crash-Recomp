@@ -1,7 +1,7 @@
 /* The port's settings (settings.txt) and the in-game Options > Video screen.
 
    settings.txt (next to the game, in the working directory; SNC_SETTINGS=<path> another file, SNC_SETTINGS=none
-   none): lines "key = value" - refresh_rate (Hz), aspect (4:3, 16:10, 16:9, 21:9, 32:9), resolution (scale 1-8),
+   none): lines "key = value" - refresh_rate (the framerate limit, 0: unlimited), aspect (4:3, 16:10, 16:9, 21:9, 32:9), resolution (scale 1-8),
    filtering (anisotropic 0 = the game's own, 2-16). It is read only by player runs (SNC_GFX=window) or when
    SNC_SETTINGS names a file, so test runs stay as they are; an environment variable that is already set (SNC_VI_HZ,
    SNC_WIDE, SNC_RES, SNC_ANISO, e.g. from run_window.cmd's arguments) wins over the file.
@@ -25,7 +25,6 @@
 
 #include "input.h"
 
-void vi_set_hz(u32 hz);
 void gfx_request_video(int res, float wide, int aniso);
 void gfx_window_aspect(float wide);
 void m_call_guest(CPUState* c, u32 func);
@@ -96,7 +95,7 @@ int ui_remap_mode(void);                        /* ui.c: 1 keyboard, 2 controlle
 void ui_set_remap_mode(int kind);
 void ui_register_button(u32 b);
 
-static const int HZ[] = {60, 75, 100, 120, 144, 165, 240};
+static const int HZ[] = {30, 60, 75, 100, 120, 144, 165, 240, 360, 480, 0};   /* (the framerate limit; 0: unlimited, ratelimit.c) */
 static const char* const ASPECT[] = {"4:3", "16:10", "16:9", "21:9", "32:9"};
 static const int RES[] = {1, 2, 3, 4, 6, 8};
 static const int FILTER[] = {0, 2, 4, 8, 16};
@@ -105,6 +104,7 @@ static const int FILTER[] = {0, 2, 4, 8, 16};
 static char g_path[512];
 static bool g_file;                          /* settings.txt in use (player run or SNC_SETTINGS) */
 static int g_hz = 60, g_aspect, g_res = 1, g_filter;          /* chosen */
+int settings_rate_limit(void) { return g_hz; }                 /* (ratelimit.c; 0: unlimited) */
 
 
 static int find_int(const int* a, int n, int v) {
@@ -228,7 +228,7 @@ void settings_init(void) {
     }
     /* what this run uses (the environment, whatever set it) */
     const char* e;
-    g_hz = (e = getenv("SNC_VI_HZ")) && atoi(e) > 0 ? atoi(e) : 60;
+    g_hz = (e = getenv("SNC_VI_HZ")) && atoi(e) > 0 ? atoi(e) : e && *e == '0' ? 0 : 60;
     g_aspect = (e = getenv("SNC_WIDE")) && *e && strcmp(e, "0") ? aspect_index(e) : 0;
     if ((e = getenv("SNC_WIDE")) && *e && strcmp(e, "0") && !strcmp(ASPECT[g_aspect], "4:3") && strcmp(e, "4:3"))
         g_aspect = 2;                                             /* "1" or a number: shown as 16:9 */
@@ -255,7 +255,7 @@ static void text_of(int id, char* s, size_t n) {
     case T_TITLE: snprintf(s, n, "VIDEO OPTIONS"); return;
     case T_ENTRY: snprintf(s, n, "Video"); return;
     case T_HELP: snprintf(s, n, "Left / right: change the setting"); return;   /* the rows' help line */
-    case T_REFRESH: snprintf(s, n, "Refresh Rate: %d Hz", g_hz); return;
+    case T_REFRESH: if (g_hz) snprintf(s, n, "Framerate Limit: %d FPS", g_hz); else snprintf(s, n, "Framerate Limit: Unlimited"); return;
     case T_ASPECT: snprintf(s, n, "Aspect Ratio: %s", ASPECT[g_aspect]); return;
     case T_RES: snprintf(s, n, "Resolution: %dx", g_res); return;
     case T_FILTER:
@@ -369,7 +369,7 @@ static bool video_change(int id, int d) {
     }
     if (id < T_REFRESH || id > T_FILTER) return false;
     switch (id) {
-    case T_REFRESH: g_hz = HZ[step(index_of(HZ, N(HZ), find_int(HZ, N(HZ), g_hz)), N(HZ), d)]; vi_set_hz((u32)g_hz); break;
+    case T_REFRESH: g_hz = HZ[step(index_of(HZ, N(HZ), find_int(HZ, N(HZ), g_hz)), N(HZ), d)]; break;   /* (taken up by ratelimit.c) */
     case T_ASPECT: g_aspect = step(g_aspect, N(ASPECT), d); break;
     case T_RES: g_res = RES[step(index_of(RES, N(RES), g_res), N(RES), d)]; break;
     case T_FILTER: g_filter = FILTER[step(index_of(FILTER, N(FILTER), g_filter), N(FILTER), d)]; break;

@@ -33,6 +33,7 @@ build*/
 # Logs and settings written by the game
 *.log
 port_log.txt
+graphics_ready.txt
 online_log.txt
 online_last.txt
 settings*.txt

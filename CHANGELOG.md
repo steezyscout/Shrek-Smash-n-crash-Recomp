@@ -3,6 +3,51 @@
 Versions follow [semantic versioning](https://semver.org/). Every release supports one game version: the PAL
 GameCube release, game id G4IP52.
 
+## 1.5.3 – 2026-12-30
+
+Game (`ShrekSnC_Patcher`, `Update.cmd`):
+
+- **Performance:**
+  - The game needs less processor time everywhere, most of all in split screen with four players, on Farmland, and on
+    PCs with 2 cores.
+  - The graphics card has less to do: it gets small programs made for each kind of drawing instead of one big one.
+  - Waiting for the graphics card no longer keeps a processor core busy.
+  - Shorter delay between pressing a button and seeing it: at 60 FPS about 26 ms instead of 74 ms, measured inside the
+    port (the screen and the controller add their own).
+- **Added:**
+  - Options > Video > Framerate Limit replaces Refresh Rate: 30 to 480 FPS, or Unlimited (up to 1000). A PC that can't
+    reach the limit now shows fewer pictures and the game keeps its speed, instead of going into slow motion. Online
+    games use at most 240.
+  - The patcher and `Update.cmd` prepare the graphics as their last step. When that is still needed at a start (a new
+    graphics driver or card), the game shows a bar instead of a frozen picture.
+  - The version number is shown in the main menu, the window title, `port_log.txt` and `VERSION.txt`, and by
+    `Patch.cmd` and `Update.cmd`.
+  - Remap Controls shows a "!" when Gas and Stick Up use the same key. The arrows on the port's own menu pages can be
+    clicked.
+  - `port_log.txt` names the graphics card and its driver.
+- **Changed:**
+  - Character select: Up and Down no longer jump between the character and the profile. Select goes on and Back goes
+    back.
+- **Fixed:**
+  - Above 60 FPS: water slowed the karts too much, steering answered quicker, and bots changed their minds quicker than
+    at 60. At 30 FPS it was the other way round.
+  - Above 60 FPS: bots on custom tracks with splits or loops were respawned on the spot over and over.
+  - Above 60 FPS: split screen with four players ran in slow motion.
+  - Above 60 FPS online: item hits, rockets, respawns and boosts were timed too short.
+  - Slow motion for a moment when the framerate changed suddenly.
+  - Fast moving objects on custom tracks didn't push and launch karts the way they do in the track editor's Test.
+  - Moving the mouse over the port's own menu pages made the game stutter.
+  - Return on the Remap Controls page closed the pause menu.
+  - Hats stayed behind on the screen or in the wrong place on the results screen and in the row of places.
+  - Widescreen: the place and icon on the results screen were apart from the rest of their row.
+- **Online:** everyone needs 1.5.3 (1.5.2 games can't join 1.5.3 games).
+
+Track editor (`ShrekSnC_Track_Editor`, still work in progress):
+
+- **Fixed:**
+  - The arrow keys now also move road points, rooms, racing line and split points, respawn and patrol points, ground
+    shapes, areas and painted paths. Holding a key keeps moving them.
+
 ## 1.5.2 – 2026-12-27
 
 Game (`ShrekSnC_Patcher`, `Update.cmd`):

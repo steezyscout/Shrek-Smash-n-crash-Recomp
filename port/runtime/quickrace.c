@@ -372,7 +372,7 @@ void quickrace_tick(void) {
        selection there while it closes, as netmgr.c's SNC_FORCELEVEL found) */
     static int hold_level = -1; static u64 hold_until;
     if (state == 2 && hold_level >= 0) {
-        if (first_of_class(LEVEL_CLASS) || fld() > hold_until) {
+        if (first_of_class(LEVEL_CLASS) || vi_time60() > hold_until) {
             if (g_log) fprintf(stderr, "qr: field %llu: level index %u when the race level appeared%c", (unsigned long long)fld(), rd32(GAMEDB + 0x14), 10);
             hold_level = -1;
         } else if (rd32(GAMEDB + 0x14) != (u32)hold_level) {
@@ -415,7 +415,7 @@ void quickrace_tick(void) {
     wr32(gc + 124, (u32)level);                          /* the race state's level (see the top) */
     wr32(gc + 84, 10);
     state = 2;
-    hold_level = level; hold_until = fld() + 1200;
+    hold_level = level; hold_until = vi_time60() + 1200;
     fprintf(stderr, "qr: field %llu: starting %s on level %d (%s), character %d%c", (unsigned long long)fld(),
             mode == 3 ? "a time trial" : "a quick race", level, lvl, chr, 10);
 }

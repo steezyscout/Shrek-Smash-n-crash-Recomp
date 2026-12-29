@@ -11,6 +11,7 @@ included, for the project's top folder name and the Windows user name. The unpac
 The SnC tool is not released (user 2026-12-06), so SnC_Tool is not zipped.
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -26,14 +27,16 @@ PATCHERS = os.path.join(R.ROOT, 'snc_patcher')
 NAMES = ('ShrekSnC_Patcher',)   # (1.1.0: one game build, online included; the old Online zip is gone)
 
 
-def zip_dir(src, dst):
+def zip_dir(src, dst, top=None):
+    """top: the folder's name in the zip (with the version: the zip's own name never changes)."""
+    top = top or os.path.basename(src)
     if os.path.exists(dst):
         os.remove(dst)
     with zipfile.ZipFile(dst, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
         for root, _, fs in os.walk(src):
             for f in sorted(fs):
                 p = os.path.join(root, f)
-                z.write(p, os.path.join(os.path.basename(src), os.path.relpath(p, src)))
+                z.write(p, os.path.join(top, os.path.relpath(p, src)))
 
 
 def byte_scan(folder):
@@ -78,16 +81,19 @@ def main(argv):
                         open(p, 'w', encoding='utf-8', newline='').write(s2)
                         k += 1
         z = os.path.join(out, n + '.zip')
-        zip_dir(stage, z)
+        ver = json.load(open(os.path.join(stage, 'patcher', 'build.json')))['version']
+        top = '%s_%s' % (n, ver)
+        zip_dir(stage, z, top)
         up = os.path.join(out, 'ShrekSnC_Update.zip')
         man = make_update.make(stage, up)
-        chk = os.path.join(out, '_check', n)
+        chk = os.path.join(out, '_check', top)
         shutil.rmtree(chk, ignore_errors=True)
         zipfile.ZipFile(z).extractall(os.path.dirname(chk))
         same = make_update.kit.kit_hashes(os.path.join(chk, 'patcher')) == man['files']   # (the zip's own files, checked below)
         files, hits, private = R.check(chk)
         hits += byte_scan(chk)
         sha = hashlib.sha256(open(z, 'rb').read()).hexdigest()
+        lines.append('VERSION %s' % ver)
         lines.append('%s.zip  %.1f MB  sha256 %s  files %d  problems %d  text with a private word: %s' % (
             n, os.path.getsize(z) / 1e6, sha, files, len(hits), ', '.join(private) or 'none'))
         lines += ['  ' + h for h in hits]
@@ -96,6 +102,10 @@ def main(argv):
         bad += len(hits) + (not same)
     shutil.rmtree(os.path.join(out, '_check'), ignore_errors=True)
     shutil.rmtree(os.path.join(out, '_stage'), ignore_errors=True)
+    for f in os.listdir(out):                         # which version the folder holds, seen without opening anything
+        if re.match(r'Version .*\.txt$', f):
+            os.remove(os.path.join(out, f))
+    open(os.path.join(out, 'Version %s.txt' % ver), 'w').write('The zips in this folder are version %s.\n' % ver)
     rep = os.path.join(out, 'release_zips_check.txt')
     open(rep, 'w', encoding='utf-8').write('\n'.join(lines) + '\n')
     print('\n'.join(lines))

@@ -49,6 +49,7 @@ FILES = [
     ('snc_pc/tools/regen.sh', 'tools/regen.sh'),
     ('snc_pc/tools/sync_changed.py', 'tools/sync_changed.py'),
     ('snc_pc/tools/registry_patches.py', 'tools/registry_patches.py'),
+    ('snc_pc/tools/proglist.py', 'tools/proglist.py'),
     ('snc_pc/tools/make_patcher.py', 'tools/make_patcher.py'),
     ('snc_pc/tools/make_release_src.py', 'tools/make_release_src.py'),
     ('snc_pc/tools/make_update.py', 'tools/make_update.py'),

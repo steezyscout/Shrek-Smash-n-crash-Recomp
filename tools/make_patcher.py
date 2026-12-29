@@ -56,6 +56,7 @@ PY_MD5 = 'f1c0538b060e03cbb697ab3581cb73bc'
 OUT = os.path.abspath(ARGS[0] if ARGS else os.path.join(SNC, '..', 'snc_patcher',
                                                          'ShrekSnC_Patcher' if ONLINE else 'ShrekSnC_Offline_Patcher'))
 EXE = 'ShrekSnC.exe'
+VERSION = re.search(r'#define SNC_VERSION "([^"]+)"', open(os.path.join(SNC, 'port', 'runtime', 'version.h')).read()).group(1)
 
 NOJOIN = ['chunk_0007_text1_8001B4C0', 'chunk_0013_text1_800334C0', 'chunk_0014_text1_800374C0', 'chunk_0086_text1_801574C0',
           'chunk_0101_text1_801934C0', 'chunk_0102_text1_801974C0', 'chunk_0103_text1_8019B4C0', 'chunk_0105_text1_801A34C0',
@@ -345,7 +346,7 @@ def main():
         'link_cmd': ['clang.exe', '-O3', '-DNDEBUG', '-static-libgcc', '-static-libstdc++', '-Wl,--stack,268435456',
                      '{RSP}', '-o', '{OUT}', '{LIB}/libSDL3.dll.a'] + LIBS,
         'exe': EXE, 'out_folder': 'Shrek SnC PC',
-        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'Update.cmd', 'README.txt', 'mods/README.txt'] + (['port_id.txt'] if ONLINE else []),
+        'files': ['SDL3.dll', 'sys/dsp_coef.bin', 'Play.cmd', 'Update.cmd', 'README.txt', 'VERSION.txt', 'mods/README.txt'] + (['port_id.txt'] if ONLINE else []),
         'online': ONLINE,
     }
     if ONLINE:                                        # the build's id for the lobby: everything that makes the program,
@@ -360,17 +361,21 @@ def main():
         for f in ('dolrecomp.exe', 'entries.txt', 'hooks.txt', 'patches.txt', 'functions.txt'):
             h.update(open(os.path.join(rc, f), 'rb').read())
         with open(os.path.join(fl, 'port_id.txt'), 'w', newline='\r\n') as f:
-            f.write('Shrek SnC PC port, build %s\n(the online lobby compares this: every player needs the same '
-                    'version)\n' % h.hexdigest()[:16])
+            f.write('Shrek SnC PC port %s, build %s\n(the online lobby compares this: every player needs the same '
+                    'version)\n' % (VERSION, h.hexdigest()[:16]))
     # for updates (tools/patcher/kit.py): when it was made, and which compiler + Python an update may count on. After the
     # lobby's id: they do not change the program.
     sys.path.insert(0, os.path.join(HERE, 'patcher'))
     import kit
     import time
-    cfg['made'], cfg['base'] = int(time.time()), kit.base_id(P)
+    cfg['version'], cfg['made'], cfg['base'] = VERSION, int(time.time()), kit.base_id(P)
+    for d in (OUT, fl):                               # (the patcher's own folder, the game folder)
+        with open(os.path.join(d, 'VERSION.txt'), 'w', newline='\r\n') as f:
+            f.write("Shrek Smash n' Crash Racing - PC port%s\nVersion %s\nMade on %s\n" % (
+                ' patcher' if d == OUT else '', VERSION, time.strftime('%Y-%m-%d', time.localtime(cfg['made']))))
     json.dump(cfg, open(os.path.join(P, 'build.json'), 'w'), indent=1)
     with open(os.path.join(OUT, 'Patch.cmd'), 'w', newline='\r\n') as f:
-        f.write('@echo off\nrem Makes the PC port from your own disc image: drag the .iso onto this file (see README.txt).\n'
+        f.write('@echo off\ntitle Shrek SnC patcher ' + VERSION + '\nrem Makes the PC port from your own disc image: drag the .iso onto this file (see README.txt).\n'
                 'cd /d "%~dp0"\n"patcher\\python\\python.exe" "patcher\\scripts\\patch.py" %*\npause\n')
     cp(readme, os.path.join(OUT, 'README.txt'), crlf=True)
 

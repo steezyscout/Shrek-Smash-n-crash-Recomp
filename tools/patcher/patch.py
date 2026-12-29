@@ -15,6 +15,7 @@ What it does, all on this PC (nothing of the game is in the patcher):
   4. links it with the port's runtime into <output>/ShrekSnC.exe
   5. builds the port's own menus (Options > Video, Controls) from the game files into <output>/menus
   6. swaps the new files in; the patcher itself stays in <output>/tools for updates (Update.cmd)
+  7. starts the game once without a window: its graphics programs are built then, not at the first start
 Compiled chunks are kept in <output>/tools/objcache under a hash of all that goes into them, and used again.
 Made by tools/make_patcher.py (build.json holds the compile / link commands and the expected checksums).
 """
@@ -23,9 +24,11 @@ import ctypes
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -34,6 +37,8 @@ PATCHER = os.path.dirname(HERE)                       # patcher/
 ROOT = os.path.dirname(PATCHER)                       # the folder with Patch.cmd
 CFG = json.load(open(os.path.join(PATCHER, 'build.json')))
 TC = os.path.join(PATCHER, 'toolchain')                # (an update: the game folder's, set in main)
+
+STUCK = 300                                            # seconds one graphics program may take (prepare_graphics)
 
 import kit   # noqa: E402
 
@@ -184,6 +189,45 @@ def link_tree(src, dst):
                 shutil.copyfile(os.path.join(r, f), os.path.join(d, f))
 
 
+def prepare_graphics(out):
+    """The finished game started once without a window: its graphics programs are built, and the graphics driver keeps
+    them. Nothing depends on it - where it does not work, the game builds them at its first start (with a bar)."""
+    env = {k: v for k, v in os.environ.items() if not k.upper().startswith('SNC_')}
+    env.update(SNC_BUILDONLY='1', SNC_KEEP_STDERR='1')
+    ctypes.windll.kernel32.SetErrorMode(0x8003)        # (no Windows error window from the game: nobody may be there)
+    at = {'moved': time.time(), 'text': ''}
+
+    def read(f):
+        for raw in f:
+            m = re.match(rb'graphics: step (\d+) of (\d+)', raw)
+            if m:
+                at.update(moved=time.time(), text='%3d / %d' % (int(m.group(1)), int(m.group(2))))
+    try:
+        p = subprocess.Popen([os.path.join(out, CFG['exe']), 'game/sys/main.dol', 'boot'], cwd=out, env=env,
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                             creationflags=subprocess.CREATE_NO_WINDOW)
+        th = threading.Thread(target=read, args=(p.stderr,), daemon=True)
+        th.start()
+        shown, last = '', 0
+        while p.poll() is None and time.time() - at['moved'] < STUCK:
+            time.sleep(0.1)                            # (one program can take long on an old PC, but not forever)
+            if at['text'] != shown and time.time() - last > 2:
+                shown, last = at['text'], time.time()
+                say('      ' + shown)
+        if p.poll() is None:
+            p.kill()                                   # (not waited for: a stuck driver may hold it)
+        else:
+            th.join(2)
+            if at['text'] != shown:
+                say('      ' + at['text'])
+        ok = p.poll() == 0
+    except OSError:
+        ok = False
+    if not ok:
+        say('      Not possible right now: the game does it at its first start.')
+    return ok
+
+
 def main(a):
     global TC
     update = a[:1] == ['--update']
@@ -198,8 +242,9 @@ def main(a):
         base = inst.get('base')
         iso = None
     else:
-        say("Shrek Smash n' Crash Racing - PC port patcher")
-        say('=' * 47)
+        head = "Shrek Smash n' Crash Racing - PC port patcher, version %s" % CFG.get('version', '?')
+        say(head)
+        say('=' * len(head))
         a, cpu = take_cpu(a)
         level = pick_level(cpu)
         iso = a[0] if a else ask('Drag your Shrek Smash n\' Crash Racing disc image (PAL .iso) here and press Enter:\n> ')
@@ -238,11 +283,11 @@ def main(a):
     have = os.path.exists(os.path.join(out, 'game', 'game.txt')) and os.path.exists(dol_path) and sha1_file(dol_path) == CFG['dol_sha1']
     say()
     if update:
-        say('[1/5] Checking the game files ...')
+        say('[1/6] Checking the game files ...')
         if not have:
             fail('The game files in %s are missing or changed. Make the game again with the full patcher.' % os.path.join(out, 'game'))
     else:
-        say('[1/5] Copying the game files out of the disc image ...')
+        say('[1/6] Copying the game files out of the disc image ...')
         if have:
             say('      already there (delete the game folder to copy them again)')
         else:
@@ -251,7 +296,7 @@ def main(a):
 
     # 3. recompile
     say()
-    say('[2/5] Recompiling the game code (DolRecomp) ...')
+    say('[2/6] Recompiling the game code (DolRecomp) ...')
     rc = os.path.join(PATCHER, 'recomp')
     stage = os.path.join(work, 'recomp')
     e = env_tc()
@@ -293,11 +338,11 @@ def main(a):
     jobs = max(1, min(os.cpu_count() or 4, int(ram_gb() / 1.5)))
     say()
     if not todo:
-        say('[3/5] Compiling: nothing changed in the game code')
+        say('[3/6] Compiling: nothing changed in the game code')
     elif len(todo) < len(chunks):
-        say('[3/5] Compiling the %d of %d chunks of game code that changed, with %d jobs ...' % (len(todo), len(chunks), jobs))
+        say('[3/6] Compiling the %d of %d chunks of game code that changed, with %d jobs ...' % (len(todo), len(chunks), jobs))
     else:
-        say('[3/5] Compiling %d chunks of game code with %d jobs (the longest step: several minutes) ...' % (len(chunks), jobs))
+        say('[3/6] Compiling %d chunks of game code with %d jobs (the longest step: several minutes) ...' % (len(chunks), jobs))
     done, t1 = [0], time.time()
 
     def compile_one(c):
@@ -312,7 +357,7 @@ def main(a):
         for f in [ex.submit(compile_one, c) for c in todo]:
             f.result()
     say()
-    say('[4/5] Linking ShrekSnC.exe ...')
+    say('[4/6] Linking ShrekSnC.exe ...')
     os.makedirs(new)
     lib, cpulib = os.path.join(PATCHER, 'lib'), os.path.join(PATCHER, *lv['lib'].split('/'))
     rsp = os.path.join(work, 'link.rsp')
@@ -329,7 +374,7 @@ def main(a):
 
     # 5. the port's menus
     say()
-    say('[5/5] Building the port\'s menus ...')
+    say('[5/6] Building the port\'s menus ...')
     import packbuild
     packbuild.main(['--game', os.path.join(out, 'game'), '--out', os.path.join(new, 'menus')] +
                    ([] if CFG.get('online') else ['--no-online']))       # online patcher: Multiplayer > Host / Join
@@ -348,6 +393,8 @@ def main(a):
         link_tree(os.path.join(PATCHER, 'python'), os.path.join(new, 'tools', 'python'))
         link_tree(TC, os.path.join(new, 'tools', 'toolchain'))
         parts += ['python', 'toolchain']
+    if CFG.get('version'):                             # (also for an update zip given by hand)
+        info['version'] = CFG['version']
     kit.save(os.path.join(new, 'tools', 'installed.json'),
              dict({'id': kit.digest(kit.kit_hashes(PATCHER)), 'made': CFG.get('made', 0), 'base': base, 'level': level}, **info))
     os.makedirs(os.path.join(out, 'mods'), exist_ok=True)
@@ -359,10 +406,13 @@ def main(a):
         if f not in keep:
             kit.remove(os.path.join(cache, f))
     shutil.rmtree(work, ignore_errors=True)            # (the recompiled C: not needed any more)
+    say()
+    say('[6/6] Preparing the graphics (seconds, on an older PC some minutes) ...')
+    prepare_graphics(out)
     t = time.time() - t0
     say()
     say('Done in %s.%s' % ('%.0f seconds' % t if t < 100 else '%.0f minutes' % (t / 60),
-                           ' The game is updated: start it with Play.cmd.' if update else ' Start the game with Play.cmd in:\n  %s' % out))
+                           ' The game is now version %s: start it with Play.cmd.' % CFG.get('version', '?') if update else ' Start the game with Play.cmd in:\n  %s' % out))
     if not update:
         say('The disc image is not needed any more. For newer versions, start Update.cmd in that folder.')
 

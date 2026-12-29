@@ -10928,7 +10928,9 @@ int main(int argc, char** argv) {
                 }
                 if (b[0]) g_status = b;
             }
-            if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !io.WantTextInput) {
+            // (held arrow keys go on moving what is picked: user 2026-12-29; every other key once a press)
+            const bool held_arrow = e.type == SDL_EVENT_KEY_DOWN && e.key.repeat && (e.key.key == SDLK_LEFT || e.key.key == SDLK_RIGHT || e.key.key == SDLK_UP || e.key.key == SDLK_DOWN);
+            if (e.type == SDL_EVENT_KEY_DOWN && (!e.key.repeat || held_arrow) && !io.WantTextInput) {
                 bool ctrl = (e.key.mod & SDL_KMOD_CTRL) != 0;
                 if (e.key.key == SDLK_TAB) cam.top = !cam.top;
                 if (e.key.key == SDLK_F11) g_panels_hidden = !g_panels_hidden;
@@ -11117,7 +11119,27 @@ int main(int argc, char** argv) {
                         // (one world axis at a time: the one nearest the way on screen; user 2026-12-10: "it should only
                         //  move the X coordinate")
                         float wx = fx * az + rx * ax, wz = fz * az + rz * ax;
-                        if (obj_tool(tool) && g_multi.size() < 2 && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {
+                        // the other kinds (user 2026-12-29: "Arrow keys to fine adjust objects position doesn't work on all types
+                        // of objects"): a patrol point, a road point, a room, the racing line's / a split's point (or the group),
+                        // a respawn point, a ground shape, an area waiting for Apply, a painted path
+                        const bool pathp = obj_tool(tool) && g_multi.size() < 2 && E.obj >= 0 && E.obj < (int)E.trk.objects.size() && g_path_obj == E.obj &&
+                                           g_path_pt >= 0 && g_path_pt < (int)E.trk.objects[E.obj].path.size();
+                        const bool roadp = tool == 1 && !E.dragging && !g_pgiz && E.sel >= 0 && E.sel < (int)E.R().pts.size();
+                        const bool roomp = tool == 1 && !roadp && !E.room_drag && E.room >= 0 && E.room < (int)E.trk.rooms.size();
+                        const bool linep = tool == 8 && g_ai_tab == 0 && !g_rl_new && !g_sp_new && !g_rl_drag && !g_sp_drag && !g_rlgiz && grp_pt(grp_cur()) &&
+                                           (g_rl_sel < 0 || hand_line_used(E.trk));
+                        const bool respp = tool == 8 && g_ai_tab == 1 && !g_rp_drag && !g_rpgiz && g_rp_sel >= 0 && g_rp_sel < (int)E.trk.respawn_points.size();
+                        const bool shpp = tool == 0 && g_gmode == 2 && !g_ts_drag && g_ts_sel >= 0 && g_ts_sel < (int)E.trk.terrain.size();
+                        const bool areap = tool == 0 && g_gmode == 1 && g_area_wait && !g_area_drag && !g_area.p.empty();
+                        const bool gpathp = tool == 0 && g_gmode == 4 && !g_pth_draw && g_pth_pt < 0 && g_pth_sel >= 0 && g_pth_sel < (int)E.trk.ground_paths.size();
+                        if (shpp) {                        // (along its own x / z arrows, as an object)
+                            V3 A[3]; ts_axes(E.trk.terrain[g_ts_sel], A);
+                            const float l0 = std::max(1e-4f, hypotf(A[0].x, A[0].z)), l2 = std::max(1e-4f, hypotf(A[2].x, A[2].z));
+                            const float d0 = (wx * A[0].x + wz * A[0].z) / l0, d2 = (wx * A[2].x + wz * A[2].z) / l2;
+                            if (fabsf(d0) >= fabsf(d2)) { const float sg = (d0 < 0 ? -1.0f : 1.0f) / l0; wx = A[0].x * sg; wz = A[0].z * sg; }
+                            else { const float sg = (d2 < 0 ? -1.0f : 1.0f) / l2; wx = A[2].x * sg; wz = A[2].z * sg; }
+                        }
+                        else if (obj_tool(tool) && !pathp && g_multi.size() < 2 && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {
                             // (one object: along its own x / z arrows - the one nearest the key's way on screen; user
                             //  2026-12-10, "The object's movement should go to the direction that the xyz arrow handles face")
                             float x3, z3, x4, z4; giz_way(E.trk.objects[E.obj], 3, &x3, &z3); giz_way(E.trk.objects[E.obj], 4, &x4, &z4);
@@ -11126,13 +11148,15 @@ int main(int argc, char** argv) {
                             else { const float sg = d4 < 0 ? -1.0f : 1.0f; wx = x4 * sg; wz = z4 * sg; }
                         }
                         else if (fabsf(wx) >= fabsf(wz)) { wx = wx < 0 ? -1.0f : 1.0f; wz = 0; } else { wz = wz < 0 ? -1.0f : 1.0f; wx = 0; }
-                        const float st = g_move_step * (shift_k ? 10.0f : 1.0f), dx = wx * st, dz = wz * st;
+                        // (ground shapes and painted paths sit on steps of 1/8: no smaller step there)
+                        const float st0 = g_move_step * (shift_k ? 10.0f : 1.0f), st = shpp || gpathp ? std::max(st0, 0.125f) : st0, dx = wx * st, dz = wz * st;
+                        if (areap) { for (auto& p : g_area.p) { p.first += dx; p.second += dz; } continue; }   // (not in the track yet: no undo step)
                         const bool hp = tool == 2 && E.haz >= 0 && E.haz < (int)E.trk.hazards.size();
                         const bool zp = tool == 2 && !hp && E.zone >= 0 && E.zone < (int)E.trk.zones.size();
                         // (the Walls tool: the picked corner, else the picked wall or group; user 2026-12-12: "Arrow keys to
                         //  adjust selected object's position does not work on invisible walls")
                         const bool iwp = tool == 9 && g_iw_drag == IWH_NONE && !iw_targets().empty();
-                        const bool any = (obj_tool(tool) && (g_multi.size() >= 2 || (E.obj >= 0 && E.obj < (int)E.trk.objects.size()))) || hp || zp || iwp;
+                        const bool any = (obj_tool(tool) && (g_multi.size() >= 2 || (E.obj >= 0 && E.obj < (int)E.trk.objects.size()))) || hp || zp || iwp || roadp || roomp || linep || respp || shpp || gpathp;
                         if (any) {
                             if (!e.key.repeat) E.snapshot();
                             if (iwp) {
@@ -11142,7 +11166,31 @@ int main(int argc, char** argv) {
                             }
                             else if (hp) { Hazard& h = E.trk.hazards[E.haz]; h.x += dx; h.z += dz; pit_sync(h); }
                             else if (zp) { E.trk.zones[E.zone].x += dx; E.trk.zones[E.zone].z += dz; }
+                            else if (roadp) { V3& p = E.R().pts[E.sel]; p.x += dx; p.z += dz; }
+                            else if (roomp) { E.trk.rooms[E.room].x += dx; E.trk.rooms[E.room].z += dz; }
+                            else if (linep) {              // (its height over the surface under it kept; a split's end stays on the line)
+                                const GPt cur = grp_cur(); V3& P = *grp_pt(cur);
+                                if (grp_end(cur)) { V3 q{P.x + dx, P.y, P.z + dz}; sp_snap(q, cur.s); P = q; }
+                                else {
+                                    float s0, s1; if (route_surface(P.x, P.z, P.y, &s0) && route_surface(P.x + dx, P.z + dz, s0, &s1)) P.y += s1 - s0;
+                                    P.x += dx; P.z += dz;
+                                }
+                                rl_group_move(cur, dx, 0.0f, dz, true);
+                            }
+                            else if (respp) {
+                                RespPt& P = E.trk.respawn_points[g_rp_sel]; float s0, s1;
+                                if (route_surface(P.x, P.z, P.y, &s0) && route_surface(P.x + dx, P.z + dz, s0, &s1)) P.y += s1 - s0;
+                                P.x += dx; P.z += dz; g_col.dirty = true;
+                            }
+                            else if (shpp) {               // (the exact place kept between presses: a turned one goes straight along its side)
+                                static int s_k = -1; static float s_x, s_z, s_ex, s_ez; TerrainShape& t = E.trk.terrain[g_ts_sel];
+                                if (s_k != g_ts_sel || s_x != t.x || s_z != t.z) { s_ex = t.x; s_ez = t.z; }
+                                s_ex += dx; s_ez += dz; t.x = s_ex; t.z = s_ez; terrain_snap(t);
+                                s_k = g_ts_sel; s_x = t.x; s_z = t.z;
+                            }
+                            else if (gpathp) { for (auto& p : E.trk.ground_paths[g_pth_sel].pts) { p[0] = path_q(p[0] + dx); p[1] = path_q(p[1] + dz); } E.ground_rev++; }
                             else if (g_multi.size() >= 2) multi_move(dx, dz);
+                            else if (pathp) { auto& p = E.trk.objects[E.obj].path[g_path_pt]; p.first += dx; p.second += dz; }
                             else { Obj& o = E.trk.objects[E.obj]; obj_xform(o, o.x, o.z, 0, dx, dz); obj_ground(o); }
                             E.geo_dirty = true; E.dirty = true; E.redo.clear(); E.rev++;
                             continue;
@@ -11655,6 +11703,63 @@ int main(int argc, char** argv) {
             SDL_Event d{}; d.type = SDL_EVENT_KEY_DOWN; d.key.windowID = SDL_GetWindowID(win); d.key.key = K[ak - 20]; d.key.down = true; d.key.mod = getenv("SNC_ARROWPLAIN") ? SDL_KMOD_NONE : SDL_KMOD_SHIFT; SDL_PushEvent(&d);
             ImVec2 sp; const Obj& ao = E.trk.objects[E.obj]; const bool on = to_screen(V3{ao.x, ao.y, ao.z}, &sp);
             fprintf(stderr, "arrowkeys %d: %.2f %.2f %.2f yaw %.3f screen %d %.1f %.1f%c", ak, ao.x, ao.y, ao.z, cam.yaw, (int)on, sp.x, sp.y, 10);
+        }
+        if (static int an = 0; getenv("SNC_ARROWKINDS") && !E.geo_dirty) {   // (tests) every kind picked in turn: Right, Right (held), Shift+Up, then undo
+            static const char* NM[] = {"object", "patrol point", "road point", "room", "line point", "line group", "split point", "split end", "respawn point", "ground shape", "area", "painted path", "zone", "pit", "wall", "two objects"};
+            const int NK = 16, k = an / 8, st = an % 8; static float x0, z0; static size_t u0; an++;
+            auto at = [&](int q, float* x, float* z) {
+                *x = *z = -1e9f;
+                if (q == 0 || q == 15) { if (E.obj >= 0 && E.obj < (int)E.trk.objects.size()) { *x = E.trk.objects[E.obj].x; *z = E.trk.objects[E.obj].z; } }
+                else if (q == 1) { if (E.obj >= 0 && g_path_pt >= 0) { *x = E.trk.objects[E.obj].path[g_path_pt].first; *z = E.trk.objects[E.obj].path[g_path_pt].second; } }
+                else if (q == 2) { if (E.sel >= 0) { *x = E.R().pts[E.sel].x; *z = E.R().pts[E.sel].z; } }
+                else if (q == 3) { if (E.room >= 0) { *x = E.trk.rooms[E.room].x; *z = E.trk.rooms[E.room].z; } }
+                else if (q >= 4 && q <= 7) { if (V3* p = grp_pt(grp_cur())) { *x = p->x; *z = p->z; } }
+                else if (q == 8) { if (g_rp_sel >= 0) { *x = E.trk.respawn_points[g_rp_sel].x; *z = E.trk.respawn_points[g_rp_sel].z; } }
+                else if (q == 9) { if (g_ts_sel >= 0) { *x = E.trk.terrain[g_ts_sel].x; *z = E.trk.terrain[g_ts_sel].z; } }
+                else if (q == 10) { if (!g_area.p.empty()) { *x = g_area.p[0].first; *z = g_area.p[0].second; } }
+                else if (q == 11) { if (g_pth_sel >= 0) { *x = E.trk.ground_paths[g_pth_sel].pts[0][0]; *z = E.trk.ground_paths[g_pth_sel].pts[0][1]; } }
+                else if (q == 12) { if (E.zone >= 0) { *x = E.trk.zones[E.zone].x; *z = E.trk.zones[E.zone].z; } }
+                else if (q == 13) { if (E.haz >= 0) { *x = E.trk.hazards[E.haz].x; *z = E.trk.hazards[E.haz].z; } }
+                else if (q == 14) { if (!E.trk.inv_walls.empty()) { *x = E.trk.inv_walls[0].pts[0][0]; *z = E.trk.inv_walls[0].pts[0][1]; } }
+            };
+            if (k < NK && st == 0) {
+                E.obj = E.sel = E.room = E.zone = E.haz = -1; g_multi.clear(); g_grp.clear(); g_rl_sel = g_sp_sel = g_sp_pt = g_rp_sel = g_ts_sel = g_pth_sel = -1; g_path_pt = -1; g_area_wait = false; g_area.p.clear();
+                Track& T = E.trk;
+                if (k == 0 || k == 15) { tool = 3; if (T.objects.size() < 2) { Obj o; o.type = "potion"; T.objects.push_back(o); T.objects.push_back(o); } E.obj = 0; if (k == 15) multi_set({0, 1}); else tool = obj_tool(T.objects[0]); }
+                else if (k == 1) { Obj o; o.type = "knight"; o.path = {{10, 10}, {30, 10}}; T.objects.push_back(o); E.obj = (int)T.objects.size() - 1; g_path_obj = E.obj; g_path_pt = 1; tool = obj_tool(o); E.changed(); }
+                else if (k == 2) { tool = 1; E.road = 0; if (E.R().pts.size() > 1) E.sel = 1; }
+                else if (k == 3) { tool = 1; if (T.rooms.empty()) { Room m; m.x = 500; T.rooms.push_back(m); E.changed(); } E.room = 0; }
+                else if (k >= 4 && k <= 7) { tool = 8; g_ai_tab = g_ai_tab_want = 0; if (k < 6 && T.racing_line.size() > 3) g_rl_sel = 1; else if (!T.racing_splits.empty()) { g_sp_sel = 0; g_sp_pt = k == 6 && T.racing_splits[0].pts.size() > 2 ? 1 : 0; }
+                                             if (k == 5) grp_set({GPt{-1, 1}, GPt{-1, 2}}); }
+                else if (k == 8) { tool = 8; g_ai_tab = g_ai_tab_want = 1; if (T.respawn_points.empty()) T.respawn_points.push_back(RespPt{}); g_rp_sel = 0; }
+                else if (k == 9) { tool = 0; g_gmode = 2; TerrainShape t; t.x = 100; t.z = 100; t.yaw = 30; T.terrain.push_back(t); g_ts_sel = (int)T.terrain.size() - 1; E.changed(); }
+                else if (k == 10) { tool = 0; g_gmode = 1; g_area.p = {{0, 0}, {20, 0}, {20, 20}, {0, 20}}; g_area_wait = true; }
+                else if (k == 11) { tool = 0; g_gmode = 4; GroundPath p = g_pth_new; p.pts = {{0, 0}, {20, 20}}; T.ground_paths.push_back(p); g_pth_sel = (int)T.ground_paths.size() - 1; E.changed(); }
+                else if (k == 12) { tool = 2; if (T.zones.empty()) T.zones.push_back(Zone{}); E.zone = 0; E.changed(); }
+                else if (k == 13) { tool = 2; if (T.hazards.empty()) T.hazards.push_back(Hazard{}); E.haz = 0; E.changed(); }
+                else if (k == 14) { tool = 9; if (T.inv_walls.empty()) { InvWall w; w.pts.resize(2); w.pts[1][0] = 20; T.inv_walls.push_back(w); } g_iw_sel = 0; g_iw_pt = -1; E.changed(); }
+            }
+            else if (k == 8 && st <= 4 && g_rp_sel < 0) { g_ai_tab = 1; g_rp_sel = 0; }   // (the tab opens a frame or two later)
+            if (k < NK && st == 2) { at(k, &x0, &z0); u0 = E.undo.size(); }
+            if (k < NK && st >= 2 && st <= 4) {
+                SDL_Event d{}; d.type = SDL_EVENT_KEY_DOWN; d.key.windowID = SDL_GetWindowID(win); d.key.key = st == 4 ? SDLK_UP : SDLK_RIGHT; d.key.down = true; d.key.repeat = st == 3; d.key.mod = st == 4 ? SDL_KMOD_LSHIFT : SDL_KMOD_NONE; SDL_PushEvent(&d);
+            }
+            if (k < NK && st == 6) {
+                float x, z; at(k, &x, &z);
+                fprintf(stderr, "arrowkinds %-14s (%.3f, %.3f) -> moved %.3f, %.3f; %d undo steps%c", NM[k], x0, z0, x - x0, z - z0, (int)(E.undo.size() - u0), 10);
+            }
+        }
+        if (static int tn = 0; getenv("SNC_ARROWTYPES") && !E.geo_dirty) {   // (tests) one object of each type + kind: Right twice
+            static std::vector<int> L; static float p0[3];
+            if (!tn) { std::vector<std::string> seen; for (int k = 0; k < (int)E.trk.objects.size(); k++) { const Obj& o = E.trk.objects[k]; const std::string s = o.type + "/" + o.kind; if (std::find(seen.begin(), seen.end(), s) == seen.end()) { seen.push_back(s); L.push_back(k); } } }
+            const int k = tn / 6, st = tn % 6; tn++;
+            if (k < (int)L.size()) {
+                Obj& o = E.trk.objects[L[k]];
+                if (st == 0) { g_multi.clear(); g_path_pt = -1; E.obj = L[k]; tool = obj_tool(o); }
+                if (st == 1) { p0[0] = o.x; p0[1] = o.y; p0[2] = o.z; }
+                if (st == 1 || st == 2) { SDL_Event d{}; d.type = SDL_EVENT_KEY_DOWN; d.key.windowID = SDL_GetWindowID(win); d.key.key = SDLK_RIGHT; d.key.down = true; d.key.repeat = st == 2; d.key.mod = SDL_KMOD_LSHIFT; SDL_PushEvent(&d); }
+                if (st == 5) fprintf(stderr, "arrowkinds type %-10s %-14s moved %.3f (y %.3f)%c", o.type.c_str(), o.kind.c_str(), hypotf(o.x - p0[0], o.z - p0[2]), o.y - p0[1], 10);
+            }
         }
         if (g_objmove_on && !E.geo_dirty && E.obj >= 0 && E.obj < (int)E.trk.objects.size()) {   // (tests) --objmove
             E.snapshot(); obj_drag_to(E.obj, g_objmove[0], g_objmove[1]); E.changed(); g_objmove_on = 0; g_objmove_shown = true;
@@ -12657,7 +12762,7 @@ int main(int argc, char** argv) {
             ImGui::SliderFloat("##mstep", &g_move_step, 0.001f, 1.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
             g_move_step = std::clamp(g_move_step, 0.001f, 10.0f);
             if (ImGui::IsItemDeactivatedAfterEdit()) settings_save();
-            if (ImGui::IsItemHovered()) ImGui::SetTooltip("How far the arrow keys move the picked object a press.\nHold Shift: ten times as far. Ctrl+click to type a value.");
+            if (ImGui::IsItemHovered()) ImGui::SetTooltip("How far the arrow keys move what is picked a press (hold the key: on and on).\nHold Shift: ten times as far. Ctrl+click to type a value.");
             if (ImGui::Checkbox("Piece ends lock together", &g_snap_pieces)) settings_save();
             if (ImGui::IsItemHovered()) ImGui::SetTooltip("Dragged piece ends lock onto other pieces' ends.");
             if (ImGui::Checkbox("Snap to ground", &g_snap_ground)) settings_save();
@@ -12699,7 +12804,7 @@ int main(int argc, char** argv) {
                     row("Drag an arrow", "Move along x / y / z (Shift: off the grid)");
                     row("Drag a ring", "Turn (Shift: any angle)");
                     row("Drag a size handle", "Resize (Shift: one way only)");
-                    row("Arrow keys", "Move 0.1 along one axis, as seen from the camera (Shift: 1)");
+                    row("Arrow keys", "Move what is picked a step along one axis, as seen from the camera (hold: on and on; Shift: ten steps; the step: Snap menu)");
                     row("Q / E", "Turn the picked object, pit, zone or respawn point a step");
                     row("Delete / Backspace", "Remove the picked one(s)");
                     row("Esc", "Drop the pick; stop placing, drawing or measuring");

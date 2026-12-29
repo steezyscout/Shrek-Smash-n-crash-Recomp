@@ -5,6 +5,7 @@
  */
 #include "guest.h"
 #include "machine.h"
+#include "version.h"
 #include "gfx.h"
 #include "snap.h"
 #include "registry.h"
@@ -147,7 +148,8 @@ static int run_boot(CPUState* cpu, u64 max_blocks) {
         why = m_run(slice);
         done += slice;
         { void wd_beat(int t); wd_beat(0); }
-        gfx_poll();
+        { extern int g_poll_later; g_poll_later = 2; gfx_poll(); g_poll_later = 0; }   /* (the window's events only: a wait for real time
+                                                    here came in the middle of a picture, every so many blocks) */
         if (save_path && vi_fields() >= save_field) { snap_save(save_path); save_path = NULL; }
         {   /* F5 in the window: a savestate in states\ (for bug reports: the exact moment to look at) */
             static bool f5_prev;
@@ -184,7 +186,8 @@ static int run_boot(CPUState* cpu, u64 max_blocks) {
             f6_prev = f6;
         }
         if (!strcmp(why, "tick")) {                    /* tick mode: the main loop's top (net.c) */
-            bool net_tick(void);
+            bool net_tick(void); void vi_loop_top(void);
+            vi_loop_top();                             /* the last picture out, the wait, then the tick with fresh input */
             if (net_tick()) { why = "block budget reached"; continue; }
             why = "tick stop";
             break;
@@ -239,6 +242,9 @@ static int run_boot(CPUState* cpu, u64 max_blocks) {
     { void m_dispstat_report(void); m_dispstat_report(); }
     gfx_report();
     { void si_debug(void); si_debug(); void gx_debug(void); gx_debug(); }
+#ifdef SNC_HOOKCOUNT
+    { void hookcount_out(void); hookcount_out(); }
+#endif
     if (getenv("SNC_DUMPRAM")) {                       /* whole guest RAM at the stop, for offline analysis */
         FILE* f = fopen(getenv("SNC_DUMPRAM"), "wb");
         if (f) { fwrite(cpu->ram, 1, SNC_RAM_SIZE, f); fclose(f); }   /* 64 MB: the game's RAM + registry RAM (0x83000000) */
@@ -341,6 +347,7 @@ static int run_floattest(CPUState* cpu, const char* dump_path) {
 int __cdecl _set_FMA3_enable(int);
 int main(int argc, char** argv) {
     _set_FMA3_enable(0);
+    { void thread_note(int); thread_note(0); }
     if (argc < 3) {
         fprintf(stderr, "usage: %s <main.dol> test | boot [max blocks] [RAM MB]\n", argv[0]);
         return 2;
@@ -358,6 +365,10 @@ int main(int argc, char** argv) {
         void snc_stack_floor_init(void);                /* prof.c (Windows) */
         snc_stack_floor_init();
     }
+    /* (the patcher's last step, tools/patcher/patch.py: the graphics programs built and kept by the driver, no window and
+       no game; 3: this PC's graphics could not) */
+    if (getenv("SNC_BUILDONLY")) { bool gfx_build_only(void); return gfx_build_only() ? 0 : 3; }
+    fprintf(stderr, "Shrek SnC PC port, version " SNC_VERSION "%c", 10);
     { void settings_init(void); settings_init(); }    /* settings.txt (player runs) -> SNC_VI_HZ / SNC_WIDE / ... */
     { void mods_prepare(void); mods_prepare(); }      /* mods/ folder -> SNC_PACKS (builds the overlay if needed) */
     if (getenv("SNC_PACKPREP")) return 0;             /* (the level editor's build-ahead: only the overlay made, no game) */

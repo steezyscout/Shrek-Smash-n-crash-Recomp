@@ -37,7 +37,7 @@ extern bool g_tool_wholemap_on;                                   /* (the game p
 
 static char g_gmsg[128];
 static u32 g_gmsg_until;
-static void gsay(const char* m) { snprintf(g_gmsg, sizeof g_gmsg, "%s", m); g_gmsg_until = g_game_frame + 180; }
+static void gsay(const char* m) { snprintf(g_gmsg, sizeof g_gmsg, "%s", m); g_gmsg_until = TOOL_T60 + 180; }
 
 /* ---- boost FOV ---- */
 static struct { u32 c; float v; } g_fov[32];
@@ -233,7 +233,7 @@ static void anim_play(CPUState* c, u32 p) {
     for (int j = 0; j < nj; j++) w32(slots[j], hnd[j]);
     g_anim.p = p; g_anim.car = car;
     float hold = 2 * secs > 2.5f ? 2 * secs : 2.5f;
-    g_anim.until = g_game_frame + (u32)(hold * 60);
+    g_anim.until = TOOL_T60 + (u32)(hold * 60);
     char b[96]; snprintf(b, sizeof b, "Playing %s (stand still)", cl->label); gsay(b);
 }
 static void anim_restore(void) {
@@ -267,16 +267,16 @@ void game_frame(void) {
     }
     g_tool_wholemap_on = g_tool.wholemap;
     drawdist_step();                                               /* (every frame: photo mode switches it) */
-    if (g_gmsg[0] && (s32)(g_game_frame - g_gmsg_until) > 0) g_gmsg[0] = 0;
-    if (g_anim.n && (s32)(g_game_frame - g_anim.until) > 0) anim_restore();
+    if (g_gmsg[0] && (s32)(TOOL_T60 - g_gmsg_until) > 0) g_gmsg[0] = 0;
+    if (g_anim.n && (s32)(TOOL_T60 - g_anim.until) > 0) anim_restore();
     if (g_game_frame % 30 == 0) {
         camfx_step();
         if (!net) mounts_step(g_tool.mswap);
     }
     /* item sets: every race (they live in the game heap), and when the setting changes */
     u32 w = rok(0x803EDA74u), key = ok(w, 0x10) ? r32(w + 0x0C) : 0;
-    if (key != g_race_key) { g_race_key = key; g_race_at = g_game_frame; g_monkey_done = false; }
-    if (key && !net && (!g_monkey_done || g_monkey_was != g_tool.monkey) && g_game_frame - g_race_at > 120) {
+    if (key != g_race_key) { g_race_key = key; g_race_at = TOOL_T60; g_monkey_done = false; }
+    if (key && !net && (!g_monkey_done || g_monkey_was != g_tool.monkey) && TOOL_T60 - g_race_at > 120) {
         if (g_tool.monkey || g_monkey_done) monkey_probs(g_tool.monkey);
         g_monkey_done = true; g_monkey_was = g_tool.monkey;
     }

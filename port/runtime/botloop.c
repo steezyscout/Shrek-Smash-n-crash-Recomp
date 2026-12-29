@@ -41,7 +41,7 @@
                                  is 5 - 8 outside: 50 karts of the road under the loop were taken over for a moment) */
 #define OFF_RAIL 5.0f        /* this far past a rail across: off it */
 #define STALL_SPEED 3.0f
-#define STALL_CALLS 45       /* slower than STALL_SPEED for this many calls: stopped */
+#define STALL_T 45.0f        /* slower than STALL_SPEED for this long (60ths of a second of the game's time): stopped */
 #define ON_CLIMB 6.0f         /* a kart this far over the way in's height is on the climb */
 #define IN_RAILS 2.5f         /* this far inside a rail: on the loop's road, not on a road beside it */
 #define MIN_ALONG 5.0f       /* taken over on the loop's road only when moving along it at least this fast */
@@ -53,7 +53,7 @@ typedef struct { char level[40]; float x, y, z, fx, fz, R, W, D; int nl; uint16_
 static Loop* g_loop;
 static int g_n, g_cap, g_on = -1, g_log, g_gas;
 /* each kart in a loop: phase 1 the run-in, 2 on the loop, 3 round (the way out) */
-static struct { u32 k; int loop, phase; float ang, last_th; u32 slow; u64 at; } g_in[16];
+static struct { u32 k; int loop, phase; float ang, last_th, slow; double slow_at; u64 at; } g_in[16];
 
 static u32 r32(u32 a) { const u8* p = g_m.cpu->ram + (a - 0x80000000u); return (u32)p[0] << 24 | (u32)p[1] << 16 | (u32)p[2] << 8 | p[3]; }
 static u32 r16(u32 a) { const u8* p = g_m.cpu->ram + (a - 0x80000000u); return (u32)p[0] << 8 | p[1]; }
@@ -189,7 +189,7 @@ bool botloop_controls(CPUState* c) {
     const float vx = rfl(k + 0x210), vy = rfl(k + 0x214), vz = rfl(k + 0x218);
     int q = 0, slot = -1;
     for (; q < 16; q++) if (g_in[q].k == k) { slot = q; break; }
-    const u64 now = vi_fields();
+    const u64 now = vi_time60();
     if (slot >= 0 && now > g_in[slot].at + 30) { g_in[slot].k = 0; slot = -1; }   /* (not driven for half a second: a new race, a respawn) */
     const char* lv = NULL;
     for (int i = 0; i < g_n; i++) {
@@ -247,13 +247,17 @@ bool botloop_controls(CPUState* c) {
         const float want = D * ang / 6.2831853f;
         /* given up, or through */
         const char* out = NULL;
-        g_in[slot].slow = sp < STALL_SPEED ? g_in[slot].slow + 1 : 0;
+        {   /* (time, not calls: they come once a picture) */
+            const double t = vi_time60f(), dt = t - g_in[slot].slow_at;
+            g_in[slot].slow_at = t;
+            g_in[slot].slow = sp >= STALL_SPEED ? 0.0f : dt > 0.0 && dt <= 6.0 ? g_in[slot].slow + (float)dt : g_in[slot].slow;
+        }
         if (ph == 3 && s > EXIT) out = "through: handed back";
         else if (ph == 1 && (s < -RUNIN - 5.0f || fabsf(lat) > L->W / 2 + 1.0f)) out = "left the run-in: handed back";
         else if (ph == 2 && fabsf(rc - R) > OFF_ROAD) out = "off the loop's road: given up";
         else if (ph == 3 && (fabsf(h) > OFF_ROAD || s < -R)) out = "off the way out: given up";
         else if (fabsf(lat - want) > L->W / 2 + OFF_RAIL) out = "across a rail: given up";
-        else if (g_in[slot].slow > STALL_CALLS) out = "stopped: given up";
+        else if (g_in[slot].slow > STALL_T) out = "stopped: given up";
         else if (ph == 2 && g_in[slot].ang < -0.5f) out = "rolled back down: given up";
         if (out) {
             say(out, k, L, s, lat, h, g_in[slot].ang, sp);

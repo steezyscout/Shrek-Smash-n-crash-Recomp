@@ -6,6 +6,7 @@
 #include "machine.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 typedef struct { u16 buttons; u8 sx, sy, cx, cy, tl, tr; bool connected; } PadState;
@@ -64,13 +65,31 @@ static int run_buffer(int c) {
 
 void si_poll(void) {
     void gfx_poll(void);
+    extern int g_tl_on; void tl_ev(const char*, u32);
+    if (g_tl_on) tl_ev("poll", 0);
     gfx_poll();                              /* pace, then fresh host input (window mode) */
+    if (g_tl_on) tl_ev("polled", 0);
     for (int c = 0; c < 4; c++) {
         u32 hi, lo;
         u32 errlatch = ch[c].in_hi & 0x40000000u;
         if (pad_data(c, &hi, &lo)) { ch[c].in_hi = hi; ch[c].in_lo = lo; sr |= rdst_bit(c); }
         else { sr |= norep_bit(c); errlatch = 0x40000000u; ch[c].in_hi |= 0x80000000u; }
         ch[c].in_hi = (ch[c].in_hi & ~0x40000000u) | errlatch;
+    }
+    update_int();
+}
+
+/* the pads read once more, right before the game reads them (vi.c vi_loop_top): only what changed since the field's poll, so
+   that nothing at all is different for the game when nothing was pressed in between */
+void si_latch(void) {
+    static int dtm = -1; if (dtm < 0) dtm = getenv("SNC_DTM") != NULL;
+    if (dtm) return;                         /* (a recording for Dolphin: a line per read, at the same reads as there) */
+    for (int c = 0; c < 4; c++) {
+        u32 hi, lo;
+        if (!pad_data(c, &hi, &lo)) continue;
+        hi |= ch[c].in_hi & 0x40000000u;
+        if ((ch[c].in_hi & 0x80000000u) || (hi == ch[c].in_hi && lo == ch[c].in_lo)) continue;
+        ch[c].in_hi = hi; ch[c].in_lo = lo; sr |= rdst_bit(c);
     }
     update_int();
 }
